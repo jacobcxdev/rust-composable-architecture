@@ -10,6 +10,7 @@ This file records notable changes to RCA.
   RCA now closes its read-only connection first. This lets SQLite reclaim the write-ahead log (WAL) when the last connection closes.
 - If a connection hook panics during cleanup, `Database::close` reports `ErrorKind::WorkerLost`.
   Live queries report the failure and keep their last result, if any.
+  If reader cleanup fails, queued writes now report the failure without waiting for an active write to finish.
 
 No API changes or database migrations are required. The minimum Rust version and feature flags are unchanged.
 

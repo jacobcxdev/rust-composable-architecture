@@ -531,6 +531,9 @@ fn serve_reader(
     let closed = catch_unwind(AssertUnwindSafe(|| drop(reader.conn)));
     if closed.is_err() {
         queues.stop(true);
+        // Normal close left writes queued to drain. They can no longer start,
+        // even if the writer is still inside the active transaction.
+        queues.reject_stopped();
     }
     let _ = released.send(());
     if reader
