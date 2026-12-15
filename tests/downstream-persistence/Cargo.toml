@@ -6,6 +6,6 @@ rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-architecture = { package = "rca", version = "=0.1.0", registry = "rca-local", default-features = false, features = ["test-util"] }
-documents = { package = "rca-persistence", version = "=0.1.0", registry = "rca-local", default-features = false }
+architecture = { package = "rca", version = "=0.1.1", registry = "rca-local", default-features = false, features = ["test-util"] }
+documents = { package = "rca-persistence", version = "=0.1.1", registry = "rca-local", default-features = false }
 futures-executor = "0.3.34"

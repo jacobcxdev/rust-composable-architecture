@@ -5,7 +5,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "rca-diesel-migrations"
-version = "0.1.0"
+version = "0.1.1"
 build = false
 include = [
     "src/**/*.rs",
@@ -40,7 +40,7 @@ path = "src/lib.rs"
 
 [dependencies.diesel]
 package = "rca-diesel"
-version = "=0.1.0"
+version = "=0.1.1"
 path = "../rca-diesel"
 default-features = false
 

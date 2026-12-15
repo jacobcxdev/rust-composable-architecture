@@ -6,4 +6,4 @@ rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-sharing = { package = "rca-sharing", version = "=0.1.0", registry = "rca-local", default-features = false }
+sharing = { package = "rca-sharing", version = "=0.1.1", registry = "rca-local", default-features = false }

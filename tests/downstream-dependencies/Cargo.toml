@@ -6,4 +6,4 @@ rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-services = { package = "rca-dependencies", version = "=0.1.0", registry = "rca-local", features = ["macros"] }
+services = { package = "rca-dependencies", version = "=0.1.1", registry = "rca-local", features = ["macros"] }

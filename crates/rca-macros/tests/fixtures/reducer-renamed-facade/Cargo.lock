@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "rca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rca-core",
  "rca-macros",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "rca-async-channel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concurrent-queue",
  "futures-core",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "rca-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-utils",
  "futures-channel",
@@ -220,11 +220,11 @@ dependencies = [
 
 [[package]]
 name = "rca-dependencies"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rca-event-listener"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrayvec",
  "parking",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "rca-event-listener-strategy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pin-project-lite",
  "rca-event-listener",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "rca-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -252,11 +252,11 @@ dependencies = [
 
 [[package]]
 name = "rca-sharing"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rca-test"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-core",
  "futures-util",

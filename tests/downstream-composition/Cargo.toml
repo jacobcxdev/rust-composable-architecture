@@ -6,7 +6,7 @@ rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-architecture = { package = "rca", version = "=0.1.0", registry = "rca-local", features = ["macros", "test-util", "tokio"] }
+architecture = { package = "rca", version = "=0.1.1", registry = "rca-local", features = ["macros", "test-util", "tokio"] }
 tokio = { version = "1.53.3", features = ["macros", "rt", "test-util", "time"] }
 
 [dev-dependencies]

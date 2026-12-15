@@ -15,6 +15,10 @@ from urllib.parse import unquote, urljoin, urlsplit
 from scripts import package_registry
 
 
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKSPACE_VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+
+
 VALID_FIXTURE = """\
 [package]
 name = "consumer"
@@ -307,8 +311,8 @@ class FixtureValidationTests(unittest.TestCase):
             package_registry.validate_fixtures("0.1.0", [manifest])
 
     def test_ecosystem_consumer_manifests_are_valid(self) -> None:
-        root = pathlib.Path(__file__).resolve().parents[2] / "tests"
-        package_registry.validate_fixtures("0.1.0", [root / name / "Cargo.toml" for name in (
+        root = ROOT / "tests"
+        package_registry.validate_fixtures(WORKSPACE_VERSION, [root / name / "Cargo.toml" for name in (
             "downstream-long-facade", "packaged-examples/counter",
             "downstream-minimal-core", "downstream-minimal-facade",
             "downstream-dependencies", "downstream-sharing",
@@ -324,10 +328,10 @@ class FixtureValidationTests(unittest.TestCase):
                     package_registry.validate_fixtures("0.1.0", [manifest])
 
     def test_sqlite_dsl_consumer_has_only_the_renamed_engine(self) -> None:
-        path = pathlib.Path(__file__).resolve().parents[2] / "tests/downstream-sqlite-dsl/Cargo.toml"
+        path = ROOT / "tests/downstream-sqlite-dsl/Cargo.toml"
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
         deps = [(alias, spec) for table in package_registry.dependency_tables(manifest) for alias, spec in table.items()]
-        self.assertEqual(deps, [("gen", {"package": "rca-sqlite", "version": "=0.1.0", "registry": "rca-local",
+        self.assertEqual(deps, [("gen", {"package": "rca-sqlite", "version": f"={WORKSPACE_VERSION}", "registry": "rca-local",
                                          "default-features": False, "features": ["derive"]})])
 
         manifest = self.write_manifest(VALID_FIXTURE + 'rust-composable-architecture = { version = "=0.1.0", registry = "rca-local" }\n')
@@ -984,6 +988,9 @@ else:
             (tools / "ssh-keygen").write_text("#!/bin/sh\necho 'signer unavailable' >&2\nexit 42\n")
         (tools / "python3").write_text('''#!/usr/bin/env bash
 set -euo pipefail
+if [[ $1 == -c ]]; then
+    exec "${REGISTRY_REAL_PYTHON}" "$@"
+fi
 if [[ $1 == */readme_quickstart.py ]]; then
     printf '%s\\0' "$@" >> "${REGISTRY_CAPTURE}/readme-argv"
     exec "${REGISTRY_REAL_PYTHON}" "$@"
@@ -1002,7 +1009,7 @@ case "$2" in
         printf '%s\\n' "${@:11}" > "${REGISTRY_CAPTURE}/staged-archives"
         printf '{"dl":"file:///unused/{crate}.crate"}\\n' > "${index}/config.json"
         if [[ ${REGISTRY_CORE_RESOLUTION} == 1 || ${REGISTRY_COMPLETE_RUN} == 1 ]]; then
-            "${REGISTRY_REAL_PYTHON}" -c 'import sys, tarfile; tarfile.open(sys.argv[1], "w:gz").close()' "$6/rca-core-0.1.0.crate"
+            "${REGISTRY_REAL_PYTHON}" -c 'import sys, tarfile; tarfile.open(sys.argv[1], "w:gz").close()' "$6/rca-core-$8.crate"
         fi
         exit 0 ;;
     write-config)
@@ -1082,7 +1089,7 @@ exit 53
             ]])
             staged = (root / "staged-archives").read_text().splitlines()
             self.assertEqual({pathlib.Path(path).name for path in staged},
-                             {f"{name}-0.1.0.crate" for name in package_registry.RCA_PACKAGES})
+                             {f"{name}-{WORKSPACE_VERSION}.crate" for name in package_registry.RCA_PACKAGES})
             self.assertEqual(len(staged), len(package_registry.RCA_PACKAGES))
 
     def test_packaged_core_resolution_uses_transport_registry_not_paths(self) -> None:
@@ -1096,7 +1103,7 @@ exit 53
             for name in ("rca-macros", "rca-dependencies", "rca-sharing", "rca-event-listener",
                          "rca-event-listener-strategy", "rca-async-channel"):
                 self.assertIn(f'patch.crates-io.{name}.registry="rca-local"', command)
-                self.assertIn(f'patch.crates-io.{name}.version="=0.1.0"', command)
+                self.assertIn(f'patch.crates-io.{name}.version="={WORKSPACE_VERSION}"', command)
 
     def test_failed_packaging_stops_before_registry_staging(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1162,7 +1169,7 @@ exit 53
                         if fixture.startswith("readme-"):
                             expected += [
                                 "--config", 'patch.crates-io.rca.registry="rca-local"',
-                                "--config", 'patch.crates-io.rca.version="=0.1.0"',
+                                "--config", f'patch.crates-io.rca.version="={WORKSPACE_VERSION}"',
                             ]
                         if command == "clippy":
                             expected += ["--", "-D", "warnings"]

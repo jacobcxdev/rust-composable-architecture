@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "rca-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-utils",
  "futures-channel",
@@ -181,11 +181,11 @@ dependencies = [
 
 [[package]]
 name = "rca-dependencies"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rca-event-listener"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrayvec",
  "parking",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "rca-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "rca-sharing"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "redox_syscall"

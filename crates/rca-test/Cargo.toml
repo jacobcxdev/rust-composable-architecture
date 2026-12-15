@@ -38,7 +38,7 @@ insta.workspace = true
 loom.workspace = true
 proptest.workspace = true
 ui_test.workspace = true
-rca-macros = { path = "../rca-macros", version = "=0.1.0" }
+rca-macros = { path = "../rca-macros", version = "=0.1.1" }
 
 [lints]
 workspace = true

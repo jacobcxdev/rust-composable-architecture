@@ -6,4 +6,4 @@ rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-architecture = { package = "rca-core", version = "=0.1.0", registry = "rca-local", default-features = false }
+architecture = { package = "rca-core", version = "=0.1.1", registry = "rca-local", default-features = false }

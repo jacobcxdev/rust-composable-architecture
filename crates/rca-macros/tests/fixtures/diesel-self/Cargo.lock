@@ -88,7 +88,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 name = "draft-direct"
 version = "0.0.0"
 dependencies = [
- "rca-diesel 0.1.0",
+ "rca-diesel 0.1.1",
  "rca-macros",
 ]
 
@@ -96,7 +96,7 @@ dependencies = [
 name = "draft-renamed"
 version = "0.0.0"
 dependencies = [
- "rca-diesel 0.1.0",
+ "rca-diesel 0.1.1",
  "rca-macros",
 ]
 
@@ -240,13 +240,13 @@ name = "rca-diesel"
 version = "0.0.0"
 dependencies = [
  "libsqlite3-sys",
- "rca-diesel 0.1.0",
+ "rca-diesel 0.1.1",
  "rca-macros",
 ]
 
 [[package]]
 name = "rca-diesel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bitflags",
  "downcast-rs",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "rca-diesel-derives"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "diesel_attribute_parser",
  "diesel_table_macro_syntax",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "rca-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "diesel_attribute_parser",
  "heck",

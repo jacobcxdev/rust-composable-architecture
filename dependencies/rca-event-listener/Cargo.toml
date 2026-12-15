@@ -5,7 +5,7 @@
 edition = "2021"
 rust-version = "1.100.1"
 name = "rca-event-listener"
-version = "0.1.0"
+version = "0.1.1"
 authors = [
     "Stjepan Glavina <stjepang@gmail.com>",
     "John Nunley <dev@notgull.net>",

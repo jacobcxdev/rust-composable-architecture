@@ -2,6 +2,17 @@
 
 This file records notable changes to RCA.
 
+## 0.1.1
+
+### SQLite
+
+- Fixed a disk space leak when an application repeatedly opened a database, wrote to it, and closed it.
+  RCA now closes its read-only connection first. This lets SQLite reclaim the write-ahead log (WAL) when the last connection closes.
+- If a connection hook panics during cleanup, `Database::close` reports `ErrorKind::WorkerLost`.
+  Live queries report the failure and keep their last result, if any.
+
+No API changes or database migrations are required. The minimum Rust version and feature flags are unchanged.
+
 ## 0.1.0
 
 RCA adds a Store, feature composition, and testing tools to the snapshot-only preview.

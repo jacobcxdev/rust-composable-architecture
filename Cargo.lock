@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "rca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-executor",
  "rca-core",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "rca-async-channel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concurrent-queue",
  "easy-parallel",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "rca-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concurrent-queue",
  "crossbeam-utils",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "rca-dependencies"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-executor",
  "rca-macros",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "rca-diesel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bigdecimal",
  "bitflags",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "rca-diesel-derives"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cfg-if",
  "diesel_attribute_parser",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "rca-diesel-migrations"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cfg-if",
  "dotenvy",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "rca-event-listener"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrayvec",
  "criterion",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "rca-event-listener-strategy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-lite",
  "pin-project-lite",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "rca-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "diesel_attribute_parser",
  "futures-executor",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "rca-persistence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dhat",
  "futures-executor",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "rca-sharing"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-executor",
 ]
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "rca-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-channel",
  "futures-executor",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "rca-test"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concurrent-queue",
  "divan",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "rca-tokio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dhat",
  "divan",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "rust-composable-architecture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rca",
 ]
