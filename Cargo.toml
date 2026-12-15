@@ -23,7 +23,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -32,14 +32,14 @@ keywords = ["architecture", "state-management", "unidirectional", "async"]
 categories = ["asynchronous", "rust-patterns"]
 
 [workspace.dependencies]
-rca-core = { path = "crates/rca-core", version = "=0.1.0" }
-rca-dependencies = { path = "crates/rca-dependencies", version = "=0.1.0" }
-rca-sharing = { path = "crates/rca-sharing", version = "=0.1.0" }
-rca-test = { path = "crates/rca-test", version = "=0.1.0" }
-rca-persistence = { path = "crates/rca-persistence", version = "=0.1.0" }
-async-channel = { package = "rca-async-channel", path = "dependencies/rca-async-channel", version = "=0.1.0" }
+rca-core = { path = "crates/rca-core", version = "=0.1.1" }
+rca-dependencies = { path = "crates/rca-dependencies", version = "=0.1.1" }
+rca-sharing = { path = "crates/rca-sharing", version = "=0.1.1" }
+rca-test = { path = "crates/rca-test", version = "=0.1.1" }
+rca-persistence = { path = "crates/rca-persistence", version = "=0.1.1" }
+async-channel = { package = "rca-async-channel", path = "dependencies/rca-async-channel", version = "=0.1.1" }
 concurrent-queue = "2.5.0"
-event-listener = { package = "rca-event-listener", path = "dependencies/rca-event-listener", version = "=0.1.0" }
+event-listener = { package = "rca-event-listener", path = "dependencies/rca-event-listener", version = "=0.1.1" }
 futures-core = "0.3.34"
 # Single-value replies need only alloc. Avoid building the unused multi-message channel.
 futures-channel = { version = "0.3.34", default-features = false, features = ["alloc"] }
@@ -51,8 +51,8 @@ trybuild = "1.0.120"
 ui_test = { version = "=0.30.6", default-features = false, features = ["rustc"] }
 divan = "0.1.21"
 dhat = "0.3.3"
-diesel = { package = "rca-diesel", path = "dependencies/rca-diesel", version = "=0.1.0", default-features = false }
-diesel_migrations = { package = "rca-diesel-migrations", path = "dependencies/rca-diesel-migrations", version = "=0.1.0" }
+diesel = { package = "rca-diesel", path = "dependencies/rca-diesel", version = "=0.1.1", default-features = false }
+diesel_migrations = { package = "rca-diesel-migrations", path = "dependencies/rca-diesel-migrations", version = "=0.1.1" }
 libsqlite3-sys = { version = "0.40.0", default-features = false }
 rusqlite = { version = "0.43.0", default-features = false }
 proptest = "1.11.0"

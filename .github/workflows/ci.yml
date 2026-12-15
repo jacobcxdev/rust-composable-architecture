@@ -673,10 +673,11 @@ jobs:
               run: |
                   set -euo pipefail
                   root="$PWD"
-                  baseline="$root/.ci-profile-baseline"
+                  baseline="$RUNNER_TEMP/task-fold-baseline"
                   build_parent="$(dirname "$root")"
                   output="$RUNNER_TEMP/task-fold-tools"
                   mkdir "$output"
+                  git -C "$root/.ci-profile-baseline" worktree add --detach "$baseline" "$PROFILE_BASELINE"
                   test "$(git -C "$baseline" rev-parse HEAD)" = "$PROFILE_BASELINE"
                   git diff --exit-code HEAD
                   git -C "$baseline" diff --exit-code HEAD
@@ -684,10 +685,12 @@ jobs:
                   core=crates/rca-core
                   test -f "$baseline/$core/Cargo.toml"
                   archive="$RUNNER_TEMP/task-fold-fixture.tar"
-                  git archive --output="$archive" HEAD -- "$fixture"
+                  git archive --output="$archive" HEAD -- "$fixture" ":(exclude)$fixture/Cargo.lock"
                   tar -xf "$archive" -C "$baseline"
                   rm -- "$archive"
-                  inputs=("$fixture")
+                  python3 scripts/check_profile_inputs.py --stage-lock "$baseline"
+                  shasum -a 256 "$root/$fixture/Cargo.lock" "$baseline/$fixture/Cargo.lock" > "$output/locks.sha256"
+                  inputs=("$fixture" ":(exclude)$fixture/Cargo.lock")
                   exclusions=(":!$fixture")
                   for file in src/allocation_test/child.rs tests/named_operation_allocations.rs tests/fold_costs.rs tests/fold/local_driver.rs; do
                       inputs+=("$core/$file")
@@ -698,6 +701,7 @@ jobs:
                   git ls-files -z -- "${inputs[@]}" | xargs -0 shasum -a 256 > "$output/harness.sha256"
                   production_check() {
                       python3 "$root/scripts/check_profile_inputs.py" "$baseline"
+                      shasum -a 256 -c "$output/locks.sha256"
                       (cd "$baseline" && shasum -a 256 -c "$output/harness.sha256") > "$output/baseline-harness-check.txt"
                       git -C "$baseline" diff --exit-code HEAD -- . "${exclusions[@]}"
                   }

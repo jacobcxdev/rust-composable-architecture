@@ -25,7 +25,11 @@ toolchain_bin=$(dirname "${RUSTC:-$(rustup which --toolchain 1.100.1 cargo)}")
 export PATH="${toolchain_bin}:${PATH}"
 registry_ssh_keygen=$(command -v ssh-keygen)
 
-package_version='0.1.0'
+package_version=$(python3 -c '
+import tomllib
+with open("Cargo.toml", "rb") as manifest:
+    print(tomllib.load(manifest)["workspace"]["package"]["version"])
+')
 package_rust_version='1.100.1'
 expected_rustc="rustc ${package_rust_version}"
 expected_cargo="cargo ${package_rust_version}"

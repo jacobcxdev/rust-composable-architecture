@@ -2,6 +2,26 @@
 
 This file records notable changes to RCA.
 
+## 0.1.1
+
+### SQLite
+
+- Fixed a disk space leak when an application repeatedly opened a database, wrote to it, and closed it.
+  RCA now closes its read-only connection first. This lets SQLite reclaim the write-ahead log (WAL) when the last connection closes.
+- If a connection hook panics during cleanup, `Database::close` reports `ErrorKind::WorkerLost`.
+  Live queries report the failure and keep their last result, if any.
+  If reader cleanup fails, queued writes now report the failure without waiting for an active write to finish.
+
+No API changes or database migrations are required. The minimum Rust version and feature flags are unchanged.
+
+### Dependencies
+
+- The optional JSON support in `rca-sqlite` and `rca-diesel` now requires `serde_json` 1.0.157 or later in the 1.x series.
+  This addresses [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html), and
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html).
+  If your application pins an older version, update that pin before upgrading.
+
 ## 0.1.0
 
 RCA adds a Store, feature composition, and testing tools to the snapshot-only preview.

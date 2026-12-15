@@ -9,7 +9,7 @@
 
 ## Fork changes
 
-The Cargo package is named `rca-diesel-derives`, version `0.1.0`; the proc-macro library retains the name `diesel_derives`. The edition (2024), declared minimum Rust version (1.88.0), and empty default feature set match upstream.
+The Cargo package is named `rca-diesel-derives`. The proc-macro library keeps the name `diesel_derives`. The edition (2024), declared minimum Rust version (1.88.0), and empty default feature set match upstream.
 
 The fork retains the SQLite selector and the 32-, 64-, and 128-column table settings. It renames upstream's `with-deprecated` feature to `deprecated` in the manifest, macro declarations, and tests. It still forwards to `diesel_attribute_parser/with-deprecated`; `without-deprecated` and its precedence are unchanged. The package description and keywords identify the SQLite macros, and the package uses the database category and repository link.
 

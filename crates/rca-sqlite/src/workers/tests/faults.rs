@@ -66,6 +66,65 @@ fn lost_reply_after_writer_entry_is_unknown_and_does_not_strand_the_next_write()
 }
 
 #[test]
+fn failed_reader_cleanup_rejects_writes_before_the_active_write_finishes() {
+    use diesel::sqlite::{SqliteChangeOps, SqliteUpdateRouter};
+    use futures_util::FutureExt as _;
+
+    let (dir, workers) = open(spawn_native);
+    let db = Database { workers };
+    wait(db.read_with(|conn| {
+        let hook = PanicOnDrop;
+        conn.on_update(
+            SqliteUpdateRouter::new().on_any(SqliteChangeOps::ALL, move |_| {
+                let _ = &hook;
+            }),
+        );
+        Ok(())
+    }))
+    .unwrap();
+    let mut live = wait(db.observe(RejectChanged)).unwrap();
+    assert!(matches!(wait(live.next()), Some(QueryState::Ready(value)) if *value == 0));
+
+    let (entered, started) = mpsc::channel();
+    let (resume, parked) = mpsc::channel();
+    let mut active = Box::pin(db.write(move |conn| {
+        conn.batch_execute("PRAGMA user_version = 7")?;
+        entered.send(()).unwrap();
+        parked.recv_timeout(LIMIT).unwrap();
+        Ok::<_, diesel::result::Error>(())
+    }));
+    pending(active.as_mut(), Waker::noop());
+    started.recv_timeout(LIMIT).unwrap();
+    let mut queued = Box::pin(db.write(|_| -> Result<(), ()> { panic!("queued write ran") }));
+    pending(queued.as_mut(), Waker::noop());
+
+    // Take the last-owner cut without a racing close thread. The reader must
+    // reject the queued write before it reports the failure to subscribers.
+    db.workers.0.queues.stop(false);
+    assert!(
+        matches!(wait(live.next()), Some(QueryState::Closed(Some(cause), Some(last)))
+        if cause.kind() == ErrorKind::WorkerLost && *last == 0)
+    );
+    let rejected = queued.now_or_never();
+    resume.send(()).unwrap();
+    wait(active).unwrap();
+    assert_eq!(wait(db.close()).unwrap_err().kind(), ErrorKind::WorkerLost);
+    assert!(
+        matches!(rejected, Some(Err(WriteError::Database(error))) if error.kind() == ErrorKind::WorkerLost)
+    );
+
+    let reopened = wait(Database::builder(dir.path().join("workers.sqlite")).open()).unwrap();
+    let version = wait(reopened.read_with(|conn| {
+        Ok(diesel::sql_query("PRAGMA user_version")
+            .get_result::<Version>(conn)?
+            .user_version)
+    }))
+    .unwrap();
+    assert_eq!(version, 7);
+    wait(reopened.close()).unwrap();
+}
+
+#[test]
 fn writer_capacity_panic_rejects_the_just_dequeued_write_before_entry() {
     let (_dir, workers) = open(spawn_native);
     let (entered, started) = mpsc::channel();

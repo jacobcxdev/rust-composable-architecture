@@ -234,6 +234,10 @@ Once shutdown starts, dropping a close future does not stop cleanup.
 If the operating system cannot start the cleanup thread, `close` returns an error. The workers can still finish writes they already accepted.
 Only a successful close proves that both workers stopped. The [worker tests](../../crates/rca-sqlite/tests/workers.rs) exercise normal shutdown and worker failure.
 
+Closing one database owner does not close other connections to the same file.
+SQLite can keep the write-ahead log (`-wal`) while another connection is open.
+Do not delete it yourself. It can still contain committed changes.
+
 Use `Error::operation`, `kind`, and the optional `sqlite_code` for diagnostics.
 Default error formatting omits paths, bound values, and rows. Underlying errors, application errors, and SQL traces can contain those values.
 Do not write them to logs without redaction.

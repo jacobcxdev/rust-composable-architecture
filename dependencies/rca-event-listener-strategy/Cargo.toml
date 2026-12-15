@@ -5,7 +5,7 @@
 edition = "2021"
 rust-version = "1.100.1"
 name = "rca-event-listener-strategy"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["John Nunley <dev@notgull.net>"]
 build = false
 exclude = ["/.*"]
@@ -57,7 +57,7 @@ path = "tests/public_contracts.rs"
 
 [dependencies.event-listener]
 package = "rca-event-listener"
-version = "=0.1.0"
+version = "=0.1.1"
 path = "../rca-event-listener"
 default-features = false
 

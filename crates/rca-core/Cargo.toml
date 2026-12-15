@@ -42,7 +42,7 @@ triomphe.workspace = true
 
 [dev-dependencies]
 async-channel.workspace = true
-rca-macros = { path = "../rca-macros", version = "=0.1.0" }
+rca-macros = { path = "../rca-macros", version = "=0.1.1" }
 divan.workspace = true
 concurrent-queue = { workspace = true, features = ["loom"] }
 dhat.workspace = true

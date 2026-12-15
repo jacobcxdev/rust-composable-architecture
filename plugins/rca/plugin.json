@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "rca",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Build and test headless applications with Rust Composable Architecture, or contribute to RCA itself.",
   "author": {
     "name": "Jacob Clayden"

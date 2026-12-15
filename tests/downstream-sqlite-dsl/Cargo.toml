@@ -6,4 +6,4 @@ rust-version = "1.100.1"
 publish = false
 
 [dependencies]
-gen = { package = "rca-sqlite", version = "=0.1.0", registry = "rca-local", default-features = false, features = ["derive"] }
+gen = { package = "rca-sqlite", version = "=0.1.1", registry = "rca-local", default-features = false, features = ["derive"] }

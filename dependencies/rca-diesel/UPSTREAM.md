@@ -11,10 +11,10 @@ that they maintain or endorse this fork.
 
 ## Fork changes
 
-The fork uses package name `rca-diesel`, version `0.1.0`, and library name
-`diesel`. It retains upstream's edition 2024, declared Rust 1.88.0 minimum,
-and default behaviour. The dependency named
-`diesel_derives` selects `rca-diesel-derives` at exactly `0.1.0`.
+The fork uses package name `rca-diesel` and library name `diesel`.
+It retains upstream's edition 2024, declared Rust 1.88.0 minimum, and default behaviour.
+The dependency named `diesel_derives` selects `rca-diesel-derives` at the same exact version as the fork.
+The optional JSON support requires `serde_json` 1.0.157 or later in the 1.x series.
 The [README](README.md) describes the RCA fork; Diesel's
 [original README](https://docs.rs/crate/diesel/2.4.0/source/README.md)
 describes the upstream project.

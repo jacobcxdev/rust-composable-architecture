@@ -77,26 +77,7 @@ case "${1:-}" in
         # The profiler is the common downstream consumer, not the product.
         git archive --format=tar --output="$archive" HEAD -- "$fixture/src" "$fixture/Cargo.toml" "$fixture/tests/support/mod.rs"
         tar -xf "$archive" -C "$base_source"
-        python3 scripts/check_profile_inputs.py "$base_source"
-        # Copy only the profiler's own lockfile entry. Keep the reference's
-        # package records for its dependencies. Cargo checks the result with --locked.
-        python3 - "$fixture/Cargo.lock" "$base_source/$fixture/Cargo.lock" <<'PY'
-from pathlib import Path
-import sys
-import tomllib
-
-def consumer(parts):
-    (index,) = (i for i, part in enumerate(parts[1:], 1)
-                if tomllib.loads(part)["name"] == "rca-performance-profile")
-    return index
-
-candidate, baseline = map(Path, sys.argv[1:])
-separator = "\n[[package]]\n"
-original = baseline.read_text().split(separator)
-current = candidate.read_text().split(separator)
-original[consumer(original)] = current[consumer(current)]
-baseline.write_text(separator.join(original))
-PY
+        python3 scripts/check_profile_inputs.py --stage-lock "$base_source"
         git rev-parse "$comparison:$fixture/Cargo.lock" "HEAD:$fixture/Cargo.lock" \
             "HEAD:$fixture/Cargo.toml" "HEAD:$fixture/src" > "$result/consumer-input-objects.txt"
         ;;

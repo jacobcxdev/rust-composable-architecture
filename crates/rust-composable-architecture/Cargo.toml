@@ -23,7 +23,7 @@ test-util = ["rca/test-util"]
 tokio = ["rca/tokio"]
 
 [dependencies]
-rca = { path = "../rca", version = "=0.1.0", default-features = false }
+rca = { path = "../rca", version = "=0.1.1", default-features = false }
 
 [lints]
 workspace = true

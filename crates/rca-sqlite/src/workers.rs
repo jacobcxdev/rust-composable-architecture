@@ -5,7 +5,7 @@ mod queues;
 mod tests;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -172,10 +172,11 @@ impl Workers {
                         reader.revoke();
                     }
                     let reading = Arc::clone(&workers);
+                    let (released, reader_released) = mpsc::sync_channel(1);
                     let reader_worker = launcher
                         .spawn("rca-sqlite-reader", move || {
                             let _ = reading.reader.worker.set(thread::current().id());
-                            serve_reader(reader, &reading, policy);
+                            serve_reader(reader, &reading, policy, &released);
                         })
                         .map_err(|cause| {
                             Error::caused(Operation::Open, ErrorKind::Open, Box::new(cause))
@@ -191,6 +192,7 @@ impl Workers {
                         write_policy,
                         &workers,
                         opening.take().expect("open reply belongs to writer"),
+                        reader_released,
                     );
                     Ok(())
                 });
@@ -436,6 +438,7 @@ fn serve_writer(
     mut policy: Option<crate::writer_policy::WriterPolicy>,
     queues: &Queues,
     opened: oneshot::Sender<Result<(), Error>>,
+    reader_released: mpsc::Receiver<()>,
 ) {
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         if let Some(initial_version) = policy.as_mut().and_then(|policy| policy.start(&mut conn)) {
@@ -452,6 +455,11 @@ fn serve_writer(
             if queues.lost() {
                 break;
             }
+        }
+        // Only a writable last connection can checkpoint the WAL on close.
+        // A failed writer must release any transaction lock without waiting.
+        if !queues.lost() {
+            let _ = reader_released.recv();
         }
     }));
     if outcome.is_err() {
@@ -471,6 +479,7 @@ fn serve_reader(
     conn: SqliteConnection,
     queues: &Queues,
     policy: Option<crate::ReaderPolicyReceipt>,
+    released: &mpsc::SyncSender<()>,
 ) {
     let mut reader = Reader {
         conn,
@@ -517,6 +526,16 @@ fn serve_reader(
         queues.stop(true);
     }
     queues.reject_stopped();
+    // Release SQLite before waiting for the writer. Keep subscriptions alive
+    // until we know whether either connection failed during cleanup.
+    let closed = catch_unwind(AssertUnwindSafe(|| drop(reader.conn)));
+    if closed.is_err() {
+        queues.stop(true);
+        // Normal close left writes queued to drain. They can no longer start,
+        // even if the writer is still inside the active transaction.
+        queues.reject_stopped();
+    }
+    let _ = released.send(());
     if reader
         .registry
         .close(failure.or_else(|| queues.terminal_cause()).as_ref())
@@ -525,6 +544,9 @@ fn serve_reader(
         queues.stop(true);
     }
     if let Some(payload) = panic {
+        discard_payload(payload);
+    }
+    if let Err(payload) = closed {
         discard_payload(payload);
     }
 }
