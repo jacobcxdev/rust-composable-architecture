@@ -167,6 +167,16 @@ Check the recorded commits, inputs, and individual results. A run on a pull requ
 The build log shows the combined Cargo build and the sizes before any separate stripping step.
 It does not establish individual build times or machine-specific limits. Allocation counts cannot replace timing, memory, or CPU measurements.
 
+Two allocation workloads depend on when threads run: 32 concurrent senders and one output mapped through 16 layers.
+For each workload, the focused check runs each executable in 64 fresh processes. The first launch counts.
+It rotates the order of the candidate and the two reference builds, then reverses each order.
+Every launch must meet its fixed limits. No launch can be dropped or retried.
+
+Compare allocation counts and bytes separately. Check each of four consecutive groups of 16 launches, then check the most expensive single launch for each build.
+Each group covers 512 committed sends or 1,600 mapped outputs per build.
+For each comparison, the two references must agree within 10% in both directions. The candidate must be within 10% of the lower cost or better.
+This compares equal amounts of work and the worst observed cost, not the order in which the operating system ran individual threads.
+
 For each affected machine-specific metric, use the required hardware and controls. Supply the [runner profile](#supply-the-private-runner-profile) where required.
 If the controller requires a complete suite, run that suite. Do not filter its results or count a partial capture as a pass.
 
