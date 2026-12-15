@@ -34,11 +34,11 @@ Latency is the time to one result. Throughput is the amount of completed work pe
 | Change | Evidence |
 | --- | --- |
 | Guidance or tests | Run the applicable documentation or behaviour checks. If neither product behaviour nor the measurement changed, no new performance measurement is necessary. |
-| Bug fix | Compare the repaired path and its caller with the parent revision. If the old path skipped required work, report the correction. Those costs do not describe equivalent operations. |
+| Bug fix | Measure the repaired path and its caller. If the parent revision did the same work correctly, compare their costs. Otherwise, report the cost of the correction separately. |
 | New capability | Compare old and new code with the capability off. On the new code, measure it enabled but unused, then in use. Include setup and cleanup. |
 | Optimisation | Before editing, name the expected saving and a possible cost. Compare against the parent. For a speed claim, measure completed work on a representative native host. |
 | Shared runtime, build, or dependency | Include the callers that use the changed component together. For a compiler upgrade, first measure unchanged RCA with both compilers. Then measure both RCA revisions with the new compiler. |
-| Release | Check the fixed budgets. If a previous full runtime release exists, also compare cumulative cost with that release. |
+| Release | [Select the release checks](#native-review-and-release) from the complete release diff and the history of each workload. |
 
 For example, an allocation reduction can save memory but increase the time taken by the slowest requests.
 Report both results. Do not average different costs into a score.
@@ -75,15 +75,49 @@ Native time, energy, and clean build costs require separate measurements. See [h
 
 ## Native review and release
 
-For a release, use the final reviewed candidate and the [release benchmark procedure](benchmarking.md#prepare-a-release-comparison).
-A fixed budget limits a measured cost, such as bytes per operation, without comparing two versions.
-The first full release must meet the 13 allocation limits on both macOS and Windows.
-A Linux instruction count or a green CI run cannot replace those measurements.
-The earlier preview contains no runtime for comparison. Measurements from an unreleased build do not set time or size limits for the first release.
+The [first full release](benchmarking.md#check-the-first-full-release) must meet all 13 fixed allocation limits on macOS and Windows.
+The preview contains no runtime for comparison. Two builds of the first release can test repeatability, not release-to-release performance.
 
-Two builds of the first release can help test the benchmark itself.
-Keep those results separate from the release decision. They cannot establish a regression or excuse a missed fixed budget.
-For later releases, the runtime and composition comparisons, their independent controls, and the 10% limit still apply.
+For later releases, the impact of the change determines which performance checks to run.
+Each applicable comparison keeps its 10% limit, independent controls, and hardware requirements.
+Fixed budgets, such as a maximum number of bytes per operation, apply independently.
+
+### Select the release workloads
+
+1. [Find the previous published runtime](benchmarking.md#prepare-a-release-comparison). Review the complete diff from that release to the signed candidate on `main`.
+2. For each workload, find the last revision with an actual measurement of each metric on each platform.
+   Review all changes since that **anchor**. Reuse or omission does not move it.
+   If no measurement exists, record that fact. Do not assume zero cost.
+3. Trace each change through direct and transitive callers. Include generated code, macros, manifests, lockfiles, dependencies, features, build configuration, compiler, and measurement tools.
+   Check runtime costs, clean builds, and executable sizes separately.
+4. Use the table to select the minimum scope. If the impact is uncertain, include the wider set of callers.
+   If you still cannot bound the impact, run the full native checks.
+
+| Release or change | Required scope |
+| --- | --- |
+| Patch | Measure the changed behaviour and all affected workloads. Include callers and cleanup. |
+| Minor | Include the patch scope, new capabilities, and their combined cost with existing features. Check the cumulative effect of earlier changes. |
+| Major or fundamental runtime change at any version | Run the full native runtime and composition suites on macOS and Windows. Include all supporting measurements. |
+
+For example, a SQLite shutdown fix needs a check of committed rows after the database reopens.
+The cost includes cleanup at close. An old path that skipped required cleanup cannot supply an equivalent comparison.
+A Store workload that never opens SQLite can still share build inputs with it.
+
+A new Store scheduler affects dispatch, timers, cancellation, and shutdown together.
+This fundamental change requires both full suites even in a patch.
+
+### Record the decision
+
+Before measurement, record one decision for each workload, platform, and metric:
+
+- **Measure.** Name the affected caller, useful result, reference, anchor, and applicable limits. Use the [benchmark procedure](benchmarking.md#prepare-a-release-comparison).
+- **Reuse.** Link the original passing result. [Check its inputs](#what-the-evidence-covers) against the release candidate and the required comparison. Keep the original measurement date and revision.
+- **Unaffected.** Explain why the changed code and inputs cannot affect this metric. This is not a pass or a new measurement.
+
+Neither a version number nor a file path exempts a workload. A skipped CI job supplies no result.
+If the candidate changes, review the decisions again. Do not narrow the scope after a failed or inconclusive result.
+
+### Check the release evidence
 
 Before accepting a release:
 

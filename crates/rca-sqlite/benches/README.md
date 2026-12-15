@@ -1,10 +1,11 @@
-# Measure SQLite commit and delivery costs
+# Measure SQLite commit, delivery, and shutdown costs
 
 These workloads measure how long a writer, a fresh reader, and live subscribers wait for the same commit.
-Each case updates a document in a temporary SQLite file 32 times.
+Each delivery case updates a document in a temporary SQLite file 32 times.
 The writer uses write-ahead logging (WAL) and `synchronous=FULL`.
 The workload checks the result bytes outside the timed intervals.
-A separate rusqlite connection checks the final contents of all 128 documents.
+For delivery cases, a separate rusqlite connection checks the final contents of all 128 documents.
+The shutdown case keeps no other connection open.
 
 ## Run a case
 
@@ -34,8 +35,19 @@ The executable also accepts one case name directly. With no argument or with `--
 | `long-payload` | One subscriber reads a 64 KiB document. |
 | `full-page` | One request joins and orders 128 documents. The changed row comes last. |
 | `churn` | One subscriber registers before each write. The workload drops the subscription after delivery. |
+| `last-owner` | Open a database, replace a 5 MiB document, and close the last owner. Repeat four times on the same file. |
 
 ## Read the results
+
+### Last owner
+
+The write-ahead log holds committed changes until SQLite copies them into the main file.
+Each `close` line gives the cycle number, nanoseconds spent waiting for `Database::close`, and log sizes in bytes before and after close.
+The test requires a non-empty log before close and an empty or absent log afterwards.
+After the last cycle, it reopens the file read-only and checks every byte of the final document.
+Do not compare close times with a version that left the log behind. It did less work.
+
+### Delivery
 
 Each `sample` line gives elapsed nanoseconds from the same start:
 

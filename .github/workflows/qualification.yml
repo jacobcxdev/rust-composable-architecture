@@ -1,0 +1,168 @@
+name: Focused qualification
+
+on:
+    workflow_dispatch:
+        inputs:
+            scope:
+                description: Checks to run on both native platforms
+                type: choice
+                required: true
+                options: [all, allocations, build, sqlite]
+    pull_request:
+        paths:
+            - .github/workflows/qualification.yml
+            - scripts/hosted_allocation_budgets.py
+            - scripts/tests/test_hosted_allocation_budgets.py
+
+permissions:
+    contents: read
+
+env:
+    RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+    reference:
+        if: github.event_name == 'pull_request' || inputs.scope != 'sqlite'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        outputs:
+            revision: ${{ steps.baseline.outputs.revision }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+            - name: Challenge allocation limits and control failures
+              if: github.event_name == 'pull_request' || inputs.scope != 'build'
+              run: python3 -B -m unittest scripts.tests.test_hosted_allocation_budgets scripts.tests.test_composition_windows_absolute
+            - name: Identify the published runtime and check workload identity
+              id: baseline
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  revision=$(python3 -B scripts/release_baseline.py revision)
+                  [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+                  test "$revision" != "$GITHUB_SHA"
+                  git merge-base --is-ancestor "$revision" "$GITHUB_SHA"
+                  echo "revision=$revision" >> "$GITHUB_OUTPUT"
+            - name: Require matching allocation workloads and limits
+              if: github.event_name == 'pull_request' || inputs.scope != 'build'
+              env:
+                  REFERENCE: ${{ steps.baseline.outputs.revision }}
+              run: |
+                  git diff --exit-code "$REFERENCE" "$GITHUB_SHA" -- \
+                    crates/rca-core/benches/composition.rs crates/rca-core/benches/composition \
+                    crates/rca-core/src/allocation_test/runner.rs scripts/fixtures/composition-zero.rs \
+                    scripts/composition-allocation-workloads.tsv benches/performance/composition-budgets.json
+
+    allocations:
+        needs: reference
+        if: github.event_name == 'pull_request' || inputs.scope == 'all' || inputs.scope == 'allocations'
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-26, windows-2025]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 45
+        steps:
+            - name: Preserve the workload files' exact bytes
+              if: runner.os == 'Windows'
+              run: git config --global core.autocrlf false
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+              with:
+                  toolchain: 1.100.1
+            - name: Check fixed costs and compare independent builds
+              env:
+                  REFERENCE: ${{ needs.reference.outputs.revision }}
+              run: |
+                  rustc -vV
+                  ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B scripts/hosted_allocation_budgets.py
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              if: always()
+              with:
+                  name: allocations-${{ matrix.os }}-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/allocation-results
+                  if-no-files-found: error
+                  retention-days: 14
+
+    build:
+        needs: reference
+        if: github.event_name == 'pull_request' || inputs.scope == 'all' || inputs.scope == 'build'
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-26, windows-2025]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+              with:
+                  toolchain: 1.100.1
+            - name: Build the release from an empty target
+              shell: bash
+              run: |
+                  rustc -vV
+                  df -h .
+                  test ! -e target
+                  cargo build --locked --release --workspace --all-features --features critical-section/std \
+                    --exclude rca-diesel --exclude rca-diesel-derives --exclude rca-diesel-migrations
+            - name: Record clean consumer builds and linked sizes for review
+              shell: bash
+              env:
+                  REFERENCE: ${{ needs.reference.outputs.revision }}
+              run: |
+                  git diff --exit-code "$REFERENCE" "$GITHUB_SHA" -- 'benches/compile/**/*.rs'
+                  for role in reference candidate control; do
+                      revision=$REFERENCE
+                      if [[ "$role" == candidate ]]; then revision=$GITHUB_SHA; fi
+                      source_dir=$(mktemp -d)
+                      git archive "$revision" | tar -x -C "$source_dir"
+                      (
+                          cd "$source_dir/benches/compile" || exit 1
+                          echo "$role $revision"
+                          cargo build --locked --release --workspace -j 1
+                          for name in direct composed-manual composed-macro scoped; do
+                              binary=target/release/rca-compile-$name
+                              if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+                              wc -c "$binary"
+                          done
+                      )
+                  done
+            - name: Exercise listener cleanup and cancellation through the runtime
+              shell: bash
+              run: |
+                  cargo test --locked -p rca-event-listener --test callback_contracts
+                  cargo test --locked -p rca-async-channel --tests
+                  cargo test --locked -p rca-core --test mailbox_wake
+                  cargo test --locked -p rca-tokio --test client_clock
+
+    sqlite:
+        if: github.event_name == 'pull_request' || inputs.scope == 'all' || inputs.scope == 'sqlite'
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-26, windows-2025]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 25
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+              with:
+                  toolchain: 1.100.1
+            - name: Check standalone shutdown, concurrent readers, and live delivery
+              shell: bash
+              run: |
+                  rustc -vV
+                  df -h .
+                  cargo test --locked -p rca-sqlite --test workers
+                  cargo bench --locked -p rca-sqlite --bench live_query_costs -- all
