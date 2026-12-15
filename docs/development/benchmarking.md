@@ -168,6 +168,8 @@ The build log shows the combined Cargo build and the sizes before any separate s
 It does not establish individual build times or machine-specific limits. Allocation counts cannot replace timing, memory, or CPU measurements.
 
 Two allocation workloads depend on when threads run: 32 concurrent senders and one output mapped through 16 layers.
+All three builds use the same verified fixture. Before counting allocations, the 32 senders meet at the start barrier once to initialise its lock.
+They wait there again for the measured start. All 32 sends and their completions still count.
 For each workload, the focused check runs each executable in 64 fresh processes. The first launch counts.
 It rotates the order of the candidate and the two reference builds, then reverses each order.
 Every launch must meet its fixed limits. No launch can be dropped or retried.

@@ -152,7 +152,13 @@ class RunnerTests(unittest.TestCase):
                     patch.object(runner, "source_hashes", wraps=runner.source_hashes) as inventories:
                 receipt = runner.stage_source(root, {"revision": REFERENCE, "tree": "tree"},
                                               product, {"common_workloads": {"files": files}})
-            self.assertEqual(inventories.call_count, 2)
+                self.assertEqual(inventories.call_count, 2)
+
+                # A missed copy would silently measure the archived workload.
+                with patch.object(runner.shutil, "copyfile"), \
+                        self.assertRaisesRegex(ValueError, "staged workload hash mismatch: bench.rs"):
+                    runner.stage_source(root, {"revision": REFERENCE, "tree": "tree"},
+                                        root / "mismatched", {"common_workloads": {"files": files}})
             self.assertEqual((product / "bench.rs").read_text(), "common measured work\n")
             self.assertEqual((product / "product.rs").read_bytes(), b"unchanged")
             self.assertNotEqual(receipt["original"]["bench.rs"], receipt["effective"]["bench.rs"])

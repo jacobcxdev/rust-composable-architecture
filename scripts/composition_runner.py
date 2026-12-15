@@ -141,9 +141,13 @@ def stage_source(source, identity, destination, protocol):
     with manifest.open("a", encoding="utf-8", newline="\n") as stream:
         stream.write('\n[[test]]\nname = "composition_zero"\npath = "tests/composition_qualification/main.rs"\n'
                      'harness = false\nrequired-features = ["allocation-measurement"]\n')
+    effective = source_hashes(destination)
+    for name, row in files.items():
+        if effective.get(name) != row["sha256"]:
+            raise ValueError(f"staged workload hash mismatch: {name}")
     return dict(root=str(destination), revision=identity["revision"], tree=identity["tree"],
                 adapters=["external-zero-host-v1"], common_workloads=files, original=original,
-                effective=source_hashes(destination))
+                effective=effective)
 
 
 def validate_staged_source(receipt_path):

@@ -1966,7 +1966,7 @@ impl Drop for LaunchingSenders {
 struct ConcurrentSendFixture {
     /// Serialises all producers through one scoped Store path.
     fixture: Fixture<ScopedBenchState, ScopedBenchAction>,
-    /// Releases the already-created producers exactly once.
+    /// Meets all producers during setup, then releases the measured batch.
     start: Arc<Barrier>,
     /// Rendezvous after launch, then acknowledges the completed measured batch.
     completed: Arc<Barrier>,
@@ -1976,7 +1976,7 @@ struct ConcurrentSendFixture {
     finished: Arc<AtomicUsize>,
     /// Retains workers until their batch completes, including unused-input cleanup.
     senders: Vec<std::thread::JoinHandle<()>>,
-    /// Records whether the caller has released the one-shot start barrier.
+    /// Records whether the caller has started the measured sends.
     started: Cell<bool>,
 }
 
@@ -2014,7 +2014,8 @@ impl ConcurrentSendFixture {
                     return;
                 }
                 drop(admitted);
-                // Finish construction-only channel work before sample timing.
+                // Initialise the start barrier before the allocation sample.
+                worker_start.wait();
                 worker_completed.wait();
                 worker_start.wait();
                 if let Ok(task) =
@@ -2030,6 +2031,7 @@ impl ConcurrentSendFixture {
         }
 
         let senders = launching.release();
+        start.wait();
         completed.wait();
 
         Self {
@@ -2043,7 +2045,7 @@ impl ConcurrentSendFixture {
         }
     }
 
-    /// Releases the one-shot start barrier, then waits for all producers to finish.
+    /// Starts the measured sends, then waits for all producers to finish.
     fn run(&self) {
         self.started.set(true);
         self.start.wait();
