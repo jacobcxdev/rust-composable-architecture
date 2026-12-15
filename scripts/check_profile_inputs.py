@@ -10,38 +10,49 @@ PROFILE = Path("tests/performance-profile")
 CONSUMER = "rca-performance-profile"
 
 
+def product_packages(packages):
+    """Follow Cargo's version- and source-qualified edges from the local libraries."""
+    if sum(pkg["name"] == CONSUMER for pkg in packages) != 1:
+        raise ValueError("expected one profiler per lockfile")
+
+    identities = {}
+    pending = []
+    for index, package in enumerate(packages):
+        name = package["name"]
+        versioned = f'{name} {package["version"]}'
+        keys = [name, versioned]
+        if "source" in package:
+            keys.append(f'{versioned} ({package["source"]})')
+        for key in keys:
+            identities.setdefault(key, []).append(index)
+        if "source" not in package and name != CONSUMER:
+            pending.append(index)
+
+    product = set()
+    while pending:
+        index = pending.pop()
+        if index in product:
+            continue
+        product.add(index)
+        for dependency in packages[index].get("dependencies", []):
+            matches = identities.get(dependency, [])
+            if len(matches) != 1:
+                raise ValueError(f"missing or ambiguous product dependency: {dependency}")
+            pending.append(matches[0])
+    if not product or any(packages[index]["name"] == CONSUMER for index in product):
+        raise ValueError("expected an independent profiler and a local product")
+    return product
+
+
 def profile_lock(baseline, candidate):
     """Use the candidate profiler, but retain the reference product's dependency graph."""
     separator = "\n[[package]]\n"
     header, *original = baseline.split(separator)
     current = candidate.split(separator)[1:]
-    packages = [tomllib.loads(block) for block in original]
-    names = [tomllib.loads(block)["name"] for block in current]
-    if names.count(CONSUMER) != 1 or sum(pkg["name"] == CONSUMER for pkg in packages) != 1:
-        raise ValueError("expected one profiler per lockfile")
-
-    # A name can refer to multiple versions. Conservatively keep all of them
-    # if the product uses any version. Cargo --locked rejects an incompatible mix.
-    dependencies = {}
-    pending = []
-    for package in packages:
-        name = package["name"]
-        if "source" not in package and name != CONSUMER:
-            pending.append(name)
-        dependencies.setdefault(name, set()).update(
-            item.split()[0] for item in package.get("dependencies", [])
-        )
-    product = set()
-    while pending:
-        name = pending.pop()
-        if name not in product:
-            product.add(name)
-            pending.extend(dependencies[name])
-
-    if CONSUMER in product or not product:
-        raise ValueError("expected an independent profiler and a local product")
-    blocks = [block for block, pkg in zip(original, packages) if pkg["name"] in product]
-    blocks.extend(block for block, name in zip(current, names) if name not in product)
+    blocks = []
+    for records, keep_product in ((original, True), (current, False)):
+        product = product_packages([tomllib.loads(block) for block in records])
+        blocks.extend(block for index, block in enumerate(records) if (index in product) == keep_product)
     return separator.join([header, *sorted(blocks, key=lambda block: block.splitlines()[0])])
 
 

@@ -213,6 +213,45 @@ esac
 
 
 class ProfileInputTests(unittest.TestCase):
+    def test_profiler_can_use_a_different_version_of_a_runtime_dependency(self):
+        def lock(version):
+            return f"""version = 4
+
+[[package]]
+name = "rca-performance-profile"
+version = "0.1.0"
+dependencies = ["rca-core", "shared 2.0.{version}"]
+
+[[package]]
+name = "rca-core"
+version = "0.1.{version}"
+dependencies = ["shared 1.0.{version}"]
+
+[[package]]
+name = "shared"
+version = "1.0.{version}"
+source = "registry+https://example.invalid"
+
+[[package]]
+name = "shared"
+version = "2.0.{version}"
+source = "registry+https://example.invalid"
+dependencies = ["private"]
+
+[[package]]
+name = "private"
+version = "0.1.{version}"
+source = "registry+https://example.invalid"
+"""
+
+        merged = check_profile_inputs.profile_lock(lock(0), lock(1))
+        packages = tomllib.loads(merged)["package"]
+        self.assertEqual([p["version"] for p in packages if p["name"] == "shared"], ["1.0.0", "2.0.1"])
+        self.assertEqual(next(p["version"] for p in packages if p["name"] == "private"), "0.1.1")
+        for edge in ("shared", "shared 9.0.0"):
+            with self.subTest(edge=edge), self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                check_profile_inputs.profile_lock(lock(0).replace("shared 1.0.0", edge), lock(1))
+
     def test_profiler_updates_do_not_replace_direct_or_transitive_product_dependencies(self):
         def lock(version):
             packages = [
