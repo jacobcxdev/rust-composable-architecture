@@ -1590,6 +1590,9 @@ elif name == "llvm-cov":
             (self.root / manifest).parent.mkdir(parents=True, exist_ok=True)
             (self.root / manifest).write_bytes((SCRIPT.parents[1] / manifest).read_bytes())
             (self.root / "Cargo.lock").write_bytes((SCRIPT.parents[1] / "Cargo.lock").read_bytes())
+            # Model the caller's exact dependency. The capture checks it against the real lockfile.
+            caller = tomllib.loads((self.root / fixture / "Cargo.toml").read_text())
+            driver_version = caller["dependencies"]["upstream-diesel"]["version"].removeprefix("=")
             manifests.append("Cargo.lock")
         subprocess.run(["git", "add", "--", "crates/rca-macros", *manifests], cwd=self.root, env=env, check=True)
         subprocess.run(["git", "-c", "user.name=Capture test", "-c", "user.email=test@example.invalid",
@@ -1644,7 +1647,7 @@ elif name == "llvm-cov":
                     for selected, pkg_id, manifest, features in (
                         ("rca_sqlite", f"path+file://{self.root / 'crates/rca-sqlite'}#0.1.0",
                          self.root / "crates/rca-sqlite/Cargo.toml", ["derive"]),
-                        ("diesel", f"path+{(self.root / 'dependencies/rca-diesel').as_uri()}#0.1.0",
+                        ("diesel", f"path+{(self.root / 'dependencies/rca-diesel').as_uri()}#{driver_version}",
                          self.root / "dependencies/rca-diesel/Cargo.toml", ["sqlite"]),
                     ):
                         library = target / f"lib{selected}-fixture.rlib"

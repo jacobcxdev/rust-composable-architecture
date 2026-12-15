@@ -9,7 +9,7 @@
 
 ## Fork changes
 
-The package is named `rca-diesel-migrations` and uses the library name `diesel_migrations`. Its `diesel` dependency selects [`rca-diesel`](../rca-diesel) at exactly `0.1.0` so migrations use the same connection and migration traits as the RCA Diesel fork. The migrations macro and internals remain registry dependencies. The fork manifest identifies SQLite migrations in its description and keywords, points to the RCA repository, and packages the new [README](README.md), this record, and the original manifest.
+The package is named `rca-diesel-migrations` and uses the library name `diesel_migrations`. Its `diesel` dependency selects [`rca-diesel`](../rca-diesel) at the same exact version so migrations use the same connection and migration traits as the RCA Diesel fork. The migrations macro and internals remain registry dependencies. The fork manifest identifies SQLite migrations in its description and keywords, points to the RCA repository, and packages the new [README](README.md), this record, and the original manifest.
 
 In [`src/errors.rs`](src/errors.rs), the transaction-block diagnostic links to Diesel's `2.4.x` documentation instead of deriving the link from the fork's package version. This preserves the exact error message emitted by upstream 2.4.0. The other six modules retain their upstream implementation. The fork's API documentation explains directory discovery, optional down migrations, version ordering, transaction settings, and progress messages. Its examples use the public source types without upstream-only fixtures.
 

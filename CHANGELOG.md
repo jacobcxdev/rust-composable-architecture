@@ -13,6 +13,14 @@ This file records notable changes to RCA.
 
 No API changes or database migrations are required. The minimum Rust version and feature flags are unchanged.
 
+### Dependencies
+
+- The optional JSON support in `rca-sqlite` and `rca-diesel` now requires `serde_json` 1.0.157 or later in the 1.x series.
+  This addresses [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html), and
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html).
+  If your application pins an older version, update that pin before upgrading.
+
 ## 0.1.0
 
 RCA adds a Store, feature composition, and testing tools to the snapshot-only preview.
