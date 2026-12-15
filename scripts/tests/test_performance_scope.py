@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -212,6 +213,40 @@ esac
 
 
 class ProfileInputTests(unittest.TestCase):
+    def test_profiler_updates_do_not_replace_direct_or_transitive_product_dependencies(self):
+        def lock(version):
+            packages = [
+                ("rca-performance-profile", ["rca-core", "report", "shared"], False),
+                ("rca-core", ["runtime 1." + version, "shared"], False),
+                ("runtime", ["indirect"], True),
+                ("indirect", [], True),
+                ("shared", [], True),
+                ("report", ["encoder"], True),
+                ("encoder", [], True),
+            ]
+            result = "version = 4\n"
+            for name, dependencies, external in packages:
+                result += f'\n[[package]]\nname = "{name}"\nversion = "1.{version}"\n'
+                if external:
+                    result += 'source = "registry+https://example.invalid"\n'
+                result += f"dependencies = {json.dumps(dependencies)}\n"
+            return result
+
+        merged = check_profile_inputs.profile_lock(lock("0.0"), lock("0.1"))
+        records = tomllib.loads(merged)["package"]
+        self.assertEqual({p["name"]: p["version"] for p in records}, {
+            "rca-performance-profile": "1.0.1", "report": "1.0.1", "encoder": "1.0.1",
+            "rca-core": "1.0.0", "runtime": "1.0.0", "indirect": "1.0.0", "shared": "1.0.0",
+        })
+        missing = lock("0.1").replace("rca-performance-profile", "other")
+        duplicate = lock("0.1") + '\n[[package]]\nname = "rca-performance-profile"\nversion = "2.0.0"\n'
+        for broken in (missing, duplicate):
+            with self.assertRaisesRegex(ValueError, "one profiler"):
+                check_profile_inputs.profile_lock(lock("0.0"), broken)
+        cyclic = lock("0.0").replace('["indirect"]', '["rca-performance-profile"]')
+        with self.assertRaisesRegex(ValueError, "independent profiler"):
+            check_profile_inputs.profile_lock(cyclic, lock("0.1"))
+
     def test_both_checkouts_must_use_the_same_unredirected_workload(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

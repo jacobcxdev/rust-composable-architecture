@@ -59,6 +59,9 @@ python3 scripts/performance_scope.py --base "$base" --head "$head"
 
 Unknown paths select all workload families. Include any affected caller the selection misses.
 For runtime changes, CI compares allocations for the same completed work. A compile-only change has no runtime allocation result.
+Both builds use the same profiler. In a temporary copy of the reference, CI updates the profiler and its private dependencies.
+It keeps the reference versions of all dependencies that RCA uses, including those it shares with the profiler.
+If Cargo cannot build that combination with `--locked`, the comparison stops without reporting a result.
 Native time, energy, and clean build costs require separate measurements. See [how CI selects checks](../../CONTRIBUTING.md#how-ci-selects-checks).
 
 | Selected family | Example of useful work |
