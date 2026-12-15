@@ -12,7 +12,7 @@ Cargo publishes `rca` before the package that depends on it.
 
 ## Before you tag
 
-1. Review every change on `origin/main` since the last release. For the first full release, review the whole project.
+1. Fetch `origin/main`. Review the complete diff from the last published release to the tip of `origin/main`. For the first full release, review the whole project.
 2. Complete the [documentation and skill review](#review-documentation-and-skills).
    Check the package versions, required continuous integration (CI) checks, and [release qualification](qualification.md).
 3. Check the existing Git tags, [GitHub releases](https://github.com/jacobcxdev/rust-composable-architecture/releases), and crates.io versions.
@@ -39,8 +39,15 @@ For the first full release, complete the [macOS and Windows allocation checks](b
 - For an existing two-parent merge, [check whether the original measurements apply](benchmarking.md#reuse-a-measured-pr-after-merge).
   If either platform lacks valid evidence for the release commit, measure that commit on that platform.
 
+For a later release:
+
+1. [Select the workloads](qualification.md#select-the-release-workloads) from the complete diff and the changes since each workload's last measurement.
+2. Before measurement, [record the decision](qualification.md#record-the-decision) for each workload, platform, and metric.
+3. [Run the required comparisons](benchmarking.md#prepare-a-release-comparison) on the signed commit. Check each fixed budget and independent control that applies.
+4. [Check the release evidence](qualification.md#check-the-release-evidence). If a required result is missing, failed, or inconclusive, stop before tagging.
+
 Keep the original receipts. Record the measured commit and the release commit separately, even when their trees match.
-For a later release, use the [comparison with the previous published runtime](benchmarking.md#prepare-a-release-comparison).
+The performance selection does not change the requirements for review, CI, production coverage, or packaged consumers.
 
 ### Review documentation and skills
 
@@ -107,7 +114,7 @@ Do not move the tag or retry with different files.
 
 ## Record the performance baseline
 
-The first full runtime release supplies the reference for later measurements. The preview contains no runtime to measure.
+Each published runtime release supplies the reference for the next release. The preview contains no runtime to measure.
 The tag identifies the source. The registry identifies the bytes that application authors can install. A GitHub Release page alone establishes neither fact.
 
 After all uploads finish, fetch the full release tag history. The resolver needs the local tags, an authenticated GitHub CLI, and access to crates.io.
@@ -124,7 +131,8 @@ If the registry has only a partial release or any identity differs, stop. Do not
 Keep a private copy of the record alongside the runner profile, ordered measurements, and guard receipts.
 Include the profile and measurement file hashes, toolchain, workloads, and benchmark rules.
 Another maintainer can then repeat the checks after the CI artefacts expire.
-Future qualification compares the candidate with the [last full published release](qualification.md#native-review-and-release).
+Keep the [measurement anchor](qualification.md#select-the-release-workloads) for each workload, platform, and metric alongside this record.
+Advance only the anchors for fresh, valid measurements. A new release tag alone does not reset the history of costs.
 
 ## Later releases: use trusted publishing
 

@@ -1,8 +1,8 @@
-//! Times durable commits, fresh reader replies, and live deliveries separately.
+//! Times durable commits, fresh reads, live deliveries, and last-owner cleanup.
 //!
 //! Pass `all` or one case name to the executable. Each case creates a
-//! local WAL database. CSV times are nanoseconds from submission, not additive
-//! stages. The fresh read is not a barrier for every live query. A dash means
+//! local WAL database. Delivery times are nanoseconds from submission, not
+//! additive stages. The fresh read is not a barrier for every live query. A dash means
 //! there was no subscriber. No timing is a pass/fail threshold.
 
 mod fixture;
@@ -11,6 +11,7 @@ use std::env;
 use std::sync::{Arc, atomic::Ordering, mpsc};
 use std::time::{Duration, Instant};
 
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use fixture::{Answer, Case, Counts, Topic, docs, payload};
 use futures_executor::block_on;
@@ -33,6 +34,10 @@ fn main() {
         args.all(|arg| arg == "--bench"),
         "expected at most one case name"
     );
+    if selected == "last-owner" {
+        last_owner();
+        return;
+    }
     println!("sample,case,step,ack_ns,reader_ns,first_receipt_ns,last_receipt_ns");
     if selected == "--test" {
         run(Case::One, 1);
@@ -43,10 +48,61 @@ fn main() {
             run(case, WRITES);
         }
     }
-    assert!(
-        selected == "all" || Case::ALL.iter().any(|case| case.name() == selected),
-        "unknown case name"
-    );
+    if selected == "all" {
+        last_owner();
+    } else {
+        assert!(
+            Case::ALL.iter().any(|case| case.name() == selected),
+            "unknown case name"
+        );
+    }
+}
+
+/// Measures cleanup before any other connection can checkpoint the log.
+fn last_owner() {
+    const BYTES: usize = 5 * 1024 * 1024;
+    const CYCLES: u8 = 4;
+
+    let dir = tempfile::tempdir().expect("temporary benchmark directory");
+    let path = dir.path().join("owner.sqlite");
+    let wal = dir.path().join("owner.sqlite-wal");
+
+    for step in 1..=CYCLES {
+        let db = block_on(Database::builder(&path).create_if_missing(true).open())
+            .expect("open benchmark database");
+        fixture::check_settings(&db);
+        let body = vec![step; BYTES];
+        block_on(db.write(move |conn| {
+            conn.batch_execute(
+                "CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, body BLOB)",
+            )?;
+            diesel::sql_query("INSERT OR REPLACE INTO docs VALUES (1, ?)")
+                .bind::<diesel::sql_types::Binary, _>(body)
+                .execute(conn)
+        }))
+        .expect("replace document");
+
+        let before = wal.metadata().expect("log after commit").len();
+        assert!(before > 0, "no log to reclaim");
+        let start = Instant::now();
+        block_on(db.close()).expect("close final owner");
+        let elapsed = start.elapsed().as_nanos();
+        let after = match wal.metadata() {
+            Ok(file) => file.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("cannot inspect log: {error}"),
+        };
+        println!("close,{step},close_ns={elapsed},wal_before={before},wal_after={after}");
+        assert_eq!(after, 0, "last close left a log");
+    }
+
+    let oracle =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen read-only");
+    let saved: Vec<u8> = oracle
+        .query_row("SELECT body FROM docs WHERE id = 1", [], |row| row.get(0))
+        .expect("read final document");
+    assert!(saved == vec![CYCLES; BYTES], "wrong document after reopen");
 }
 
 fn ready(state: QueryState<Answer>) -> Arc<Answer> {

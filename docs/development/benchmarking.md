@@ -78,7 +78,7 @@ For controlled task costs, use the [separate task profiler](../../tests/performa
 
 ### Investigate cancellation or a slow build on Windows
 
-Use these optional checks to investigate a change before the full release capture.
+Use these optional checks to investigate a change before release qualification.
 Use the [guarded Windows host](#measure-on-windows). Retain the guard's receipt for the controller and all children.
 Both checks use both run orders and an unchanged control. Neither can qualify a release.
 
@@ -123,7 +123,7 @@ A failed candidate with an unstable control does not establish the cause. Read t
 
 ## Prepare a release comparison
 
-Release checks use fixed budgets on macOS and Windows. When a previous runtime release exists, they also compare the two releases.
+Release checks use fixed budgets on macOS and Windows. Later releases also need comparisons for the [affected workloads](qualification.md#select-the-release-workloads).
 The runtime suite measures the Store, effects, scheduling, and shutdown.
 The composition suite measures the cost of combining features, including the cost to build applications.
 A platform result cannot qualify another platform.
@@ -144,8 +144,35 @@ A platform result cannot qualify another platform.
    If the resolver returns `none`, report “no prior released runtime”. Follow the [first-release budget checks](#check-the-first-full-release).
    If the lookup fails, stop. A failed lookup does not mean that no release exists.
 
-4. Before measurement, record the workloads, useful results, limits, run order, and stopping rules.
+4. For a later release, [record the decision](qualification.md#record-the-decision) for each workload, platform, and metric.
+   If the last measurement predates the reference, check the cumulative change since that anchor too.
+   If intermediate changes can affect the result, include a separate comparison against the anchor.
+5. Before measurement, record the useful results, limits, controls, run order, and stopping rules.
+   If the published reference completes equivalent work, compare costs. For new work, report costs without a relative claim.
    If a result is inconclusive, use only the extension its rules permit. Do not discard slow runs or retry for a pass.
+
+### Choose how to measure a later release
+
+For portable checks, you can run [Focused qualification](../../.github/workflows/qualification.yml) manually on the reviewed commit on `main`.
+Select a scope for both macOS and Windows:
+
+| Scope | Evidence |
+| --- | --- |
+| `build` | A clean release build and selected runtime tests. It also builds the four consumers from scratch on each revision and reports file sizes. |
+| `allocations` | All 13 fixed limits and a comparison with the published reference. A second reference build checks repeatability. The workloads and budgets must match. |
+| `sqlite` | Worker tests and [commit, delivery, and shutdown measurements](../../crates/rca-sqlite/benches/README.md) on the candidate. |
+| `all` | All three checks, not the full native suites. |
+
+Check the recorded commits, inputs, and individual results. A run on a pull request tests the workflow, not the release commit.
+The build log shows the combined Cargo build and the sizes before any separate stripping step.
+It does not establish individual build times or machine-specific limits. Allocation counts cannot replace timing, memory, or CPU measurements.
+
+For each affected machine-specific metric, use the required hardware and controls. Supply the [runner profile](#supply-the-private-runner-profile) where required.
+If the controller requires a complete suite, run that suite. Do not filter its results or count a partial capture as a pass.
+
+For example, a macro can increase build time without a change in runtime behaviour.
+Compare the affected [consumer builds](../../benches/compile/README.md) and stripped executables.
+If the expansion changes the code that runs, include the affected runtime workloads too.
 
 ### Check the first full release
 
@@ -243,7 +270,8 @@ Three allocation limits require zero. Run the allocation workloads and both Wind
 In `scoped_concurrent_senders_32`, each producer counts a successful send after the Store commits the action.
 It then waits for the work that the action started. The benchmark checks both counts and the final state.
 
-For a release with a previous runtime, the composition controller compares the candidate with the reference and two independent reference builds with each other.
+In a complete composition run, the controller compares the candidate with the reference.
+It also compares two independent reference builds with each other.
 Both comparisons and every absolute check must pass. A missing sample or a failed control invalidates the comparison.
 If the two reference builds disagree, the run cannot tell you whether the candidate changed performance.
 Clean builds start from empty targets. An empty target does not clear the operating system's file cache.
@@ -339,7 +367,7 @@ python -B scripts/capture-windows-performance.py --experimental-rank `
 python -B scripts/capture-windows-performance.py --verify-experimental-rank $native --release-reference --jq $jqPath
 ```
 
-Passing requires all [54 workloads](../../benches/performance/scenarios.txt). A conclusive rejection stops the capture, so a failed result need not contain later workloads.
+The full runtime comparison requires all [54 workloads](../../benches/performance/scenarios.txt). A conclusive rejection stops the capture, so a failed result need not contain later workloads.
 For each workload, the collector can stop sampling once the remaining permitted observations cannot change the decision.
 The limits are 42 normal pairs, ten pairs for the scheduler-budget workload, and six pairs for allocations.
 Require `numerical_decision: pass`. A successful replay of a failing result is not a pass.
@@ -376,7 +404,7 @@ python -B scripts/check_windows_performance_inputs.py --native $native --composi
 ```
 
 This check compares source, host, and toolchain identities. It does not decide whether all costs passed or whether both CPU profiles are present.
-For a comparison with a released reference, require both numerical passes, the support measurements, both CPU profiles, and successful guard receipts.
+For full Windows qualification, require both numerical passes, the support measurements, both CPU profiles, and successful guard receipts.
 
 ## Read and retain the result
 
