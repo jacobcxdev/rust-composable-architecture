@@ -59,8 +59,8 @@ fn pending<F: Future>(future: Pin<&mut F>) {
     );
 }
 
-/// Opens a single-slot owner and a separate connection for committed-row checks.
-fn open() -> (tempfile::TempDir, Database, Connection) {
+/// Opens a single-slot owner without keeping another connection to the file.
+fn open_owner() -> (tempfile::TempDir, Database, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue.sqlite");
     let db = wait(
@@ -71,6 +71,12 @@ fn open() -> (tempfile::TempDir, Database, Connection) {
             .open(),
     )
     .unwrap();
+    (dir, db, path)
+}
+
+/// Keeps a separate connection for committed-row checks.
+fn open() -> (tempfile::TempDir, Database, Connection) {
+    let (dir, db, path) = open_owner();
     let oracle = Connection::open(path).unwrap();
     (dir, db, oracle)
 }
@@ -84,6 +90,62 @@ fn ids(oracle: &Connection) -> Vec<i64> {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+}
+
+/// Checks the log before opening a writable connection that might clean it up.
+fn assert_wal_reclaimed(path: &std::path::Path) {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match std::fs::metadata(wal) {
+        Ok(file) => assert_eq!(file.len(), 0),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+}
+
+#[test]
+fn closing_the_last_owner_reclaims_the_write_ahead_log_on_each_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.sqlite");
+
+    for _ in 0..4 {
+        let db = wait(Database::builder(&path).create_if_missing(true).open()).unwrap();
+        wait(db.write(|conn| {
+            conn.batch_execute(
+                "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY);
+                 INSERT INTO events DEFAULT VALUES;",
+            )
+        }))
+        .unwrap();
+        wait(db.close()).unwrap();
+        assert_wal_reclaimed(&path);
+    }
+    assert_eq!(ids(&Connection::open(path).unwrap()), [1, 2, 3, 4]);
+}
+
+#[test]
+fn closing_one_owner_preserves_another_owners_snapshot_and_later_writes() {
+    let (_dir, db, path) = open_owner();
+    let other = wait(Database::open(&path)).unwrap();
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let mut reading = Box::pin(other.read_with(move |conn| {
+        let before = count(conn)?;
+        entered.send(()).unwrap();
+        resume.recv_timeout(DEADLINE).unwrap();
+        Ok((before, count(conn)?))
+    }));
+    pending(reading.as_mut());
+    started.recv_timeout(DEADLINE).unwrap();
+
+    wait(db.write(|conn| conn.batch_execute("INSERT INTO events VALUES (1)"))).unwrap();
+    wait(db.close()).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(wait(reading).unwrap(), (0, 0));
+    assert_eq!(wait(other.read_with(count)).unwrap(), 1);
+    wait(other.write(|conn| conn.batch_execute("INSERT INTO events VALUES (2)"))).unwrap();
+    wait(other.close()).unwrap();
+    assert_wal_reclaimed(&path);
+    assert_eq!(ids(&Connection::open(path).unwrap()), [1, 2]);
 }
 
 #[test]
@@ -151,6 +213,16 @@ fn dropped_close_waiter_stops_admission_and_drains_only_admitted_writes() {
 #[test]
 fn writer_unwind_distinguishes_started_from_queued_transactions() {
     let (_dir, db, oracle) = open();
+    let (reading, started_read) = mpsc::channel();
+    let (release_read, resume_read) = mpsc::channel();
+    let mut read = Box::pin(db.read_with(move |conn| {
+        reading.send(count(conn)?).unwrap();
+        resume_read.recv_timeout(DEADLINE).unwrap();
+        count(conn)
+    }));
+    pending(read.as_mut());
+    assert_eq!(started_read.recv_timeout(DEADLINE).unwrap(), 0);
+
     let (entered, started) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let mut running = Box::pin(db.write(move |conn| -> Result<(), diesel::result::Error> {
@@ -171,6 +243,10 @@ fn writer_unwind_distinguishes_started_from_queued_transactions() {
     assert!(
         matches!(wait(queued), Err(WriteError::Database(error)) if error.kind() == ErrorKind::WorkerLost)
     );
+    // The failed writer must release its lock before waiting for this reader.
+    oracle.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+    release_read.send(()).unwrap();
+    assert_eq!(wait(read).unwrap(), 0);
     assert_eq!(wait(db.close()).unwrap_err().kind(), ErrorKind::WorkerLost);
     assert_eq!(ids(&oracle), Vec::<i64>::new());
 }
@@ -332,6 +408,47 @@ fn a_panicking_terminal_waker_does_not_strand_other_policies_or_keys() {
 }
 
 #[test]
+fn a_hook_that_panics_on_drop_fails_close_and_the_live_query() {
+    use diesel::sqlite::{SqliteChangeOps, SqliteUpdateRouter};
+
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("hook failed during connection cleanup");
+        }
+    }
+
+    let install = |conn: &mut diesel::SqliteConnection| -> ReadResult<()> {
+        let hook = PanicOnDrop;
+        conn.on_update(
+            SqliteUpdateRouter::new().on_any(SqliteChangeOps::ALL, move |_| {
+                let _ = &hook;
+            }),
+        );
+        Ok(())
+    };
+
+    for writer in [true, false] {
+        let (_dir, db, _oracle) = open();
+        if writer {
+            wait(db.write(install)).unwrap();
+        } else {
+            wait(db.read_with(install)).unwrap();
+        }
+        let mut live = wait(db.observe(Answer)).unwrap();
+        assert!(matches!(wait(live.next()), Some(QueryState::Ready(value)) if *value == 37));
+
+        assert_eq!(wait(db.close()).unwrap_err().kind(), ErrorKind::WorkerLost);
+        assert!(
+            matches!(wait(live.next()), Some(QueryState::Closed(Some(cause), Some(last)))
+            if cause.kind() == ErrorKind::WorkerLost && *last == 37)
+        );
+        assert!(wait(live.next()).is_none());
+    }
+}
+
+#[test]
 fn a_failure_during_close_reaches_the_only_terminal_lease_state() {
     let (_dir, db, _oracle) = open();
     let mut live = wait(db.observe(Answer)).unwrap();
@@ -402,7 +519,7 @@ thread_local! {
 
 #[test]
 fn last_owner_drop_drains_the_queue_and_releases_both_threads() {
-    let (_dir, db, oracle) = open();
+    let (_dir, db, path) = open_owner();
     let (exiting, exited) = mpsc::channel();
     let reader_exit = exiting.clone();
     wait(db.read_with(move |_| {
@@ -428,7 +545,9 @@ fn last_owner_drop_drains_the_queue_and_releases_both_threads() {
     release.send(()).unwrap();
     exited.recv_timeout(DEADLINE).unwrap();
     exited.recv_timeout(DEADLINE).unwrap();
-    assert_eq!(ids(&oracle), [9]);
+
+    assert_wal_reclaimed(&path);
+    assert_eq!(ids(&Connection::open(path).unwrap()), [9]);
 }
 
 /// Decodes actual file state rather than a synthetic callback counter.
