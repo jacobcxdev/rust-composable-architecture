@@ -11,7 +11,7 @@ import native_release_reference
 
 
 POLICY = Path(__file__).resolve().parents[1] / "benches/performance/composition-windows-complete.json"
-V6_POLICY_SHA256 = "0c17355c33260e48ce1ef2a44ad927e1ea62e5f2c7d82f238f7c06f839a027b2"
+V6_POLICY_SHA256 = "e2c5b6f1140413112f218e300404ed3b47ce133be7a450920389a06b8483c049"
 V6_METHOD = "composition-windows-complete-v6"
 
 

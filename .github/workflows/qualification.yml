@@ -34,7 +34,10 @@ jobs:
                   persist-credentials: false
             - name: Challenge allocation limits and control failures
               if: github.event_name == 'pull_request' || inputs.scope != 'build'
-              run: python3 -B -m unittest scripts.tests.test_hosted_allocation_budgets scripts.tests.test_composition_windows_absolute
+              run: |
+                  python3 -B -m unittest scripts.tests.test_hosted_allocation_budgets \
+                    scripts.tests.test_composition_windows_absolute \
+                    scripts.tests.test_composition_runner.RunnerTests.test_staging_hashes_original_and_final_inputs_only
             - name: Identify the published runtime and check workload identity
               id: baseline
               env:
@@ -50,8 +53,11 @@ jobs:
               env:
                   REFERENCE: ${{ steps.baseline.outputs.revision }}
               run: |
+                  # The runner replaces this fixture in every build and checks
+                  # its staged bytes against the same pinned workload hash.
                   git diff --exit-code "$REFERENCE" "$GITHUB_SHA" -- \
                     crates/rca-core/benches/composition.rs crates/rca-core/benches/composition \
+                    ':(exclude)crates/rca-core/benches/composition/fixtures.rs' \
                     crates/rca-core/src/allocation_test/runner.rs scripts/fixtures/composition-zero.rs \
                     scripts/composition-allocation-workloads.tsv benches/performance/composition-budgets.json
 
