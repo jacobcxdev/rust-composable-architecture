@@ -194,9 +194,9 @@ impl<S: Send + 'static, A: Send + 'static> Handoff<S, A> {
         turn: impl FnOnce(&mut Actor<S, A>) -> T,
     ) -> T {
         let result = catch_unwind(AssertUnwindSafe(move || {
-            let before = owner.actor.timers.next_wake();
+            let before = owner.actor.timers.armed_generation();
             let value = turn(&mut owner.actor);
-            let changed = before != owner.actor.timers.next_wake();
+            let changed = before != owner.actor.timers.armed_generation();
             (owner, value, changed)
         }));
         match result {

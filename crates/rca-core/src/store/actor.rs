@@ -314,7 +314,7 @@ pub(crate) struct Actor<State, Action, C: Carriers<State, Action> = Shared> {
     /// Next checked sequence identity; identities are not reused.
     next_sequence_id: SequenceId,
     /// Actor-owned deadlines and their unexecuted actions or routed callbacks.
-    timers: TimerQueue<TimerPayload<State, Action, C>>,
+    timers: TimerQueue<TimerPayload<State, Action, C>, TimerContext>,
     /// Empty between batches; retains storage for at most `TIMER_BATCH_LIMIT` timers.
     due_timers: VecDeque<DueTimer<TimerPayload<State, Action, C>>>,
     /// Terminal reply withheld until teardown and any terminal callbacks succeed.
@@ -1405,6 +1405,10 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             self.observations.remove_inactive();
         }
         self.handles.remove_inactive();
+        if !self.registry.needs_control() {
+            self.refresh_assertion_snapshot();
+            return Turn::empty(true);
+        }
         let control = self.registry.process_control();
         #[cfg(feature = "diagnostics")]
         if control.cancellation_applied
@@ -1419,7 +1423,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         let terminal = control.terminal;
         let retired_work = !terminal.is_empty();
         let mut launches = Launches::default();
-        for task in terminal {
+        for &task in terminal.iter() {
             if task.status == TaskStatus::RuntimeDropped {
                 return Turn::empty(false);
             }
@@ -1438,6 +1442,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 );
             }
         }
+        drop(terminal);
         // Terminal processing can destroy timer/sequence payloads after the
         // registry's fused pass. An idle roster cannot release that work.
         if retired_work {
@@ -1547,14 +1552,24 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         )
     )]
     async fn process_timer_batch_at(&mut self, known: Option<crate::MonotonicInstant>) -> bool {
+        let now = known.unwrap_or_else(|| C::now(&self.runtime));
+        if let Some(timer) = self.timers.take_wait(now) {
+            let DueTimer {
+                task,
+                payload: context,
+                ..
+            } = timer;
+            if self.registry.task_is_running(task) {
+                self.registry.complete_actor(task, context.wait_status());
+            }
+            drop(context);
+            self.refresh_assertion_snapshot();
+            return true;
+        }
         // Detach storage before dispatch so callbacks may change the queue.
         // A return or unwind drops the local queue and every remaining payload.
         let mut due = std::mem::take(&mut self.due_timers);
-        self.timers.pop_due_into(
-            known.unwrap_or_else(|| C::now(&self.runtime)),
-            TIMER_BATCH_LIMIT,
-            &mut due,
-        );
+        self.timers.pop_due_into(now, TIMER_BATCH_LIMIT, &mut due);
         // A typed gate may drain unrelated runtime control while this finite
         // batch is suspended. Its own timer completions become continuable only
         // after later due actions have had their normal chance to retire scopes.
@@ -1591,12 +1606,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             let source;
             match timer.payload.kind {
                 super::mounted::DeferredTimer::Root(TimerKind::Wait) => {
-                    let status = if context.authority_is_live() {
-                        TaskStatus::Completed
-                    } else {
-                        TaskStatus::Cancelled
-                    };
-                    complete(&self.registry, timer.task, status);
+                    complete(&self.registry, timer.task, context.wait_status());
                 }
                 super::mounted::DeferredTimer::Root(TimerKind::OneShot(action)) => {
                     if context.authority_is_live() {
@@ -1930,6 +1940,18 @@ pub(super) enum TimerKind<Action, I = Box<dyn FnMut() -> Action + Send>> {
     },
 }
 
+impl<State, Action, C: Carriers<State, Action>> From<TimerContext>
+    for TimerPayload<State, Action, C>
+{
+    fn from(context: TimerContext) -> Self {
+        Self {
+            context,
+            kind: super::mounted::DeferredTimer::Root(TimerKind::Wait),
+            operation_work: crate::effect::operation::OperationWork::default(),
+        }
+    }
+}
+
 /// Cancellation and operation context retained by actor-owned timers.
 #[derive(Clone)]
 pub(super) struct TimerContext {
@@ -1942,6 +1964,15 @@ pub(super) struct TimerContext {
 }
 
 impl TimerContext {
+    /// A cancelled wait cannot start its successor, even when its deadline passed.
+    fn wait_status(&self) -> TaskStatus {
+        if self.authority_is_live() {
+            TaskStatus::Completed
+        } else {
+            TaskStatus::Cancelled
+        }
+    }
+
     /// Checks cancellation while the actor knows the timer task is running.
     ///
     /// Only the actor can retire this task. The caller may use its registration

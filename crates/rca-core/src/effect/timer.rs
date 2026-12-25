@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::MonotonicInstant;
 use crate::effect::registry::TaskId;
 
-/// Transfers a due payload out of both indexes before actor dispatch.
+/// An inline wait or a timer detached from both indexes for dispatch.
 pub(crate) struct DueTimer<Payload> {
     /// Identifies the task whose deadline is due.
     pub(crate) task: TaskId,
@@ -26,30 +26,103 @@ struct TimerRecord<Payload> {
     payload: Payload,
 }
 
-/// Indexes all payloads by ID and schedules only finite deadlines.
-pub(crate) struct TimerQueue<Payload> {
+/// A lone delay needs no map, tree, or dispatch buffer. Once any other timer
+/// arrives, keep the regular indexes and reuse their capacity from then on.
+enum Storage<Payload, Wait> {
+    /// Keeps the timer's task, deadline, and authority together, without a map.
+    Inline(Option<DueTimer<Wait>>),
+    /// Supports concurrent timers, intervals, actions, and parked deadlines.
+    Indexed(Index<Payload>),
+}
+
+/// Orders finite timers and keeps parked payloads available for cancellation.
+struct Index<Payload> {
     /// The earliest finite timer needs no tree allocation or search.
     first: Option<((MonotonicInstant, u64), TaskId)>,
     /// Remaining finite timers, ordered by deadline and insertion.
     order: BTreeMap<(MonotonicInstant, u64), TaskId>,
     /// Owns each payload by task ID for direct cancellation.
     records: crate::id_map::IdMap<TimerRecord<Payload>>,
+}
+
+impl<Payload> Index<Payload> {
+    /// Inserts a record without changing the queue's wake generation.
+    fn insert(
+        &mut self,
+        task: TaskId,
+        deadline: MonotonicInstant,
+        sequence: u64,
+        payload: Payload,
+    ) {
+        let Entry::Vacant(entry) = self.records.entry(task) else {
+            panic!("task already has a scheduled timer");
+        };
+        entry.insert(TimerRecord {
+            deadline,
+            sequence,
+            payload,
+        });
+        if deadline != MonotonicInstant::MAX {
+            let mut next = ((deadline, sequence), task);
+            if let Some(first) = &mut self.first {
+                if next.0 < first.0 {
+                    std::mem::swap(first, &mut next);
+                }
+                let replaced = self.order.insert(next.0, next.1);
+                debug_assert!(replaced.is_none(), "timer order key must be unique");
+            } else {
+                self.first = Some(next);
+            }
+        }
+    }
+}
+
+/// Schedules timers without reserving inline space for arbitrary actions.
+pub(crate) struct TimerQueue<Payload, Wait = Payload> {
+    /// Owns either a compact wait or the regular timer indexes.
+    storage: Storage<Payload, Wait>,
     /// Gives each insertion a new sequence number, including interval renewals.
     next_sequence: u64,
     /// Changes only when the earliest scheduled deadline changes.
     wake_generation: u64,
 }
 
-impl<Payload> TimerQueue<Payload> {
+impl<Payload, Wait: Into<Payload>> TimerQueue<Payload, Wait> {
     /// Creates empty indexes without allocating payload storage.
     pub(crate) fn new() -> Self {
         Self {
-            first: None,
-            order: BTreeMap::new(),
-            records: crate::id_map::IdMap::default(),
+            storage: Storage::Inline(None),
             next_sequence: 0,
             wake_generation: 0,
         }
+    }
+
+    /// Keeps a single finite wait in the deadline slot, without a record.
+    pub(crate) fn schedule_wait(&mut self, task: TaskId, deadline: MonotonicInstant, wait: Wait) {
+        if matches!(self.storage, Storage::Inline(None)) && deadline != MonotonicInstant::MAX {
+            self.next_sequence = self
+                .next_sequence
+                .checked_add(1)
+                .expect("timer insertion sequence exhausted");
+            self.storage = Storage::Inline(Some(DueTimer {
+                task,
+                deadline,
+                payload: wait,
+            }));
+            self.update_wake_generation(None);
+        } else {
+            self.schedule(task, deadline, wait.into());
+        }
+    }
+
+    /// Detaches a lone wait without reserving a batch buffer.
+    pub(crate) fn take_wait(&mut self, now: MonotonicInstant) -> Option<DueTimer<Wait>> {
+        let Storage::Inline(slot) = &mut self.storage else {
+            return None;
+        };
+        let timer = slot.take_if(|timer| timer.deadline <= now)?;
+        self.update_wake_generation(Some(timer.deadline));
+        Some(timer)
     }
 
     /// Schedules a task that has no live timer in the queue.
@@ -61,33 +134,38 @@ impl<Payload> TimerQueue<Payload> {
     /// A duplicate task or exhausted insertion sequence panics before insertion.
     /// Wake-generation exhaustion panics after insertion.
     pub(crate) fn schedule(&mut self, task: TaskId, deadline: MonotonicInstant, payload: Payload) {
-        let Entry::Vacant(entry) = self.records.entry(task) else {
-            panic!("task already has a scheduled timer");
-        };
+        let previous = self.earliest_deadline();
         let sequence = self.next_sequence;
-        self.next_sequence = sequence
+        let next = sequence
             .checked_add(1)
             .expect("timer insertion sequence exhausted");
-        entry.insert(TimerRecord {
-            deadline,
-            sequence,
-            payload,
-        });
-
-        if deadline != MonotonicInstant::MAX {
-            let previous = self.earliest_deadline();
-            let mut next = ((deadline, sequence), task);
-            if let Some(first) = &mut self.first {
-                if next.0 < first.0 {
-                    std::mem::swap(first, &mut next);
+        match &mut self.storage {
+            Storage::Indexed(index) => index.insert(task, deadline, sequence, payload),
+            Storage::Inline(slot) => {
+                let mut index = Index {
+                    first: None,
+                    order: BTreeMap::new(),
+                    records: crate::id_map::IdMap::default(),
+                };
+                if let Some(timer) = slot.as_ref() {
+                    assert_ne!(timer.task, task, "task already has a scheduled timer");
                 }
-                let replaced = self.order.insert(next.0, next.1);
-                debug_assert!(replaced.is_none(), "timer order key must be unique");
-            } else {
-                self.first = Some(next);
+                if let Some(timer) = slot.take() {
+                    // Nothing else has been inserted since this wait. Moving
+                    // it into the index must not change the wake generation.
+                    index.insert(
+                        timer.task,
+                        timer.deadline,
+                        sequence - 1,
+                        timer.payload.into(),
+                    );
+                }
+                index.insert(task, deadline, sequence, payload);
+                self.storage = Storage::Indexed(index);
             }
-            self.update_wake_generation(previous);
         }
+        self.next_sequence = next;
+        self.update_wake_generation(previous);
     }
 
     /// Schedules a test payload with a fresh task ID.
@@ -100,13 +178,21 @@ impl<Payload> TimerQueue<Payload> {
 
     /// Removes a task's timer and returns its payload without dropping it.
     pub(crate) fn remove(&mut self, task: TaskId) -> Option<Payload> {
-        let record = self.records.remove(&task)?;
+        let previous = self.earliest_deadline();
+        let Storage::Indexed(index) = &mut self.storage else {
+            if matches!(&self.storage, Storage::Inline(Some(timer)) if timer.task == task) {
+                return self
+                    .take_wait(MonotonicInstant::MAX)
+                    .map(|timer| timer.payload.into());
+            }
+            return None;
+        };
+        let record = index.records.remove(&task)?;
         if record.deadline != MonotonicInstant::MAX {
-            let previous = self.earliest_deadline();
-            if self.first.is_some_and(|(_, id)| id == task) {
-                self.first = self.order.pop_first();
+            if index.first.is_some_and(|(_, id)| id == task) {
+                index.first = index.order.pop_first();
             } else {
-                let removed = self.order.remove(&(record.deadline, record.sequence));
+                let removed = index.order.remove(&(record.deadline, record.sequence));
                 debug_assert_eq!(removed, Some(task), "timer indexes must agree");
             }
             self.update_wake_generation(previous);
@@ -155,16 +241,28 @@ impl<Payload> TimerQueue<Payload> {
         due: &mut VecDeque<DueTimer<Payload>>,
     ) {
         let previous = self.earliest_deadline();
-        due.reserve_exact(limit.min(self.order.len() + usize::from(self.first.is_some())));
+        let Storage::Indexed(index) = &mut self.storage else {
+            if limit > 0
+                && let Some(timer) = self.take_wait(now)
+            {
+                due.push_back(DueTimer {
+                    task: timer.task,
+                    deadline: timer.deadline,
+                    payload: timer.payload.into(),
+                });
+            }
+            return;
+        };
+        due.reserve_exact(limit.min(index.order.len() + usize::from(index.first.is_some())));
         for _ in 0..limit {
-            let Some(((deadline, _), task)) = self.first else {
+            let Some(((deadline, _), task)) = index.first else {
                 break;
             };
             if deadline > now {
                 break;
             }
-            self.first = self.order.pop_first();
-            let record = self
+            index.first = index.order.pop_first();
+            let record = index
                 .records
                 .remove(&task)
                 .expect("timer indexes must agree");
@@ -183,6 +281,18 @@ impl<Payload> TimerQueue<Payload> {
             .map(|deadline| (deadline, self.wake_generation))
     }
 
+    /// Identifies a change of sleep without copying or comparing two deadlines.
+    ///
+    /// The generation advances whenever the earliest deadline changes. Zero
+    /// means we have never armed a wake. Two absent wakes still compare equal
+    /// if a turn scheduled and then cancelled its only timer.
+    pub(crate) fn armed_generation(&self) -> Option<u64> {
+        if self.wake_generation == 0 {
+            return None;
+        }
+        self.earliest_deadline().map(|_| self.wake_generation)
+    }
+
     /// Checks eligibility without moving payloads or scheduling a runtime wait.
     pub(crate) fn has_due(&self, now: MonotonicInstant) -> bool {
         self.earliest_deadline()
@@ -191,30 +301,40 @@ impl<Payload> TimerQueue<Payload> {
 
     /// Reports whether any timer remains, including parked timers.
     pub(crate) fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        // The timer-free actor loop never needs to inspect the storage variant.
+        self.next_sequence == 0 || self.len() == 0
     }
 
     /// Counts timers that still belong to the queue.
     pub(crate) fn len(&self) -> usize {
-        self.records.len()
+        match &self.storage {
+            Storage::Inline(slot) => usize::from(slot.is_some()),
+            Storage::Indexed(index) => index.records.len(),
+        }
     }
 
     /// Copies ordered deadlines for deterministic inspection without exposing IDs.
     #[cfg(feature = "test-util")]
     pub(crate) fn deadlines(&self) -> Vec<MonotonicInstant> {
+        let Storage::Indexed(index) = &self.storage else {
+            return self.earliest_deadline().into_iter().collect();
+        };
         self.earliest_deadline()
             .into_iter()
-            .chain(self.order.keys().map(|(deadline, _)| *deadline))
+            .chain(index.order.keys().map(|(deadline, _)| *deadline))
             .chain(std::iter::repeat_n(
                 MonotonicInstant::MAX,
-                self.records.len() - self.order.len() - usize::from(self.first.is_some()),
+                index.records.len() - index.order.len() - usize::from(index.first.is_some()),
             ))
             .collect()
     }
 
     /// Reads the earliest scheduled deadline without visiting parked records.
     fn earliest_deadline(&self) -> Option<MonotonicInstant> {
-        self.first.map(|((deadline, _), _)| deadline)
+        match &self.storage {
+            Storage::Inline(slot) => slot.as_ref().map(|timer| timer.deadline),
+            Storage::Indexed(index) => index.first.map(|((deadline, _), _)| deadline),
+        }
     }
 
     /// Invalidates a runtime wait only when its deadline changes.
@@ -250,7 +370,7 @@ mod tests {
 
     #[test]
     fn equal_deadlines_pop_in_insertion_order() {
-        let mut queue = TimerQueue::default();
+        let mut queue = TimerQueue::<_>::default();
         let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
         queue.insert(deadline, 1);
         queue.insert(deadline, 2);
@@ -266,7 +386,7 @@ mod tests {
 
     #[test]
     fn renewed_task_follows_an_existing_peer_at_the_same_deadline() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
         queue.schedule(3, MonotonicInstant::ZERO, "first tick");
         queue.schedule(7, deadline, "peer");
@@ -283,26 +403,32 @@ mod tests {
 
     #[test]
     fn duplicate_task_preserves_the_old_payload_and_wake() {
-        let mut queue = TimerQueue::new();
-        let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
-        queue.schedule(7, deadline, "original");
-        let wake = queue.next_wake();
+        for inline in [false, true] {
+            let mut queue = TimerQueue::<_>::new();
+            let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
+            if inline {
+                queue.schedule_wait(7, deadline, "original");
+            } else {
+                queue.schedule(7, deadline, "original");
+            }
+            let wake = queue.next_wake();
 
-        let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            queue.schedule(7, MonotonicInstant::ZERO, "duplicate");
-        }));
+            let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                queue.schedule(7, MonotonicInstant::ZERO, "duplicate");
+            }));
 
-        assert!(duplicate.is_err());
-        assert_eq!(queue.next_wake(), wake);
-        assert!(!queue.has_due(MonotonicInstant::ZERO));
-        assert_eq!(queue.remove(7), Some("original"));
-        assert!(queue.is_empty());
-        assert_eq!(queue.next_wake(), None);
+            assert!(duplicate.is_err());
+            assert_eq!(queue.next_wake(), wake);
+            assert!(!queue.has_due(MonotonicInstant::ZERO));
+            assert_eq!(queue.remove(7), Some("original"));
+            assert!(queue.is_empty());
+            assert_eq!(queue.next_wake(), None);
+        }
     }
 
     #[test]
     fn removing_far_future_timer_reclaims_record() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let id = queue.insert(MonotonicInstant::MAX, 1);
 
         assert_eq!(queue.remove(id), Some(1));
@@ -311,7 +437,7 @@ mod tests {
 
     #[test]
     fn removing_retired_timer_preserves_next_payload_and_wake() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let first = queue.insert(MonotonicInstant::ZERO, 1);
         let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
         let second = queue.insert(deadline, 2);
@@ -334,7 +460,7 @@ mod tests {
 
     #[test]
     fn due_batches_preserve_remaining_order() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
         for value in 0..5 {
             queue.insert(deadline, value);
@@ -358,7 +484,7 @@ mod tests {
 
     #[test]
     fn reused_due_buffer_preserves_cutoffs_and_detached_batch_order() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
         let first = queue.insert(deadline, 1);
         let second = queue.insert(deadline, 2);
@@ -416,7 +542,7 @@ mod tests {
 
         for unwind in [false, true] {
             let dropped = Rc::new(RefCell::new(Vec::new()));
-            let mut queue = TimerQueue::new();
+            let mut queue = TimerQueue::<_>::new();
             let mut due = VecDeque::with_capacity(3);
             // Advance the ring so dropping the later remainder covers both slices.
             queue.insert(
@@ -462,7 +588,7 @@ mod tests {
 
     #[test]
     fn saturated_deadline_has_no_runtime_wake() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         queue.insert(MonotonicInstant::MAX, 1);
 
         assert_eq!(queue.next_wake(), None);
@@ -472,7 +598,7 @@ mod tests {
 
     #[test]
     fn parked_timers_leave_scheduled_wake_generations_unchanged() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let early = MonotonicInstant::from_elapsed(Duration::from_secs(1));
         let later = MonotonicInstant::from_elapsed(Duration::from_secs(2));
         let parked_first = queue.insert(MonotonicInstant::MAX, 10);
@@ -521,7 +647,7 @@ mod tests {
 
     #[test]
     fn reinserted_equal_deadlines_follow_remaining_older_timers() {
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let removed = queue.insert(MonotonicInstant::ZERO, 1);
         queue.insert(MonotonicInstant::ZERO, 2);
         let wake = queue.next_wake();
@@ -545,9 +671,41 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_wait_obeys_the_deadline_and_preserves_the_wake_on_promotion() {
+        let mut queue = TimerQueue::<_>::new();
+        let at = MonotonicInstant::from_elapsed(Duration::from_secs(1));
+        queue.schedule_wait(1, at, "wait");
+        assert_eq!(queue.len(), 1);
+        assert!(queue.take_wait(MonotonicInstant::ZERO).is_none());
+        assert_eq!(queue.remove(2), None);
+        assert!(queue.pop_due(at, 0).is_empty());
+        let wake = queue.next_wake();
+
+        queue.schedule(2, at, "reply");
+        assert_eq!(queue.next_wake(), wake);
+        assert!(queue.take_wait(at).is_none());
+        assert_eq!(queue.pop_due(at, 1)[0].payload, "wait");
+        assert_eq!(queue.next_wake(), wake);
+        assert_eq!(queue.pop_due(at, 1)[0].payload, "reply");
+        assert!(queue.is_empty());
+
+        let mut queue = TimerQueue::<_>::new();
+        queue.schedule_wait(3, at, "cancel");
+        let previous = queue.next_wake();
+        assert_eq!(queue.remove(3), Some("cancel"));
+        assert!(queue.is_empty());
+        queue.schedule_wait(4, at, "wait");
+        assert_ne!(queue.next_wake(), previous);
+        let fired = queue.take_wait(at).unwrap();
+        assert_eq!((fired.task, fired.deadline, fired.payload), (4, at, "wait"));
+        assert_eq!(queue.next_wake(), None);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
     fn empty_retirement_preserves_the_wake_and_dispatch_order() {
         for count in [0_usize, 1, 1_024] {
-            let mut queue = TimerQueue::new();
+            let mut queue = TimerQueue::<_>::new();
             let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(1));
             for value in 0..count {
                 queue.insert(deadline, value);
@@ -574,7 +732,7 @@ mod tests {
                 assert!(!self.0, "retired payload panicked");
             }
         }
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let first = queue.insert(MonotonicInstant::ZERO, Payload(true));
         let survivor = queue.insert(MonotonicInstant::ZERO, Payload(false));
         let parked = queue.insert(MonotonicInstant::MAX, Payload(false));
@@ -599,7 +757,7 @@ mod tests {
         fn earliest_timer_survives_interleaved_insert_remove_and_dispatch(
             steps in prop::collection::vec((0_u8..4, 0_u8..6, 0_usize..32), 1..80)
         ) {
-            let mut queue = TimerQueue::new();
+            let mut queue = TimerQueue::<_>::new();
             let mut pending = Vec::new();
             let mut wake = 0;
             let mut previous = None;
@@ -610,7 +768,12 @@ mod tests {
                     MonotonicInstant::from_elapsed(Duration::from_secs(u64::from(tick)))
                 };
                 if step < 2 {
-                    let task = queue.insert(time, ());
+                    let task = queue.next_sequence;
+                    if step == 0 {
+                        queue.schedule_wait(task, time, ());
+                    } else {
+                        queue.schedule(task, time, ());
+                    }
                     pending.push((time, task));
                     pending.sort_unstable();
                 } else if step == 2 && !pending.is_empty() {
@@ -630,7 +793,9 @@ mod tests {
                 wake += u64::from(previous != next);
                 previous = next;
                 prop_assert_eq!(queue.next_wake(), next.map(|at| (at, wake)));
+                prop_assert_eq!(queue.armed_generation(), next.map(|_| wake));
                 prop_assert_eq!(queue.len(), pending.len());
+                prop_assert_eq!(queue.is_empty(), pending.is_empty());
             }
         }
 
@@ -638,7 +803,7 @@ mod tests {
         fn generated_deadlines_match_stable_reference_order(
             entries in prop::collection::vec((0_u16..1_000, any::<u8>()), 0..129)
         ) {
-            let mut queue = TimerQueue::new();
+            let mut queue = TimerQueue::<_>::new();
             for (millis, value) in &entries {
                 queue.insert(
                     MonotonicInstant::from_elapsed(Duration::from_millis(u64::from(*millis))),

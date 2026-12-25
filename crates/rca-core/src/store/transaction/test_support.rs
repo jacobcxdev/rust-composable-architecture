@@ -28,7 +28,7 @@ pub(in crate::store) struct Host<S, A, C: Execution<S, A>> {
     pub(in crate::store) task_groups: IdMap<Continuation<A, C::Effects>>,
     pub(in crate::store) sequences: IdMap<Sequence<DeferredQueue<S, A, C>>>,
     pub(in crate::store) next_sequence: SequenceId,
-    pub(in crate::store) timers: TimerQueue<TimerPayload<S, A, C>>,
+    pub(in crate::store) timers: TimerQueue<TimerPayload<S, A, C>, TimerContext>,
     pub(in crate::store) observations: ObservationRegistryCore<S, C::ObservationEntry>,
     pub(in crate::store) lifecycle: Arc<super::super::lifecycle::Lifecycle>,
 }

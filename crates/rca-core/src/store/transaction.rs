@@ -165,7 +165,7 @@ pub(crate) struct TransactionParts<
     /// Never-reused identity source for deferred sequences.
     pub(super) next_sequence_id: &'a mut SequenceId,
     /// Actor-owned delayed payloads, ordered by deadline and insertion.
-    pub(super) timers: &'a mut TimerQueue<TimerPayload<State, Action, C>>,
+    pub(super) timers: &'a mut TimerQueue<TimerPayload<State, Action, C>, TimerContext>,
     /// Live observers closed on retirement and published after registration.
     pub(super) observations: &'a mut ObservationRegistryCore<State, C::ObservationEntry>,
     /// Clock sample for timed work, or unit for metadata-only requests.
@@ -1826,12 +1826,18 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                             work: Arc::clone(&lineage).into_work(),
                         }),
                     );
-                    self.schedule_timer(
-                        self.now.saturating_add(duration),
-                        DeferredTimer::Root(TimerKind::Wait),
+                    let context = TimerContext {
                         lineage,
-                        prepared,
-                    );
+                        generations: prepared.generation_tokens(),
+                        operations: OperationAncestry::default(),
+                    };
+                    let task = self.registry.register_actor(prepared);
+                    if context.authority_is_live() {
+                        self.timers
+                            .schedule_wait(task, self.now.saturating_add(duration), context);
+                    } else {
+                        self.registry.complete_actor(task, TaskStatus::Cancelled);
+                    }
                 } else if let SequenceKeys::Fresh(token) = keys {
                     // Retiring the key calls user equality. Destroy the rejected
                     // input first, as for a child of a borrowed bracket.

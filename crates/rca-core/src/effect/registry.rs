@@ -1192,6 +1192,11 @@ impl TaskRegistry {
             .is_some_and(|node| node.completion.is_running())
     }
 
+    /// Named operations can still need cleanup after their last task exits.
+    pub(crate) fn needs_control(&self) -> bool {
+        !self.nodes.is_empty() || self.maintain_named_operations.is_some()
+    }
+
     /// Applies causal cancellation and harvests acknowledged terminal tasks.
     ///
     /// # Panics
@@ -1206,7 +1211,9 @@ impl TaskRegistry {
             #[cfg(feature = "diagnostics")]
             &mut cancellation_applied,
         );
-        for (_, node) in self.nodes.iter() {
+        let mut finished = None;
+        let single = self.nodes.len() == 1;
+        for (id, node) in self.nodes.iter() {
             if node.work.lineage().is_cancelled() {
                 match &node.authority {
                     TaskAuthority::Runtime => {
@@ -1227,10 +1234,24 @@ impl TaskRegistry {
                     }
                 }
             }
+            // With no siblings, cancellation has reached the whole roster.
+            // Inspect this task now instead of walking the table a second time.
+            if single && node.completion.status() != TaskStatus::Running {
+                finished = Some(*id);
+            }
         }
 
+        let terminal = if single {
+            let mut tasks = TerminalTasks::Inline(None);
+            if let Some(id) = finished {
+                self.harvest_terminal(id, &mut tasks);
+            }
+            tasks
+        } else {
+            self.harvest_terminals()
+        };
         ControlResult {
-            terminal: self.harvest_terminals(),
+            terminal,
             #[cfg(feature = "diagnostics")]
             cancellation_applied,
         }
@@ -2040,6 +2061,8 @@ mod tests {
         let two = registry.register_named_generation(identity.clone(), Arc::clone(&second));
         assert!(first.is_cancelled());
         assert!(!first.is_finished(), "replacement keeps actual registration ownership");
+        assert!(registry.nodes.is_empty());
+        assert!(registry.needs_control(), "named work still needs maintenance without a task");
         super::OPERATION_RECORD_VISITS.with(|visits| visits.set(0));
         assert!(registry.process_control().terminal.is_empty());
         assert_eq!(super::OPERATION_RECORD_VISITS.with(std::cell::Cell::get), 18,
@@ -2055,6 +2078,7 @@ mod tests {
         registry.prune_operations();
         assert!(registry.maintain_named_operations.is_none());
         assert_eq!(registry.cancellations.len(), 16);
+        assert!(!registry.needs_control(), "ordinary generations alone need no task scan");
         super::OPERATION_RECORD_VISITS.with(|visits| visits.set(0));
         assert!(registry.process_control().terminal.is_empty());
         assert_eq!(super::OPERATION_RECORD_VISITS.with(std::cell::Cell::get), 0);

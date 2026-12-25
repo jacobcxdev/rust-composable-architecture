@@ -29,9 +29,20 @@ pub(crate) fn timer_index_storage_costs() {
     let mut parked_samples = Vec::with_capacity(2);
     let profiler = dhat::Profiler::builder().testing().build();
 
+    // Include first use: a warm index would hide the cost of the first wait.
+    let before = dhat::HeapStats::get();
+    let mut waits = TimerQueue::<[usize; 3]>::new();
+    waits.schedule_wait(1, MonotonicInstant::ZERO, [1; 3]);
+    assert_eq!(waits.remove(1), Some([1; 3]));
+    waits.schedule_wait(2, MonotonicInstant::ZERO, [2; 3]);
+    let fired = waits.take_wait(MonotonicInstant::ZERO).unwrap();
+    assert_eq!(fired.payload, [2; 3]);
+    let after = dhat::HeapStats::get();
+    assert_eq!(after.total_blocks, before.total_blocks);
+
     for count in [16_usize, 1_024] {
         let mut ids = Vec::with_capacity(count);
-        let mut queue = TimerQueue::new();
+        let mut queue = TimerQueue::<_>::new();
         let before = dhat::HeapStats::get();
         for value in 0..count {
             let deadline =
@@ -94,7 +105,7 @@ pub(crate) fn timer_index_storage_costs() {
 fn measure_parked_timers(count: usize) -> (usize, u64, u64, usize, u64, u64) {
     let mut ids = Vec::with_capacity(count);
     let drops = Cell::new(0);
-    let mut queue = TimerQueue::new();
+    let mut queue = TimerQueue::<_>::new();
     let before = dhat::HeapStats::get();
     for value in 0..count {
         ids.push(queue.insert(
