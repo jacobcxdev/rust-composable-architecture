@@ -395,6 +395,16 @@ impl<'a> ReduceContext<'a> {
         self.scopes.put_scope_cache(token, cache);
     }
 
+    /// Resolves an unkeyed declaration without a second search by identity.
+    pub(crate) fn mount_unit(&mut self, slot: &mut ScopeSlot) -> ScopeToken {
+        if let Some(token) = self.scopes.current_unit(self.current_scope, slot) {
+            return token;
+        }
+        let token = self.mount(Self::node(slot), ScopeIdentity::unit());
+        slot.remember_unit(token);
+        token
+    }
+
     /// Resolves a child lifetime and reports installation only when it is new.
     pub(crate) fn mount<Value>(
         &mut self,
@@ -505,6 +515,51 @@ mod tests {
     use super::{DependencyKey, DependencyValues, ReduceContext};
     use crate::MonotonicInstant;
     use crate::store::scope::{ScopeIdentity, ScopeRegistry, ScopeSlot};
+
+    #[test]
+    fn unit_hints_do_not_transfer_authority_across_registries_or_parents() {
+        let mut dependencies = DependencyValues::new();
+        let (_first, mut first) = ScopeRegistry::for_test();
+        let (_second, mut second) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut slot = ScopeSlot::new();
+        let original = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut first,
+            &mut transitions,
+        ).mount_unit(&mut slot);
+
+        let (_third, mut third) = ScopeRegistry::for_test();
+        let mut keyed = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut third,
+            &mut transitions,
+        );
+        let key = keyed.mount(ReduceContext::node(&mut slot), ScopeIdentity::new(()));
+        assert_eq!(key, original);
+        assert_ne!(keyed.mount_unit(&mut slot), key);
+        slot.remember_unit(original);
+
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut second,
+            &mut transitions,
+        );
+        let unrelated = context.mount_unit(&mut ScopeSlot::new());
+        assert_eq!(original, unrelated, "token numbers collide across Stores");
+        let other = context.mount_unit(&mut slot);
+        assert_ne!(other, unrelated);
+        assert_eq!(context.mount_unit(&mut slot), other);
+        let nested = context.with_scope(unrelated, |context| context.mount_unit(&mut slot));
+        assert_ne!(nested, other);
+        assert_eq!(context.mount_unit(&mut slot), other);
+        context.leave(other);
+        assert_ne!(context.mount_unit(&mut slot), other);
+        assert_eq!(context.with_scope(unrelated, |context| context.mount_unit(&mut slot)), nested);
+    }
 
     #[test]
     fn nested_scope_panics_restore_selection_without_undoing_retirement() {

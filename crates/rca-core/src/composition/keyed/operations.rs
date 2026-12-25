@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
 
-use super::{Entry, KeyedState, Lineage};
+use super::{Entry, KeyedState, Lineage, Structure};
 
 /// Selects which state survives a captured-identifier merge conflict.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,7 +313,7 @@ impl<Id, State> KeyedState<Id, State> {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        self.structural_revision = self.lineage().allocate_revision();
+        self.structure = Structure::scan(self.lineage().allocate_revision());
         Ok(self
             .entries
             .drain(range)
@@ -326,7 +326,7 @@ impl<Id, State> KeyedState<Id, State> {
         if self.entries.is_empty() {
             return None;
         }
-        self.structural_revision = self.lineage().allocate_revision();
+        self.structure = Structure::scan(self.lineage().allocate_revision());
         self.entries.pop().map(|(id, entry)| (id, entry.state))
     }
 
@@ -336,7 +336,7 @@ impl<Id, State> KeyedState<Id, State> {
     /// Panics if private revision allocation overflows.
     pub fn reverse(&mut self) {
         if self.len() > 1 {
-            self.structural_revision = self.lineage().allocate_revision();
+            self.structure = Structure::scan(self.lineage().allocate_revision());
             self.entries.reverse();
         }
     }
@@ -353,7 +353,7 @@ impl<Id, State> KeyedState<Id, State> {
             return Err(KeyedPositionError::new());
         }
         if a != b {
-            self.structural_revision = self.lineage().allocate_revision();
+            self.structure = Structure::scan(self.lineage().allocate_revision());
             self.entries.swap_indices(a, b);
         }
         Ok(())
@@ -418,7 +418,7 @@ impl<Id, State> KeyedState<Id, State> {
             while scratch[source] != source {
                 let target = scratch[source];
                 if !changed {
-                    self.structural_revision = self.lineage().allocate_revision();
+                    self.structure = Structure::scan(self.lineage().allocate_revision());
                     changed = true;
                 }
                 self.entries.swap_indices(source, target);
@@ -444,7 +444,7 @@ impl<Id, State> KeyedState<Id, State> {
             let (id, state) = self.get_index(index).expect("iteration index exists");
             if selected(id, state)? {
                 if boundary != index {
-                    self.structural_revision = self.lineage().allocate_revision();
+                    self.structure = Structure::scan(self.lineage().allocate_revision());
                     self.entries.swap_indices(boundary, index);
                 }
                 boundary += 1;
@@ -493,7 +493,7 @@ impl<Id, State> KeyedState<Id, State> {
             let selected = usize::try_from(u128::from(random_word()) % (last as u128 + 1))
                 .expect("selected index fits usize");
             if selected != last {
-                self.structural_revision = self.lineage().allocate_revision();
+                self.structure = Structure::scan(self.lineage().allocate_revision());
                 self.entries.swap_indices(selected, last);
             }
         }
@@ -607,7 +607,7 @@ impl<Id: Eq + Hash, State> KeyedState<Id, State> {
                 let lineage = self.lineage.get_or_insert_with(|| Arc::new(Lineage::new()));
                 let revision = lineage.allocate_revision();
                 entry.insert_hashed_nocheck(hash, id, Entry { revision, state });
-                self.structural_revision = revision;
+                self.structure = Structure::scan(revision);
             }
         }
         self.move_index(self.len() - 1, index);
@@ -695,7 +695,7 @@ impl<Id: Eq + Hash, State> KeyedState<Id, State> {
                     .expect("keyed entries have a lineage")
                     .allocate_revision();
                 entry.insert_hashed_nocheck(hash, id, Entry { revision, state });
-                self.structural_revision = revision;
+                self.structure = Structure::scan(revision);
                 self.move_index(self.len() - 1, index);
                 Ok(None)
             }

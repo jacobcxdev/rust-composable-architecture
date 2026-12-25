@@ -2,6 +2,8 @@
 
 use super::{Effect, Program};
 use crate::store::scope::ScopeToken;
+use std::collections::VecDeque;
+use std::time::Duration;
 
 /// Supplies Shared or Local leaf storage for the same recursive effect program.
 pub(crate) trait EffectLeaves<A>: Sized {
@@ -39,6 +41,30 @@ pub(crate) trait EffectValue<A, C: EffectLeaves<A>>: Sized {
         let (program, scope) = self.parts_mut();
         prune::<A, C>(program, scope, current)
     }
+}
+
+/// Keeps the common wait-then-run pair inline until it needs a routed queue.
+pub(crate) fn delay<A, C: EffectLeaves<A>>(effect: C::Effect, duration: Duration) -> C::Effect {
+    if duration.is_zero() || effect.is_none() {
+        return effect;
+    }
+    let (program, scope) = effect.into_parts();
+    let delayed = match (program, scope) {
+        (Program::Runtime(leaf), None) => Program::Delayed(duration, leaf),
+        (program, scope) => Program::Concatenate(delayed_pair::<A, C>(
+            duration,
+            C::Effect::from_parts(program, scope),
+        )),
+    };
+    C::Effect::from_parts(delayed, scope)
+}
+
+/// Preserves the original payload's scope when the two phases need separate routing.
+pub(crate) fn delayed_pair<A, C: EffectLeaves<A>>(
+    duration: Duration,
+    effect: C::Effect,
+) -> VecDeque<C::Effect> {
+    [C::Effect::from_parts(Program::Wait(duration), None), effect].into()
 }
 
 /// Collects non-empty effects in input order under an unscoped merge wrapper.

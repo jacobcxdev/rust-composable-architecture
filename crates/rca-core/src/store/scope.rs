@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::effect::lineage::ControlWake;
 
@@ -163,14 +163,15 @@ impl OwnedScopeIdentity {
     }
 }
 
-/// Identifies one declaration site by allocation identity across Store instances.
+/// Identifies one declaration by allocation identity across Store instances.
+/// The allocation stores an optional lookup hint, never part of equality or hashing.
 #[derive(Clone)]
-pub(crate) struct ScopeNodeId(Arc<()>);
+pub(crate) struct ScopeNodeId(Arc<AtomicU64>);
 
 impl ScopeNodeId {
     /// Allocates a new site identity that cannot alias a retained site.
     fn new() -> Self {
-        Self(Arc::new(()))
+        Self(Arc::new(AtomicU64::new(0)))
     }
 }
 
@@ -224,6 +225,13 @@ impl ScopeSlot {
     /// Creates an unvisited declaration without allocating an identity.
     pub(crate) const fn new() -> Self {
         Self { node: None }
+    }
+
+    /// Updates the hint only. The registry owns and checks the live record.
+    pub(crate) fn remember_unit(&self, token: ScopeToken) {
+        if let Some(node) = &self.node {
+            node.0.store(token.0.get(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -820,13 +828,13 @@ pub(crate) struct ScopeRegistry {
     /// Supplies fresh non-root incarnations without recycling retired tokens.
     next_token: u64,
     /// Owns live non-root scopes. The permanent root has no record.
-    records: HashMap<ScopeToken, ScopeRecord>,
+    records: crate::id_map::ScopeMap<ScopeRecord>,
     /// Stores endpoints only for parents with at least one live child.
-    child_lists: HashMap<ScopeToken, ChildList>,
+    child_lists: crate::id_map::ScopeMap<ChildList>,
     /// Locates collision-chain heads by parent, declaration site and fingerprint.
     active_mounts: HashMap<MountSite, HashMap<IdentityFingerprint, ScopeToken>>,
     /// Owns sparse reducer metadata until extraction or structural retirement.
-    caches: HashMap<ScopeToken, Box<dyn Any + Send>>,
+    caches: crate::id_map::ScopeMap<Box<dyn Any + Send>>,
 }
 
 /// Captures immutable Store, incarnation, configuration and ancestry authority.
@@ -1001,10 +1009,10 @@ impl ScopeRegistry {
             lifecycle: Arc::downgrade(lifecycle),
             presentation_namespace: None,
             next_token: 1,
-            records: HashMap::new(),
-            child_lists: HashMap::new(),
+            records: crate::id_map::ScopeMap::default(),
+            child_lists: crate::id_map::ScopeMap::default(),
             active_mounts: HashMap::new(),
-            caches: HashMap::new(),
+            caches: crate::id_map::ScopeMap::default(),
         }
     }
 
@@ -1182,16 +1190,35 @@ impl ScopeRegistry {
         slot.node.get_or_insert_with(ScopeNodeId::new).clone()
     }
 
+    /// Reuses an unkeyed mount only if this registry still has the exact
+    /// declaration at the same parent. A token alone grants no authority.
+    pub(crate) fn current_unit(&self, parent: ScopeToken, slot: &ScopeSlot) -> Option<ScopeToken> {
+        let node = slot.node.as_ref()?;
+        // Relaxed is sufficient. No hint publishes data. Even an unrelated
+        // registry can supply the same number for a different declaration.
+        let token = ScopeToken(NonZeroU64::new(node.0.load(Ordering::Relaxed))?);
+        let record = self.records.get(&token)?;
+        (record.parent == parent
+            && &record.mount.node == node
+            && matches!(record.mount.identity, OwnedScopeIdentity::Unit))
+        .then_some(token)
+    }
+
     /// Borrows live reducer metadata with a checked concrete-type boundary.
     ///
     /// Stale tokens and mismatched cache types are internal contract violations.
     pub(crate) fn scope_cache<T: Send + 'static>(&self, token: ScopeToken) -> Option<&T> {
-        assert!(self.is_current(token), "scope cache requires a live token");
-        self.caches.get(&token).map(|cache| {
+        // Retirement removes the cache together with its record. Only a miss
+        // needs a second lookup to distinguish a cold scope from a stale token.
+        let Some(cache) = self.caches.get(&token) else {
+            assert!(self.is_current(token), "scope cache requires a live token");
+            return None;
+        };
+        Some(
             cache
                 .downcast_ref()
-                .expect("scope cache type must match its reducer site")
-        })
+                .expect("scope cache type must match its reducer site"),
+        )
     }
 
     /// Transfers live reducer metadata out of the registry for reconciliation.

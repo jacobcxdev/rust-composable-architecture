@@ -658,6 +658,9 @@ tracked blocks; published measurement runs use one fresh process per case.
 
 The harness has its own [manifest](Cargo.toml) and [lockfile](Cargo.lock).
 Use the harness lockfile to reproduce a run. The root workspace has different dependencies.
+The harness and `rca-tokio` share one Tokio version per build. When you compare releases,
+keep each release’s own lockfile. The allocation report names the cache symbol;
+the lockfile records which Tokio version supplied it.
 
 The counter and effect traces alone do not qualify intervals, replacement,
 general cancellation races, backlogs, invalid transport or structural removal.

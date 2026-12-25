@@ -165,6 +165,9 @@ If the Store rejects feedback from a removed child, do not send it through the r
 A business decision to deny a request differs from cancellation, a full queue, or Store shutdown.
 The [external-client example](external-clients.md) shows how to tell these outcomes apart.
 
+Use an ordinary cancellation ID to group work. If the same ID appears on every edit,
+you can [reuse its storage](runtime.md#reuse-a-cancellation-id) without sharing work between children.
+
 When the Store processes a capture, the wait covers the unfinished generations of that operation.
 It does not include work started under the same name after capture. Cancellation requests an end to work.
 It does not undo a remote write or promise to release every resource before it returns.

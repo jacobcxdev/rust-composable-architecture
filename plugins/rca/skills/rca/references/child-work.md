@@ -16,6 +16,12 @@ RCA cannot undo a request that already reached the server.
 
 For replacement **within** one live child, give competing requests a cancellation identity.
 For example, `.cancellable_in_flight(SearchRequestId)` retires the previous search at the same scope.
+For a stable ID used on every edit, check whether the resolved crate exports `CancellationKey`.
+If so, create `let key = CancellationKey::new(SearchRequestId);` once when building the reducer.
+Use `work.delay(pause).cancellable_in_flight_with(&key)` to replace both the wait and the request.
+Return `Effect::cancel_with(&key)` to stop them. Dropping the key does not cancel work.
+Keep ordinary IDs for one-off work. Reusing an ID never shares cancellation across child scopes.
+
 If each child needs its own feature instance or typed context, use a mount. See `docs/usage/structural-features.md` in the matching revision.
 After `Store::ready`, acquire the context from its typed mount site. A retained context belongs to its original installation.
 `Store::scope` projects from the root. It does not track the child lifetime. Do not retry through the root after a context expires.

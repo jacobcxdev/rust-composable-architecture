@@ -2,6 +2,8 @@
 //!
 //! Panic children mark success only after their lifecycle assertions have passed.
 
+#[path = "store_actor/caller.rs"]
+mod caller;
 mod support;
 
 /// Reuses bounded capture and exact child selection; no actor-specific process runner.

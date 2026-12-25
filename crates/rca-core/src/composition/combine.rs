@@ -130,7 +130,7 @@ impl<Action> Drop for TupleEffects<Action> {
 
 /// Implements each tuple width without erasing member types or cloning actions.
 macro_rules! impl_combine {
-    ($first_index:tt => $first:ident $(, $index:tt => $reducer:ident)*) => {
+    ($first_index:tt => $first:ident $(, $index:tt => $reducer:ident)* $(; #[$hint:meta])?) => {
         impl<$first, $($reducer),*> Reducer for Combine<($first, $($reducer,)*)>
         where
             $first: Reducer,
@@ -139,12 +139,14 @@ macro_rules! impl_combine {
             type State = $first::State;
             type Action = $first::Action;
 
+            $(#[$hint])?
             fn reduce(
                 &mut self,
                 state: &mut Self::State,
                 action: &Self::Action,
                 context: &mut ReduceContext<'_>,
             ) -> Effect<Self::Action> {
+                impl_combine!(@pair self, state, action, context; $first_index $(, $index)*);
                 let count = [$first_index, $($index),*].len();
                 let mut pending = TupleEffects { effects: Vec::new() };
                 crate::effect::leaves::append_merge::<Self::Action, crate::effect::leaves::SharedEffects>(
@@ -167,10 +169,33 @@ macro_rules! impl_combine {
             }
         }
     };
+    // Bound the extra result by the usual vector header plus one empty effect.
+    // Measure the whole effect: even a zero-sized action can require large alignment.
+    // If the second reducer panics, Rust drops the first result.
+    (@pair $this:ident, $state:ident, $action:ident, $context:ident; 0, 1) => {
+        if const {
+            size_of::<Effect<Self::Action>>() <= size_of::<TupleEffects<()>>() + size_of::<Effect<()>>()
+        } {
+            use crate::effect::Program;
+
+            let first = $this.reducers.0.reduce($state, $action, $context);
+            let second = $this.reducers.1.reduce($state, $action, $context);
+            let effects = match (&first.program, &second.program) {
+                (Program::None, Program::None) => return Effect::none(),
+                (Program::None, _) => vec![second],
+                (_, Program::None) => vec![first],
+                _ => vec![first, second],
+            };
+            return crate::effect::leaves::finish_merge::<Self::Action, crate::effect::leaves::SharedEffects>(
+                effects,
+            );
+        }
+    };
+    (@pair $($rest:tt)*) => {};
 }
 
 impl_combine!(0 => R0);
-impl_combine!(0 => R0, 1 => R1);
+impl_combine!(0 => R0, 1 => R1; #[inline]);
 impl_combine!(0 => R0, 1 => R1, 2 => R2);
 impl_combine!(0 => R0, 1 => R1, 2 => R2, 3 => R3);
 impl_combine!(0 => R0, 1 => R1, 2 => R2, 3 => R3, 4 => R4);
@@ -350,6 +375,37 @@ mod tests {
         ));
         assert!(effects.next().is_none());
         assert!(transitions.is_empty());
+    }
+
+    #[test]
+    fn pair_keeps_the_scope_of_a_single_cancellation_only_effect() {
+        let mut dependencies = DependencyValues::new();
+        let (_lifecycle, mut scopes) = ScopeRegistry::for_test();
+        let token = scopes.root();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut scopes,
+            &mut transitions,
+        );
+        let key = crate::CancellationKey::new("refresh");
+        let replace = crate::Reduce::new(move |(): &mut (), (): &(), _| {
+            Effect::none().cancellable_in_flight_with(&key).in_scope(token)
+        });
+        let none = crate::Reduce::new(|(): &mut (), (): &(), _| Effect::none());
+        let effect = combine((replace, none)).reduce(&mut (), &(), &mut context);
+
+        assert!(effect.scope.is_none());
+        let Program::Merge(children) = effect.program else {
+            panic!("a singleton must keep its merge wrapper");
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].scope, Some(token));
+        assert!(matches!(
+            children[0].program,
+            Program::Cancellable { cancel_in_flight: true, .. }
+        ));
     }
 
     #[test]
@@ -765,8 +821,8 @@ mod tests {
             }
         }
 
-        for vector in [false, true] {
-            for panic_at in [0, 2, 3] {
+        for (width, vector) in [(2, false), (4, false), (4, true)] {
+            for panic_at in [0, 1, 2, 3].into_iter().filter(|at| *at <= width) {
                 let drops = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let polls = Arc::new(AtomicUsize::new(0));
                 let member = |position| Member {
@@ -778,6 +834,8 @@ mod tests {
 
                 let mut reducer: Box<dyn Reducer<State = Vec<u8>, Action = ()>> = if vector {
                     Box::new(combine(vec![member(1), member(2), member(3), member(4)]))
+                } else if width == 2 {
+                    Box::new(combine((member(1), member(2))))
                 } else {
                     Box::new(combine((member(1), member(2), member(3), member(4))))
                 };
@@ -801,21 +859,21 @@ mod tests {
                 } else {
                     result.as_ref().expect_err("a member panic must propagate");
                 }
-                let last = if panic_at == 0 { 4 } else { panic_at };
+                let last = if panic_at == 0 { width } else { panic_at };
                 assert_eq!(
                     state,
                     (1..=last).collect::<Vec<_>>(),
-                    "vector={vector} panic_at={panic_at}"
+                    "width={width} vector={vector} panic_at={panic_at}"
                 );
                 assert_eq!(polls.load(Ordering::SeqCst), 0, "vector={vector}");
-                let mut expected: Vec<_> = (1..=if panic_at == 0 { 4 } else { panic_at - 1 }).collect();
+                let mut expected: Vec<_> = (1..=if panic_at == 0 { width } else { panic_at - 1 }).collect();
                 if panic_at != 0 && !vector {
                     expected.reverse();
                 }
                 assert_eq!(
                     *drops.lock().unwrap(),
                     expected,
-                    "vector={vector} panic_at={panic_at}"
+                    "width={width} vector={vector} panic_at={panic_at}"
                 );
             }
         }

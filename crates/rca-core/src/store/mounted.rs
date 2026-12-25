@@ -25,10 +25,11 @@ use super::task_context::{
     TaskAccessReason, TaskEndpoint, TaskInput, TaskProgress, TaskRequest, TypedSend, UpdateCall,
 };
 use super::transaction::TransactionParts;
-use crate::effect::leaves::{EffectLeaves, EffectValue, SharedEffects};
+use crate::effect::leaves::{EffectLeaves, EffectValue, SharedEffects, delayed_pair};
 use crate::effect::lineage::LineageState;
 use crate::effect::operation::OperationWork;
 use crate::effect::registry::{GenerationToken, PreparedTask, TaskRegistry};
+use crate::effect::{Program, RuntimeLeaf};
 use crate::feature::{Work, WorkItem};
 use crate::store::mailbox;
 use crate::{ActionTask, Feature, FeatureContext, ReduceContext};
@@ -678,6 +679,14 @@ impl<R, A, C: Carriers<R, A>> DeferredTimer<R, A, C> {
         matches!(self, Self::Root(TimerKind::Wait))
     }
 }
+/// Root waits can retain one unscoped leaf without an erased queue.
+pub(super) enum SequenceStart<R, A, C: Carriers<R, A>> {
+    /// General, routed, or independently scoped work.
+    Queue(DeferredQueue<R, A, C>),
+    /// One wait followed by one leaf in the same action domain.
+    Delay(std::time::Duration, RuntimeLeaf<A, C::Effects>),
+}
+
 /// Adapts one action domain to the transaction's runtime and root command carrier.
 pub(super) trait Delivery<X, E: EffectLeaves<X>, R, A, C: Carriers<R, A>>: Clone {
     /// Registers one prepared leaf without eagerly running its user factory.
@@ -688,9 +697,19 @@ pub(super) trait Delivery<X, E: EffectLeaves<X>, R, A, C: Carriers<R, A>>: Clone
         leaf: EffectLeaf<X, E>,
         ingress: &Weak<CommandIngress<Command<R, A, C>>>,
         provenance: Provenance,
+        caller: Option<&Weak<super::actor::caller::Handoff<R, A>>>,
     ) -> C::Future;
     /// Retains routing for ordered segments that must not run yet.
     fn sequence(&self, effects: VecDeque<E::Effect>) -> DeferredQueue<R, A, C>;
+    /// Route the payload through the same child as a general sequence.
+    fn delay(
+        &self,
+        duration: std::time::Duration,
+        leaf: RuntimeLeaf<X, E>,
+    ) -> SequenceStart<R, A, C> {
+        let effect = E::Effect::from_parts(Program::Runtime(leaf), None);
+        SequenceStart::Queue(self.sequence(delayed_pair::<X, E>(duration, effect)))
+    }
     /// Retains timer actions and factories without firing either.
     fn timer(&self, kind: TimerKind<X, E::Interval>) -> DeferredTimer<R, A, C>;
 }
@@ -705,12 +724,28 @@ impl<R: 'static, A: 'static, C: Execution<R, A>> Delivery<A, C::Effects, R, A, C
         leaf: EffectLeaf<A, C::Effects>,
         ingress: &Weak<CommandIngress<Command<R, A, C>>>,
         provenance: Provenance,
+        caller: Option<&Weak<super::actor::caller::Handoff<R, A>>>,
     ) -> C::Future {
-        C::register_effect(registry, prepared, leaf, Weak::clone(ingress), provenance)
+        C::register_effect(
+            registry,
+            prepared,
+            leaf,
+            Weak::clone(ingress),
+            provenance,
+            caller,
+        )
     }
 
     fn sequence(&self, effects: VecDeque<EffectOf<R, A, C>>) -> DeferredQueue<R, A, C> {
         DeferredQueue::Root(effects)
+    }
+
+    fn delay(
+        &self,
+        duration: std::time::Duration,
+        leaf: RuntimeLeaf<A, C::Effects>,
+    ) -> SequenceStart<R, A, C> {
+        SequenceStart::Delay(duration, leaf)
     }
 
     fn timer(&self, kind: TimerKind<A, IntervalOf<R, A, C>>) -> DeferredTimer<R, A, C> {
@@ -2144,6 +2179,7 @@ where
         leaf: EffectLeaf<F::Action, SharedEffects>,
         _: &Weak<CommandIngress<Command<R, A>>>,
         provenance: Provenance,
+        _: Option<&Weak<super::actor::caller::Handoff<R, A>>>,
     ) -> crate::RuntimeFuture {
         let route = self.clone();
         let sender = move |authority| move |action| route.send(&authority, action);
@@ -3121,6 +3157,7 @@ where
         leaf: EffectLeaf<F::Action, local::LocalEffects>,
         _: &Weak<CommandIngress<Command<R, A, local::Local>>>,
         provenance: Provenance,
+        _: Option<&Weak<super::actor::caller::Handoff<R, A>>>,
     ) -> local::LocalFuture {
         let route = self.clone();
         let sender = move |authority| move |action| route.send(&authority, action);
@@ -3141,7 +3178,7 @@ where
                 // Sending and failure routing independently retain the same authority.
                 let sender = local::EffectSender::new(sender(provenance.clone()));
                 registry.register_local(prepared, move |registration| {
-                    let cancellation = registration.handle();
+                    let cancellation = std::sync::Arc::clone(registration);
                     async move {
                         operation(sender, provenance, cancellation).await;
                     }

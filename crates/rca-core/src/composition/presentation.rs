@@ -400,6 +400,7 @@ pub(crate) fn bind_dismiss<Action>(
         Program::None
         | Program::Send(_)
         | Program::Runtime(_)
+        | Program::Delayed(..)
         | Program::Cancel(_)
         | Program::Wait(_)
         | Program::ScheduledSend { .. }

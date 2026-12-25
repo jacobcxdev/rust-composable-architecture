@@ -233,7 +233,7 @@ pub(crate) enum ExecutorCache {
 impl ExecutorCache {
     fn name(self) -> &'static str {
         match self {
-            Self::Native => "tokio-1.53.3::runtime::park::CURRENT_PARKER",
+            Self::Native => "tokio::runtime::park::CURRENT_PARKER",
             Self::Deterministic => "futures-executor-0.3.34::CURRENT_THREAD_NOTIFY",
         }
     }

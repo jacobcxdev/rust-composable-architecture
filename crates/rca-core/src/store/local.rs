@@ -8,9 +8,7 @@
 
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Weak;
-
-use futures_util::future::AbortHandle;
+use std::sync::{Arc, Weak};
 
 use super::carriers::{Carriers, EffectLeaf, Execution};
 use super::command::{Command, CommitReceiver, Provenance};
@@ -19,7 +17,7 @@ use super::scope::{ScopeAuthority, ScopeToken};
 use super::task_context::{ReadCall, ReadInput, UpdateCall};
 use super::transaction::{EffectAdmission, admit_effect_action};
 use crate::effect::leaves::{EffectLeaves, EffectValue};
-use crate::effect::registry::{PreparedTask, TaskRegistry};
+use crate::effect::registry::{PreparedTask, TaskCompletion, TaskRegistry};
 use crate::effect::{
     EffectSendFuture, OneShotDeadline, Program, RuntimeLeaf, UnscopedCancellationIdentity,
 };
@@ -127,7 +125,8 @@ impl<A> EffectSender<A> {
 impl<A> EffectLeaves<A> for LocalEffects {
     type Effect = Effect<A>;
     type Run = Box<dyn FnOnce(EffectSender<A>) -> LocalFuture>;
-    type FallibleRun = Box<dyn FnOnce(EffectSender<A>, Provenance, AbortHandle) -> LocalFuture>;
+    type FallibleRun =
+        Box<dyn FnOnce(EffectSender<A>, Provenance, Arc<TaskCompletion>) -> LocalFuture>;
     type Future = Pin<Box<dyn Future<Output = Option<A>>>>;
     type Interval = Box<dyn FnMut() -> A>;
 }
@@ -242,6 +241,8 @@ impl<A: 'static> Effect<A> {
 
     /// Associates this effect with one typed cancellation identity.
     ///
+    /// For repeated use of the same ID, see [`Self::cancellable_with`].
+    ///
     /// Independently created equal keys of the same Rust type match within the
     /// current reducer scope. Other types and reducer scopes remain distinct.
     ///
@@ -338,18 +339,7 @@ impl<A: 'static> Effect<A> {
     /// both phases; an inner boundary cannot rescue an already cancelled wait.
     #[must_use]
     pub fn delay(self, duration: std::time::Duration) -> Self {
-        if duration.is_zero() || matches!(self.program, Program::None) {
-            return self;
-        }
-        let scope = self.scope;
-        let wait = Self {
-            program: Program::Wait(duration),
-            scope: None,
-        };
-        Self {
-            program: Program::Concatenate([wait, self].into()),
-            scope,
-        }
+        crate::effect::leaves::delay::<A, LocalEffects>(self, duration)
     }
 
     /// Generates fixed-rate actions until cancelled.
@@ -928,6 +918,7 @@ impl<S: 'static, A: 'static> Execution<S, A> for Local {
         leaf: EffectLeaf<A, LocalEffects>,
         ingress: Weak<CommandIngress<Command<S, A, Self>>>,
         provenance: Provenance,
+        _: Option<&Weak<super::actor::caller::Handoff<S, A>>>,
     ) -> Self::Future {
         let sender =
             move |authority| move |action| send_effect_action(&ingress, &authority, action);
@@ -949,7 +940,7 @@ impl<S: 'static, A: 'static> Execution<S, A> for Local {
                 // Sending and failure routing each retain the same authority.
                 let sender = EffectSender::new(sender(provenance.clone()));
                 registry.register_local(prepared, move |registration| {
-                    let cancellation = registration.handle();
+                    let cancellation = Arc::clone(registration);
                     async move {
                         operation(sender, provenance, cancellation).await;
                     }

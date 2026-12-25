@@ -1,14 +1,12 @@
-//! Describes owned reducer work without launching it during construction.
+//! A reducer describes work without starting it.
 //!
-//! An effect owns its actions, captures, and scope. During a commit, the Store
-//! registers the returned work before acknowledging the action. The runtime can
-//! start that work after acknowledgement; the caller need not have received the
-//! reply yet. Shared and local effects describe the same work but allow different
-//! captures. Mapping an immediate send runs now; mapping asynchronous output
-//! runs when that output is produced.
+//! An effect owns its actions, scope, and captures. Local effects also allow `!Send` captures.
+//! The Store registers work before acknowledging the action. Work can then start before the reply arrives.
+//! Mapping an immediate send runs now. Mapping async output runs when the value arrives.
 
 mod cancellation;
 pub(crate) mod fallible;
+mod key;
 pub(crate) mod leaves;
 pub(crate) mod lineage;
 pub(crate) mod map;
@@ -28,6 +26,8 @@ pub(crate) use cancellation::{CancellationIdentity, UnscopedCancellationIdentity
 
 #[doc(inline)]
 pub use fallible::EffectError;
+#[doc(inline)]
+pub use key::CancellationKey;
 pub use operation::{
     CancellingOperationWait, OperationPolicy, OperationStatus, OperationWait, SelfWait,
 };
@@ -190,6 +190,8 @@ pub(crate) enum Program<Action, C: leaves::EffectLeaves<Action> = leaves::Shared
     Send(Action),
     /// Owns a boxed runtime leaf without scheduling or polling it.
     Runtime(RuntimeLeaf<Action, C>),
+    /// A wait and an unscoped asynchronous leaf, stored without a queue.
+    Delayed(Duration, RuntimeLeaf<Action, C>),
     /// Registers retained children in source order without waiting between them.
     Merge(Vec<C::Effect>),
     /// Owns the current child's successors until completion releases each next child.
@@ -502,18 +504,7 @@ impl<Action> Effect<Action> {
     /// ```
     #[must_use]
     pub fn delay(self, duration: Duration) -> Self {
-        if duration.is_zero() || matches!(self.program, Program::None) {
-            return self;
-        }
-        let scope = self.scope;
-        let wait = Self {
-            program: Program::Wait(duration),
-            scope: None,
-        };
-        Self {
-            program: Program::Concatenate([wait, self].into()),
-            scope,
-        }
+        leaves::delay::<Action, leaves::SharedEffects>(self, duration)
     }
 
     /// Generates fixed-rate actions until cancelled.
@@ -536,6 +527,8 @@ impl<Action> Effect<Action> {
     }
 
     /// Associates this effect with one typed cancellation identity.
+    ///
+    /// For repeated use of the same ID, see [`Self::cancellable_with`].
     ///
     /// Independently created equal keys of the same Rust type match within the
     /// current reducer scope. Other types and reducer scopes remain distinct.
@@ -605,6 +598,7 @@ impl<Action> fmt::Debug for Effect<Action> {
                 write!(f, "Effect::Concatenate({})", effects.len())
             }
             Program::Cancel(_) => f.write_str("Effect::Cancel"),
+            Program::Delayed(..) => f.write_str("Effect::Concatenate(2)"),
             Program::Wait(_) => f.write_str("Effect::Wait"),
             Program::WithoutInheritedCancellation(_) => {
                 f.write_str("Effect::WithoutInheritedCancellation")
@@ -709,6 +703,12 @@ mod tests {
                 "Effect::Merge(2)",
                 2,
             ),
+            (
+                Effect::future(std::future::ready(Some(payload())))
+                    .delay(Duration::from_secs(1)),
+                "Effect::Concatenate(2)",
+                1,
+            ),
             (Effect::cancel("private-key"), "Effect::Cancel", 0),
             (
                 Effect::send(payload()).without_inherited_cancellation(),
@@ -752,7 +752,7 @@ mod tests {
             disposed += owned;
             assert_eq!(drops.load(Ordering::Relaxed), disposed);
         }
-        assert_eq!(disposed, 11);
+        assert_eq!(disposed, 12);
     }
 
     #[test]

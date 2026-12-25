@@ -18,7 +18,7 @@ use triomphe::ThinArc;
 
 use super::UnscopedCancellationIdentity;
 use super::lineage::{ControlWake, LineageState, NamedWork};
-use super::registry::{GenerationToken, TaskId, TaskRegistry};
+use super::registry::{CancelledTimers, GenerationToken, TaskRegistry};
 use crate::TaskAccessReason;
 use crate::store::scope::ScopeToken;
 
@@ -59,7 +59,7 @@ pub(crate) struct StartedOperation {
     /// Keeps registration alive until the actor registers the declared work.
     pub(crate) registration: OperationRegistration,
     /// Identifies old actor timers whose payloads still need to be dropped.
-    pub(crate) cancelled_timers: Vec<TaskId>,
+    pub(crate) cancelled_timers: CancelledTimers,
 }
 
 /// Selects the named registration code without depending on the Store's types.
@@ -122,7 +122,7 @@ fn start_operation<const REPLACE: bool>(
         }
         cancelled
     } else {
-        Vec::new()
+        CancelledTimers::Inline(None)
     };
     let token = resources
         .registry

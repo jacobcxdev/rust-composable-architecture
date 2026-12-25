@@ -69,6 +69,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use actor::Actor;
+pub use actor::caller::CallerStore;
 pub use builder::{DEFAULT_MAILBOX_CAPACITY, StoreBuilder};
 use command::{ActionCommand, Command, CommitError, OwnedActionCommand, TerminalReply};
 pub use command_port::{CommandPort, CommandReceipt, CommandSite, TryCommandError};

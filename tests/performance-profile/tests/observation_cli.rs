@@ -176,7 +176,7 @@ fn assert_allocations(record: &serde_json::Value, lane: &str) {
         } else {
             assert_eq!(
                 allocations["executor_thread_local"]["source"],
-                "tokio-1.53.3::runtime::park::CURRENT_PARKER"
+                "tokio::runtime::park::CURRENT_PARKER"
             );
         }
     }

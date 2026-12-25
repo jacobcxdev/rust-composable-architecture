@@ -19,6 +19,7 @@ mod dependency;
 mod effect;
 mod error;
 mod feature;
+mod id_map;
 mod issue;
 mod observation;
 mod reducer;
@@ -60,8 +61,8 @@ pub use dependency::{
 };
 #[doc(inline)]
 pub use effect::{
-    CancellingOperationWait, Effect, EffectError, EffectSender, OperationPolicy, OperationStatus,
-    OperationWait, SelfWait,
+    CancellationKey, CancellingOperationWait, Effect, EffectError, EffectSender, OperationPolicy,
+    OperationStatus, OperationWait, SelfWait,
 };
 #[doc(inline)]
 pub use error::{
@@ -107,9 +108,10 @@ pub use store::task_context::{
 };
 #[doc(inline)]
 pub use store::{
-    ActionReceipt, ActionReceiptFuture, ActionTask, CommandPort, CommandReceipt, CommandSite,
-    DEFAULT_MAILBOX_CAPACITY, EntryMount, Fold, FoldKey, FoldView, InputGate, MountChildren,
-    MountIdentity, MountSite, Operation, OptionalMount, Output, OutputDelivery, OutputError,
-    OutputFlow, OutputHandlers, RemovalOrigin, RemovalSite, RemovedChild, RemovedOutputError,
-    RootMount, ScopedStore, Store, StoreBuilder, TryCommandError, WeakScopedStore,
+    ActionReceipt, ActionReceiptFuture, ActionTask, CallerStore, CommandPort, CommandReceipt,
+    CommandSite, DEFAULT_MAILBOX_CAPACITY, EntryMount, Fold, FoldKey, FoldView, InputGate,
+    MountChildren, MountIdentity, MountSite, Operation, OptionalMount, Output, OutputDelivery,
+    OutputError, OutputFlow, OutputHandlers, RemovalOrigin, RemovalSite, RemovedChild,
+    RemovedOutputError, RootMount, ScopedStore, Store, StoreBuilder, TryCommandError,
+    WeakScopedStore,
 };

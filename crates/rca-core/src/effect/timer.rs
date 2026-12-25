@@ -1,7 +1,7 @@
 //! Indexes timers by task and schedules them in deadline order.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::MonotonicInstant;
 use crate::effect::registry::TaskId;
@@ -28,10 +28,12 @@ struct TimerRecord<Payload> {
 
 /// Indexes all payloads by ID and schedules only finite deadlines.
 pub(crate) struct TimerQueue<Payload> {
-    /// Orders finite timers by deadline, then insertion, for one-lookup removal.
+    /// The earliest finite timer needs no tree allocation or search.
+    first: Option<((MonotonicInstant, u64), TaskId)>,
+    /// Remaining finite timers, ordered by deadline and insertion.
     order: BTreeMap<(MonotonicInstant, u64), TaskId>,
     /// Owns each payload by task ID for direct cancellation.
-    records: HashMap<TaskId, TimerRecord<Payload>>,
+    records: crate::id_map::IdMap<TimerRecord<Payload>>,
     /// Gives each insertion a new sequence number, including interval renewals.
     next_sequence: u64,
     /// Changes only when the earliest scheduled deadline changes.
@@ -42,8 +44,9 @@ impl<Payload> TimerQueue<Payload> {
     /// Creates empty indexes without allocating payload storage.
     pub(crate) fn new() -> Self {
         Self {
+            first: None,
             order: BTreeMap::new(),
-            records: HashMap::new(),
+            records: crate::id_map::IdMap::default(),
             next_sequence: 0,
             wake_generation: 0,
         }
@@ -73,8 +76,16 @@ impl<Payload> TimerQueue<Payload> {
 
         if deadline != MonotonicInstant::MAX {
             let previous = self.earliest_deadline();
-            let replaced_order = self.order.insert((deadline, sequence), task);
-            debug_assert!(replaced_order.is_none(), "timer order key must be unique");
+            let mut next = ((deadline, sequence), task);
+            if let Some(first) = &mut self.first {
+                if next.0 < first.0 {
+                    std::mem::swap(first, &mut next);
+                }
+                let replaced = self.order.insert(next.0, next.1);
+                debug_assert!(replaced.is_none(), "timer order key must be unique");
+            } else {
+                self.first = Some(next);
+            }
             self.update_wake_generation(previous);
         }
     }
@@ -92,8 +103,12 @@ impl<Payload> TimerQueue<Payload> {
         let record = self.records.remove(&task)?;
         if record.deadline != MonotonicInstant::MAX {
             let previous = self.earliest_deadline();
-            let removed = self.order.remove(&(record.deadline, record.sequence));
-            debug_assert_eq!(removed, Some(task), "timer indexes must agree");
+            if self.first.is_some_and(|(_, id)| id == task) {
+                self.first = self.order.pop_first();
+            } else {
+                let removed = self.order.remove(&(record.deadline, record.sequence));
+                debug_assert_eq!(removed, Some(task), "timer indexes must agree");
+            }
             self.update_wake_generation(previous);
         }
         Some(record.payload)
@@ -140,16 +155,15 @@ impl<Payload> TimerQueue<Payload> {
         due: &mut VecDeque<DueTimer<Payload>>,
     ) {
         let previous = self.earliest_deadline();
-        due.reserve_exact(limit.min(self.order.len()));
+        due.reserve_exact(limit.min(self.order.len() + usize::from(self.first.is_some())));
         for _ in 0..limit {
-            let Some(entry) = self.order.first_entry() else {
+            let Some(((deadline, _), task)) = self.first else {
                 break;
             };
-            let &(deadline, _) = entry.key();
             if deadline > now {
                 break;
             }
-            let (_, task) = entry.remove_entry();
+            self.first = self.order.pop_first();
             let record = self
                 .records
                 .remove(&task)
@@ -181,7 +195,6 @@ impl<Payload> TimerQueue<Payload> {
     }
 
     /// Counts timers that still belong to the queue.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.records.len()
     }
@@ -189,21 +202,19 @@ impl<Payload> TimerQueue<Payload> {
     /// Copies ordered deadlines for deterministic inspection without exposing IDs.
     #[cfg(feature = "test-util")]
     pub(crate) fn deadlines(&self) -> Vec<MonotonicInstant> {
-        self.order
-            .keys()
-            .map(|(deadline, _)| *deadline)
+        self.earliest_deadline()
+            .into_iter()
+            .chain(self.order.keys().map(|(deadline, _)| *deadline))
             .chain(std::iter::repeat_n(
                 MonotonicInstant::MAX,
-                self.records.len() - self.order.len(),
+                self.records.len() - self.order.len() - usize::from(self.first.is_some()),
             ))
             .collect()
     }
 
     /// Reads the earliest scheduled deadline without visiting parked records.
     fn earliest_deadline(&self) -> Option<MonotonicInstant> {
-        self.order
-            .first_key_value()
-            .map(|(&(deadline, _), _)| deadline)
+        self.first.map(|((deadline, _), _)| deadline)
     }
 
     /// Invalidates a runtime wait only when its deadline changes.
@@ -583,6 +594,45 @@ mod tests {
             failure_persistence: None,
             ..ProptestConfig::default()
         })]
+
+        #[test]
+        fn earliest_timer_survives_interleaved_insert_remove_and_dispatch(
+            steps in prop::collection::vec((0_u8..4, 0_u8..6, 0_usize..32), 1..80)
+        ) {
+            let mut queue = TimerQueue::new();
+            let mut pending = Vec::new();
+            let mut wake = 0;
+            let mut previous = None;
+            for (step, tick, index) in steps {
+                let time = if tick == 5 {
+                    MonotonicInstant::MAX
+                } else {
+                    MonotonicInstant::from_elapsed(Duration::from_secs(u64::from(tick)))
+                };
+                if step < 2 {
+                    let task = queue.insert(time, ());
+                    pending.push((time, task));
+                    pending.sort_unstable();
+                } else if step == 2 && !pending.is_empty() {
+                    let (_, task) = pending.remove(index % pending.len());
+                    prop_assert_eq!(queue.remove(task), Some(()));
+                } else {
+                    let limit = index % 4;
+                    let n = pending.iter().take(limit)
+                        .take_while(|(at, _)| *at != MonotonicInstant::MAX && *at <= time).count();
+                    let expected: Vec<_> = pending.drain(..n).collect();
+                    let due: Vec<_> = queue.pop_due(time, limit).into_iter()
+                        .map(|timer| (timer.deadline, timer.task)).collect();
+                    prop_assert_eq!(due, expected);
+                }
+
+                let next = pending.first().map(|(at, _)| *at).filter(|at| *at != MonotonicInstant::MAX);
+                wake += u64::from(previous != next);
+                previous = next;
+                prop_assert_eq!(queue.next_wake(), next.map(|at| (at, wake)));
+                prop_assert_eq!(queue.len(), pending.len());
+            }
+        }
 
         #[test]
         fn generated_deadlines_match_stable_reference_order(

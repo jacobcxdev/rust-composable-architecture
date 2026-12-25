@@ -125,6 +125,19 @@ impl Lifecycle {
         self.owners.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
+    /// Orders a caller's reply or revision stamp against the first terminal cause.
+    /// The actor still has exclusive access to its state through publication.
+    pub(super) fn claim_commit(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CloseState::Open as u8,
+                CloseState::Open as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     /// Publishes the first non-open cause, then notifies lifecycle waiters.
     ///
     /// Returns whether this call won the transition. Notification may panic after

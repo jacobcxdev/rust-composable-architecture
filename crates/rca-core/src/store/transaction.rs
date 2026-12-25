@@ -10,7 +10,7 @@
 //! callbacks and futures retain their original ownership and thread bounds.
 
 use super::actor::{
-    Launches, Sequence, SequenceId, TimerKind, TimerPayload, TimerProvenance, WorkGroup,
+    Launches, Sequence, SequenceId, TimerContext, TimerKind, TimerPayload, WorkGroup,
 };
 use super::carriers::{Carriers, EffectLeaf, EffectOf, Execution, Shared};
 use super::command::{ActionCommand, Command, CommitError, CommitSender, Provenance};
@@ -18,7 +18,7 @@ use super::ingress::CommandIngress;
 use super::mount::MountDeclaration;
 use super::mounted::{
     DeferredEffect, DeferredProgram, DeferredQueue, DeferredTimer, Delivery, InstalledNode,
-    MountedApply, MountedCall, MountedWork, RootDelivery, WorkOrigin,
+    MountedApply, MountedCall, MountedWork, RootDelivery, SequenceStart, WorkOrigin,
 };
 use super::observation::ObservationRegistryCore;
 use super::output::OutputCall;
@@ -29,22 +29,52 @@ use super::task_context::{
 };
 use super::{ActionTask, Ingress};
 use crate::effect::leaves::{EffectLeaves, EffectValue};
-use crate::effect::lineage::{ControlWake, LineageState};
+use crate::effect::lineage::{ControlWake, LineageState, LineageWork};
 use crate::effect::operation::{
     OperationAncestry, OperationDeclaration, OperationRegistration, OperationStart,
     StartedOperation,
 };
 use crate::effect::registry::{
-    GenerationToken, PreparedTask, TaskGenerations, TaskId, TaskRegistry, TaskStatus, TerminalTask,
+    CancelledTimers, GenerationToken, PreparedTask, TaskGenerations, TaskId, TaskRegistry,
+    TaskStatus,
 };
 use crate::effect::timer::TimerQueue;
-use crate::effect::{EffectSendFuture, OneShotDeadline, Program};
+use crate::effect::{EffectSendFuture, OneShotDeadline, Program, RuntimeLeaf};
 use crate::feature::{ReduceDriver, RootWork, WorkItem};
+use crate::id_map::IdMap;
 use crate::store::mailbox;
 use crate::{DependencyValues, EffectSendError, MonotonicInstant, ReduceContext};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+
+/// A sequence can take over a new cancellation key or borrow an outer set.
+#[derive(Clone, Copy)]
+enum SequenceKeys<'a> {
+    /// The enclosing program still needs its own holds.
+    Borrowed(&'a [GenerationToken]),
+    /// This sequence is the entire body of the new cancellation bracket.
+    Fresh(&'a GenerationToken),
+}
+
+/// What to resume once the actor harvests a terminal task.
+pub(super) enum Continuation<A, E: EffectLeaves<A>> {
+    /// This segment can have several members or a parent that needs its result.
+    Group(Arc<WorkGroup>),
+    /// A single runtime leaf cannot start until the wait's entire batch ends.
+    Delay(Delay<A, E>),
+}
+
+/// Keeps the wait's immutable generation capture and causal work across harvest.
+pub(super) struct Delay<A, E: EffectLeaves<A>> {
+    /// Present until transfer. Keep the keys and work until the leaf is harvested.
+    leaf: Option<RuntimeLeaf<A, E>>,
+    /// The wait and its unscoped successor share this lifetime.
+    scope: ScopeToken,
+    /// The registry retains each generation between the two task memberships.
+    generations: TaskGenerations,
+    /// Prevents completion between the wait and the successor.
+    work: LineageWork,
+}
 
 /// Transfers registered work and continuation state back to the actor.
 pub(super) struct Turn<F = crate::RuntimeFuture> {
@@ -110,6 +140,8 @@ pub(crate) struct TransactionParts<
     pub(super) lifecycle_sink: Option<&'a mut C::LifecycleSink>,
     /// Weak command endpoint captured by effect senders and typed task contexts.
     pub(super) ingress: &'a Weak<CommandIngress<Command<State, Action, C>>>,
+    /// Optional route for the private final reply of a caller Store's future.
+    pub(super) caller: Option<&'a Weak<super::actor::caller::Handoff<State, Action>>>,
     /// Owns task identities, cancellation membership and causal completion leases.
     pub(super) registry: &'a mut TaskRegistry,
     /// Current incarnation authority and the child-lifetime reconciliation state.
@@ -127,11 +159,9 @@ pub(crate) struct TransactionParts<
     /// Monotone revision stamped before work registration and observation publication.
     pub(super) commit_version: &'a mut u64,
     /// Reverse task-to-group index consumed when terminal work is harvested.
-    pub(super) task_groups: &'a mut HashMap<TaskId, Arc<WorkGroup>>,
-    /// Active delays indexed separately from their owned completion barriers.
-    pub(super) sequence_waits: &'a mut HashMap<SequenceId, TaskId>,
+    pub(super) task_groups: &'a mut IdMap<Continuation<Action, C::Effects>>,
     /// Deferred suffixes and their retained authority/work leases.
-    pub(super) sequences: &'a mut HashMap<SequenceId, Sequence<DeferredQueue<State, Action, C>>>,
+    pub(super) sequences: &'a mut IdMap<Sequence<DeferredQueue<State, Action, C>>>,
     /// Never-reused identity source for deferred sequences.
     pub(super) next_sequence_id: &'a mut SequenceId,
     /// Actor-owned delayed payloads, ordered by deadline and insertion.
@@ -281,7 +311,7 @@ impl<A, R: CommitReply> Reply<A, R> {
     }
 
     /// Transfers the final receipt once, after the commit's owned work is registered.
-    fn complete(self, task: ActionTask) {
+    fn complete(self, task: ActionTask, direct: Option<&mut Option<ActionTask>>) {
         match self {
             Self::Structural => {}
             Self::Action {
@@ -293,7 +323,11 @@ impl<A, R: CommitReply> Reply<A, R> {
                 if let Some(assertion_reply) = assertion_reply {
                     let _ = assertion_reply.try_send(Ok(task.clone()));
                 }
-                let _ = reply.send(Ok(task));
+                if let Some(slot) = direct {
+                    *slot = Some(task);
+                } else {
+                    let _ = reply.send(Ok(task));
+                }
             }
             Self::Send(reply) => reply.complete(task),
             Self::Update(reply) => reply.complete(task),
@@ -305,13 +339,36 @@ impl<A, R: CommitReply> Reply<A, R> {
 ///
 /// Returned futures remain unpolled. Callback panic unwinds the actor, with reply
 /// guards retaining entry or stamped-commit progress; state is not rolled back.
+pub(super) fn commit<S: 'static, A: 'static, C: Execution<S, A>>(
+    parts: TransactionParts<'_, S, A, C>,
+    mutation: Mutation<'_, S, A, C>,
+) -> Turn<C::Future> {
+    commit_inner(parts, mutation, None)
+}
+
+/// Uses the caller's stack instead of a channel for an immediate root reply.
+pub(super) fn commit_direct<S: Send + 'static, A: Send + 'static>(
+    parts: TransactionParts<'_, S, A, Shared>,
+    command: ActionCommand<A>,
+    lifecycle: &super::Lifecycle,
+    reply: &mut Option<ActionTask>,
+) -> Turn {
+    commit_inner(
+        parts,
+        Mutation::Action(command, None),
+        Some((lifecycle, reply)),
+    )
+}
+
+/// Both reply paths share every check and publish at the same commit boundary.
 #[expect(
     clippy::too_many_lines,
     reason = "one commit sequence keeps reduction, invalidation, publication and acknowledgement ordering visible"
 )]
-pub(super) fn commit<S: 'static, A: 'static, C: Execution<S, A>>(
+fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     mut parts: TransactionParts<'_, S, A, C>,
     mutation: Mutation<'_, S, A, C>,
+    direct: Option<(&super::Lifecycle, &mut Option<ActionTask>)>,
 ) -> Turn<C::Future> {
     let installation = matches!(mutation, Mutation::Structural);
     #[cfg(feature = "test-util")]
@@ -728,6 +785,16 @@ pub(super) fn commit<S: 'static, A: 'static, C: Execution<S, A>>(
         };
     let inherited_generations = generations.len();
     let operations = provenance.operations();
+    // The host can disappear during reduction. Once it revokes the turn,
+    // neither a revision nor the work from this action can escape.
+    if let Some((lifecycle, _)) = &direct
+        && !lifecycle.claim_commit()
+    {
+        return Turn::rejected(TaskAccessError::new(
+            TaskAccessReason::StoreClosed,
+            TaskProgress::MayHaveRun,
+        ));
+    }
     *parts.commit_version = parts
         .commit_version
         .checked_add(1)
@@ -781,14 +848,10 @@ pub(super) fn commit<S: 'static, A: 'static, C: Execution<S, A>>(
             register(work);
         }
     }
-    let task = lineage
-        .as_ref()
-        .map_or_else(ActionTask::completed, |lineage| {
-            ActionTask::live(Arc::clone(lineage))
-        });
     if !had_lineage && let Some(lineage) = &lineage {
         lineage.finish_registration();
     }
+    let task = lineage.map_or_else(ActionTask::completed, ActionTask::live);
     if !parts.observations.is_empty() {
         parts
             .observations
@@ -817,7 +880,7 @@ pub(super) fn commit<S: 'static, A: 'static, C: Execution<S, A>>(
     drop(operation_work);
     #[cfg(feature = "test-util")]
     structural_terminal.record(Ok(()));
-    reply.complete(task);
+    reply.complete(task, direct.map(|(_, reply)| reply));
     Turn {
         flow: true,
         installation,
@@ -1178,10 +1241,20 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                 }
             }
             Program::Concatenate(effects) => self.register_sequence(
-                delivery.sequence(effects),
+                SequenceStart::Queue(delivery.sequence(effects)),
                 scope,
                 lineage,
-                generations,
+                SequenceKeys::Borrowed(generations),
+                operations,
+                inherited_generations,
+                group,
+                launches,
+            ),
+            Program::Delayed(duration, leaf) => self.register_sequence(
+                delivery.delay(duration, leaf),
+                scope,
+                lineage,
+                SequenceKeys::Borrowed(generations),
                 operations,
                 inherited_generations,
                 group,
@@ -1263,26 +1336,72 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                         crate::diagnostics::CancellationCause::Replacement,
                     )
                 } else {
-                    Vec::new()
+                    CancelledTimers::Inline(None)
                 };
                 let token = self.registry.register_generation(identity);
                 self.remove_cancelled_timers(cancelled_tasks);
-                generations.push(token.clone());
-                self.compile_routed::<X, E, D>(
-                    *effect,
-                    delivery,
-                    WorkOrigin {
+                // A direct child needs only this key. A sequence can keep the
+                // new hold; a leaf records membership before we release it.
+                let mut register = |leaf: EffectLeaf<X, E>| {
+                    self.register_leaf::<X, E, D>(
+                        &delivery,
+                        leaf,
                         scope,
                         lineage,
-                        generations,
+                        std::slice::from_ref(&token),
+                        operations,
+                        group,
+                        launches,
+                    );
+                };
+                let sequence = match effect.into_parts() {
+                    (Program::Send(action), None) if generations.is_empty() => {
+                        register(EffectLeaf::Send(action));
+                        None
+                    }
+                    (Program::Runtime(leaf), None) if generations.is_empty() => {
+                        register(leaf.into());
+                        None
+                    }
+                    (Program::Delayed(duration, leaf), None) if generations.is_empty() => {
+                        Some(delivery.delay(duration, leaf))
+                    }
+                    (Program::Concatenate(effects), None) if generations.is_empty() => {
+                        Some(SequenceStart::Queue(delivery.sequence(effects)))
+                    }
+                    (program, child_scope) => {
+                        generations.push(token.clone());
+                        self.compile_routed::<X, E, D>(
+                            E::Effect::from_parts(program, child_scope),
+                            delivery,
+                            WorkOrigin {
+                                scope,
+                                lineage,
+                                generations,
+                                operations,
+                                inherited_generations,
+                                group,
+                            },
+                            launches,
+                        );
+                        generations.pop();
+                        None
+                    }
+                };
+                if let Some(start) = sequence {
+                    self.register_sequence(
+                        start,
+                        scope,
+                        lineage,
+                        SequenceKeys::Fresh(&token),
                         operations,
                         inherited_generations,
                         group,
-                    },
-                    launches,
-                );
-                generations.pop();
-                self.registry.release_generation(&token);
+                        launches,
+                    );
+                } else {
+                    self.registry.release_generation(&token);
+                }
             }
             Program::Named {
                 effect,
@@ -1375,35 +1494,49 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
         let lineage = Arc::clone(
             lineage.get_or_insert_with(|| LineageState::new(Arc::downgrade(self.control))),
         );
-        let mut prepared = self.registry.prepare_with_operations(
+        let prepared = self.registry.prepare_with_operations(
             scope,
             Arc::clone(&lineage),
             generations,
             operations,
         );
         let task = prepared.id();
-        let provenance = TimerProvenance {
-            scope,
+        if let Some(group) = group {
+            if kind.is_wait() {
+                let sequence = self
+                    .sequences
+                    .get_mut(&group.sequence)
+                    .expect("a delay has a live sequence");
+                let previous = sequence.wait.replace(task);
+                debug_assert!(previous.is_none(), "delay group has one wait");
+            }
+            self.record_task_group(task, Some(group));
+        }
+        self.schedule_timer(deadline, kind, lineage, prepared);
+    }
+
+    /// Publishes the timer only after its continuation has a registered owner.
+    fn schedule_timer(
+        &mut self,
+        deadline: MonotonicInstant,
+        kind: DeferredTimer<State, Action, C>,
+        lineage: Arc<LineageState>,
+        mut prepared: PreparedTask,
+    ) {
+        let task = prepared.id();
+        let context = TimerContext {
             lineage,
-            task: prepared.sender_token(),
             generations: prepared.generation_tokens(),
             operations: prepared.operation_ancestry(),
         };
-        if let Some(group) = group {
-            if kind.is_wait() {
-                let previous = self.sequence_waits.insert(group.sequence, task);
-                debug_assert!(previous.is_none(), "delay group has one wait");
-            }
-            self.task_groups.insert(task, Arc::clone(group));
-        }
         let operation_work = prepared.take_operation_work();
         self.registry.register_actor(prepared);
-        if provenance.is_live() {
+        if context.authority_is_live() {
             self.timers.schedule(
                 task,
                 deadline,
                 TimerPayload {
-                    provenance,
+                    context,
                     kind,
                     operation_work,
                 },
@@ -1438,7 +1571,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>, Stamp>
         identity: &crate::effect::CancellationIdentity,
         scope: ScopeToken,
         #[cfg(feature = "diagnostics")] cause: crate::diagnostics::CancellationCause,
-    ) -> Vec<TaskId> {
+    ) -> CancelledTimers {
         #[cfg(not(feature = "diagnostics"))]
         let _ = scope;
         let cancelled = self.registry.cancel_identity(identity);
@@ -1454,7 +1587,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>, Stamp>
     }
 
     /// Drops the timer payloads selected by a completed registry cancellation pass.
-    fn remove_cancelled_timers(&mut self, tasks: Vec<TaskId>) {
+    fn remove_cancelled_timers(&mut self, tasks: CancelledTimers) {
         for task in tasks {
             self.remove_task_timer(task);
         }
@@ -1476,16 +1609,13 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                 .remaining
                 .prune_scopes(&|scope| self.scopes.is_current(scope));
         }
-        let orphaned_waits = self.sequences.iter().filter_map(|(id, sequence)| {
-            if sequence.remaining.is_empty() {
-                self.sequence_waits.get(id).copied()
-            } else {
-                None
-            }
-        });
+        let orphaned_waits = self
+            .sequences
+            .values()
+            .filter(|sequence| sequence.remaining.is_empty())
+            .filter_map(|sequence| sequence.wait);
         for task in orphaned_waits {
-            // Only disjoint timer/registry fields change. Sequence ownership and
-            // its optional wait index remain borrowed during payload destruction.
+            // Only timer and registry fields change while we borrow sequences.
             drop(self.timers.remove(task));
             if self.registry.task_is_running(task) {
                 self.registry.complete_actor(task, TaskStatus::Cancelled);
@@ -1525,7 +1655,11 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
             delivery, leaf, scope, lineage, prepared, group, launches,
         );
     }
+}
 
+impl<State: 'static, Action: 'static, C: Execution<State, Action>, Stamp>
+    TransactionParts<'_, State, Action, C, Stamp>
+{
     /// Installs provenance and group ownership before returning an unpolled launch.
     #[expect(
         clippy::too_many_arguments,
@@ -1558,16 +1692,82 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
             leaf,
             self.ingress,
             provenance,
+            // A reply can queue cancellation of its own sequence. Keep the
+            // host's turn between that reply and the next segment.
+            if group.is_none() { self.caller } else { None },
         ));
     }
 
     /// Gives a registered task one owner of its sequence's current segment.
     fn record_task_group(&mut self, task: TaskId, group: Option<&Arc<WorkGroup>>) {
         if let Some(group) = group {
-            self.task_groups.insert(task, Arc::clone(group));
+            self.task_groups
+                .insert(task, Continuation::Group(Arc::clone(group)));
         }
     }
 
+    /// Advances a delayed leaf without sampling another clock. Other sequences
+    /// return their group to the actor, which samples time for the next step.
+    pub(super) fn resume_continuation(
+        &mut self,
+        task: crate::effect::registry::TerminalTask,
+        launches: &mut Launches<C::Future>,
+    ) -> Option<Arc<WorkGroup>> {
+        let std::collections::hash_map::Entry::Occupied(mut slot) = self.task_groups.entry(task.id)
+        else {
+            return None;
+        };
+
+        // Equality on cancellation keys can panic. Keep the work in the actor
+        // until the registry no longer needs to call application code.
+        if let Continuation::Delay(delay) = slot.get_mut() {
+            let tokens = delay.generations.as_slice();
+            if task.status == TaskStatus::Completed
+                && !delay.work.lineage().is_cancelled()
+                && self.scopes.is_current(delay.scope)
+                && tokens.iter().all(GenerationToken::is_live)
+                && let Some(leaf) = delay.leaf.take()
+            {
+                let prepared = self.registry.prepare_captured(
+                    delay.scope,
+                    delay.work.share_lineage(),
+                    delay.generations.clone(),
+                    &OperationAncestry::default(),
+                );
+                let scope = delay.scope;
+                let lineage = delay.work.share_lineage();
+                // Retain the same lease through the final harvest, including
+                // unwind or a lost runtime before the first poll.
+                let successor = slot.remove();
+                self.task_groups.insert(prepared.id(), successor);
+                self.register_prepared_leaf::<Action, C::Effects, RootDelivery>(
+                    &RootDelivery,
+                    leaf.into(),
+                    scope,
+                    lineage,
+                    prepared,
+                    None,
+                    launches,
+                );
+                return None;
+            }
+            // Retire the registry holds before dropping an unpolled leaf.
+            // Its destructor may panic; keys still drop before the work.
+            for token in tokens {
+                self.registry.release_generation(token);
+            }
+        }
+
+        match slot.remove() {
+            Continuation::Group(group) => Some(group),
+            Continuation::Delay(_) => None,
+        }
+    }
+}
+
+impl<State: 'static, Action: 'static, C: Execution<State, Action>>
+    TransactionParts<'_, State, Action, C>
+{
     /// Retains a nonempty sequence's authority and suffix, then compiles its first segment.
     #[expect(
         clippy::too_many_arguments,
@@ -1575,41 +1775,100 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
     )]
     fn register_sequence(
         &mut self,
-        effects: DeferredQueue<State, Action, C>,
+        start: SequenceStart<State, Action, C>,
         scope: ScopeToken,
         lineage: &mut Option<Arc<LineageState>>,
-        generations: &[GenerationToken],
+        keys: SequenceKeys<'_>,
         operations: &OperationAncestry,
         inherited_generations: usize,
         parent_group: Option<&Arc<WorkGroup>>,
         launches: &mut Launches<C::Future>,
     ) {
-        if effects.is_empty() {
+        let generations = match keys {
+            SequenceKeys::Borrowed(tokens) => tokens,
+            SequenceKeys::Fresh(token) => std::slice::from_ref(token),
+        };
+        if matches!(&start, SequenceStart::Queue(effects) if effects.is_empty()) {
+            if let SequenceKeys::Fresh(token) = keys {
+                self.registry.release_generation(token);
+            }
             return;
         }
-
         let lineage = Arc::clone(
             lineage.get_or_insert_with(|| LineageState::new(Arc::downgrade(self.control))),
         );
-        for token in generations {
-            self.registry.retain_generation(token);
+        let effects = match start {
+            SequenceStart::Queue(effects) => effects,
+            SequenceStart::Delay(duration, leaf)
+                if parent_group.is_none() && operations.is_empty() =>
+            {
+                if !lineage.is_cancelled()
+                    && self.scopes.is_current(scope)
+                    && generations.iter().all(GenerationToken::is_live)
+                {
+                    let prepared = self.registry.prepare_with_operations(
+                        scope,
+                        Arc::clone(&lineage),
+                        generations,
+                        operations,
+                    );
+                    if let SequenceKeys::Borrowed(tokens) = keys {
+                        for token in tokens {
+                            self.registry.retain_generation(token);
+                        }
+                    }
+                    self.task_groups.insert(
+                        prepared.id(),
+                        Continuation::Delay(Delay {
+                            leaf: Some(leaf),
+                            scope,
+                            generations: prepared.generation_tokens(),
+                            work: Arc::clone(&lineage).into_work(),
+                        }),
+                    );
+                    self.schedule_timer(
+                        self.now.saturating_add(duration),
+                        DeferredTimer::Root(TimerKind::Wait),
+                        lineage,
+                        prepared,
+                    );
+                } else if let SequenceKeys::Fresh(token) = keys {
+                    // Retiring the key calls user equality. Destroy the rejected
+                    // input first, as for a child of a borrowed bracket.
+                    drop(leaf);
+                    self.registry.release_generation(token);
+                }
+
+                return;
+            }
+            SequenceStart::Delay(duration, leaf) => {
+                let effect = EffectOf::<State, Action, C>::from_parts(Program::Runtime(leaf), None);
+                DeferredQueue::Root(crate::effect::leaves::delayed_pair::<Action, C::Effects>(
+                    duration, effect,
+                ))
+            }
+        };
+        if let SequenceKeys::Borrowed(tokens) = keys {
+            for token in tokens {
+                self.registry.retain_generation(token);
+            }
         }
         let sequence_id = *self.next_sequence_id;
         *self.next_sequence_id = self
             .next_sequence_id
             .checked_add(1)
             .expect("effect sequence ID space exhausted");
-        let work = lineage.add_work();
+        let work = lineage.into_work();
         self.sequences.insert(
             sequence_id,
             Sequence {
                 remaining: effects,
                 scope,
-                lineage,
+                wait: None,
                 generations: generations.into(),
                 inherited_generations,
                 parent_group: parent_group.cloned(),
-                _work: work,
+                work,
                 operations: operations.clone(),
                 _operation_work: operations.retain_work(),
             },
@@ -1635,7 +1894,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                     .sequences
                     .get_mut(&sequence_id)
                     .expect("active sequence must exist");
-                if sequence.lineage.is_cancelled()
+                sequence.wait = None;
+                if sequence.work.lineage().is_cancelled()
                     || !self.scopes.is_current(sequence.scope)
                     || sequence.generations.iter().any(|token| !token.is_live())
                 {
@@ -1649,8 +1909,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                 (
                     effect,
                     sequence.scope,
-                    Arc::clone(&sequence.lineage),
-                    sequence.generations.to_vec(),
+                    sequence.work.share_lineage(),
+                    std::mem::take(&mut sequence.generations).into_vec(),
                     sequence.operations.clone(),
                     sequence.inherited_generations,
                 )
@@ -1684,10 +1944,17 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                 ),
             }
 
+            // Each segment pops the tokens it pushes. The registration owner
+            // keeps the sequence alive until we return its original tokens.
+            if !generations.is_empty() {
+                self.sequences
+                    .get_mut(&sequence_id)
+                    .expect("registration retains its sequence")
+                    .generations = generations.into_boxed_slice();
+            }
             if Arc::get_mut(&mut group).is_none() {
                 return;
             }
-            self.sequence_waits.remove(&sequence_id);
             if group.cancelled.load(Ordering::Relaxed) {
                 self.finish_sequence(sequence_id, true, launches);
                 return;
@@ -1695,17 +1962,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
         }
     }
 
-    /// Releases timer indexing and accounts for one harvested group member.
-    pub(super) fn complete_task(&mut self, task: TerminalTask, launches: &mut Launches<C::Future>) {
-        self.remove_task_timer(task.id);
-        let Some(group) = self.task_groups.remove(&task.id) else {
-            return;
-        };
-        self.complete_group_member(group, task.status != TaskStatus::Completed, launches);
-    }
-
     /// Advances or cancels a segment when explicit completion owns its final token.
-    fn complete_group_member(
+    pub(super) fn complete_group_member(
         &mut self,
         mut group: Arc<WorkGroup>,
         cancelled: bool,
@@ -1718,7 +1976,6 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
             return;
         }
 
-        self.sequence_waits.remove(&group.sequence);
         if group.cancelled.load(Ordering::Relaxed) {
             self.finish_sequence(group.sequence, true, launches);
         } else {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::carriers::{Execution, Shared};
 use super::command::Command;
 use super::ingress::CommandIngress;
-use super::{Actor, Lifecycle, Store};
+use super::{Actor, CallerStore, Lifecycle, Store};
 use crate::effect::lineage::ControlWake;
 use crate::{DependencyKey, DependencyValues, Feature, Runtime, StoreBuildError};
 
@@ -23,6 +23,9 @@ pub const DEFAULT_MAILBOX_CAPACITY: usize = 256;
 /// Checks the fixed default at compile time for infallible convenience constructors.
 pub(super) const DEFAULT_NONZERO_MAILBOX_CAPACITY: NonZeroUsize =
     NonZeroUsize::new(DEFAULT_MAILBOX_CAPACITY).expect("default mailbox capacity must be non-zero");
+
+/// Starts the configured actor and returns the requested handle.
+type Start<S, A, T> = fn(&Runtime, Actor<S, A>, Store<S, A>) -> T;
 
 /// Configures actor-backed Store construction.
 pub struct StoreBuilder<State, Action, F> {
@@ -94,6 +97,7 @@ where
         F: Feature<State = State, Action = Action> + Send + 'static,
     {
         Self::new(state, feature, runtime).build_with_capacity(
+            Self::spawn,
             DEFAULT_NONZERO_MAILBOX_CAPACITY,
             #[cfg(feature = "test-util")]
             None,
@@ -360,7 +364,71 @@ where
     /// # Panics
     ///
     /// Propagates panics from the runtime driver or captures discarded during gate attachment.
-    pub fn build(mut self) -> Result<Store<State, Action>, StoreBuildError>
+    pub fn build(self) -> Result<Store<State, Action>, StoreBuildError>
+    where
+        F: Feature<State = State, Action = Action> + Send + 'static,
+    {
+        self.build_using(Self::spawn)
+    }
+
+    /// Starts a Store that can run short transactions on the caller's task.
+    ///
+    /// See [`CallerStore`] for the scheduling trade-off. Use [`Self::build`]
+    /// to keep all transactions on the runtime task.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use rca_core as rca;
+    /// use rca::{Effect, Reduce, Store};
+    ///
+    /// # fn main() {
+    /// # mod support {
+    /// #     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+    /// # }
+    /// # let host = support::ManualRuntime::new();
+    /// # let runtime = host.runtime();
+    /// let counter = Reduce::new(|count: &mut u64, by: &u64, _| {
+    ///     *count += by;
+    ///     Effect::none()
+    /// });
+    /// let store = Store::builder(0, counter, runtime).build_for_caller().unwrap();
+    /// # host.start_all();
+    /// # futures_executor::block_on(async {
+    /// store.send(2).await.unwrap().finish().await;
+    /// assert_eq!(store.read(|count| *count).await.unwrap(), 2);
+    /// store.handle().shutdown().await.unwrap();
+    /// # });
+    /// # for result in host.join_all() { result.unwrap(); }
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration errors as [`Self::build`].
+    ///
+    /// # Panics
+    ///
+    /// The runtime and test gates can panic as in [`Self::build`].
+    pub fn build_for_caller(self) -> Result<CallerStore<State, Action>, StoreBuildError>
+    where
+        F: Feature<State = State, Action = Action> + Send + 'static,
+    {
+        self.build_using(CallerStore::start)
+    }
+
+    /// Leaves all activity on the actor task for an ordinary Store.
+    fn spawn(
+        runtime: &Runtime,
+        actor: Actor<State, Action>,
+        store: Store<State, Action>,
+    ) -> Store<State, Action> {
+        runtime.spawn(Box::pin(actor.run()));
+        store
+    }
+
+    /// Checks the capacity and claims the same gates for either execution policy.
+    fn build_using<T>(mut self, start: Start<State, Action, T>) -> Result<T, StoreBuildError>
     where
         F: Feature<State = State, Action = Action> + Send + 'static,
     {
@@ -383,6 +451,7 @@ where
             .map(crate::testing::TransactionGate::attach)
             .transpose()?;
         Ok(self.build_with_capacity(
+            start,
             mailbox_capacity,
             #[cfg(feature = "test-util")]
             assertion_gate,
@@ -392,8 +461,9 @@ where
     }
 
     /// Transfers validated inputs and claimed gates into one spawned actor.
-    fn build_with_capacity(
+    fn build_with_capacity<T>(
         self,
+        start: Start<State, Action, T>,
         mailbox_capacity: NonZeroUsize,
         #[cfg(feature = "test-util")] assertion_gate: Option<
             crate::testing::AssertionGateBinding<Action>,
@@ -401,7 +471,7 @@ where
         #[cfg(feature = "test-util")] transaction_gate: Option<
             crate::testing::TransactionGateBinding<State, Action>,
         >,
-    ) -> Store<State, Action>
+    ) -> T
     where
         F: Feature<State = State, Action = Action> + Send + 'static,
     {
@@ -421,8 +491,7 @@ where
             #[cfg(feature = "test-util")]
             transaction_gate,
         );
-        self.runtime.spawn(Box::pin(actor.run()));
-        Store::from_parts(ingress, lifecycle)
+        start(&self.runtime, actor, Store::from_parts(ingress, lifecycle))
     }
 }
 

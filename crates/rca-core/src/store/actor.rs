@@ -10,8 +10,9 @@
 //! Unwinding instead drops pending commands through their failure guards. A second
 //! panic from a destructor or waker during unwinding follows Rust's abort behaviour.
 
+use crate::id_map::IdMap;
 use crate::store::mailbox;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 
@@ -34,7 +35,7 @@ use super::mounted::RoutedTimer as _;
 use super::observation::ObservationRegistryCore;
 use super::read::{CheckedReadCommand as _, ReadCommand as _};
 use super::scope::{HandleRegistryCore, ScopeRegistry, ScopeToken};
-use super::transaction::{Mutation, Turn};
+use super::transaction::{Continuation, Mutation, Turn};
 use super::{CloseState, Lifecycle};
 #[cfg(test)]
 use crate::ReduceContext;
@@ -54,6 +55,16 @@ use crate::feature::ReduceDriver;
 #[cfg(test)]
 use crate::reducer::ErasedReducer;
 use crate::{DependencyValues, RuntimeFuture};
+
+pub(super) mod caller;
+
+/// The runtime stops the actor or offers it to a caller between turns.
+enum Drive<F> {
+    /// The runtime retains the one active sleep while a caller borrows the actor.
+    Idle(Option<ActiveTimerWake<F>>),
+    /// The runtime must finish teardown before it replies to shutdown.
+    Stopped,
+}
 
 #[cfg(test)]
 mod test_support;
@@ -274,6 +285,8 @@ pub(crate) struct Actor<State, Action, C: Carriers<State, Action> = Shared> {
     receiver: super::mailbox::Receiver<Command<State, Action, C>>,
     /// Submission endpoint without an owner that could keep the store open.
     ingress: Weak<super::ingress::CommandIngress<Command<State, Action, C>>>,
+    /// Only an ungated caller Store lends its actor to completed effects.
+    caller: Option<Weak<caller::Handoff<State, Action>>>,
     /// Host executor and clock, with thread affinity selected by `C`.
     runtime: C::Runtime,
     /// Running work, cancellation generations and terminal control notifications.
@@ -295,11 +308,9 @@ pub(crate) struct Actor<State, Action, C: Carriers<State, Action> = Shared> {
     /// Monotonic version published by committed state transactions.
     commit_version: u64,
     /// Reverse index from an unfinished task to the sequence segment awaiting it.
-    task_groups: HashMap<TaskId, Arc<WorkGroup>>,
-    /// Active delay tasks whose sequence suffix can disappear during pruning.
-    sequence_waits: HashMap<SequenceId, TaskId>,
+    task_groups: IdMap<Continuation<Action, C::Effects>>,
     /// Suspended effect sequences and the work they retain until continuation.
-    sequences: HashMap<SequenceId, Sequence<super::mounted::DeferredQueue<State, Action, C>>>,
+    sequences: IdMap<Sequence<super::mounted::DeferredQueue<State, Action, C>>>,
     /// Next checked sequence identity; identities are not reused.
     next_sequence_id: SequenceId,
     /// Actor-owned deadlines and their unexecuted actions or routed callbacks.
@@ -409,6 +420,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             lifecycle_sink: None,
             receiver,
             ingress: Arc::downgrade(ingress),
+            caller: None,
             runtime,
             registry: TaskRegistry::new(Arc::clone(&control)),
             scopes,
@@ -419,9 +431,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             control,
             control_epoch: 0,
             commit_version: 0,
-            task_groups: HashMap::new(),
-            sequence_waits: HashMap::new(),
-            sequences: HashMap::new(),
+            task_groups: IdMap::default(),
+            sequences: IdMap::default(),
             next_sequence_id: 0,
             timers: TimerQueue::new(),
             due_timers: VecDeque::new(),
@@ -502,7 +513,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
     pub(crate) fn run(mut self) -> impl Future<Output = ()> + 'static {
         let close = crate::issue::IssueCloseGuard(self.issues.clone());
         let actor = async move {
-            self.run_loop().await;
+            self.drive::<false>(true, None).await;
             self.finish_normal();
         };
         crate::issue::IssueLifetime { actor, close }
@@ -516,13 +527,18 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         clippy::too_many_lines,
         reason = "timer arbitration keeps the borrowed wait boundary separate from owned processing"
     )]
-    async fn run_loop(&mut self) {
+    async fn drive<const LEND: bool>(
+        &mut self,
+        initial: bool,
+        mut active_timer: Option<ActiveTimerWake<C::Future>>,
+    ) -> Drive<C::Future> {
         #[cfg(feature = "diagnostics")]
-        let mut retained_head = if self.mounts.is_empty()
+        let mut retained_head = if initial
+            && self.mounts.is_empty()
             && let Some(sink) = self.lifecycle_sink.as_deref_mut()
         {
             if self.receiver.is_closed() || !self.scopes.installation_is_live() {
-                return;
+                return Drive::Stopped;
             }
             let head = self.receiver.try_recv().ok();
             if !matches!(head, Some(Command::Shutdown(_))) {
@@ -540,9 +556,9 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         } else {
             None
         };
-        if !self.mounts.is_empty() {
+        if initial && !self.mounts.is_empty() {
             if self.receiver.is_closed() {
-                return;
+                return Drive::Stopped;
             }
 
             // Retain one admitted head. Do not scan or requeue later commands.
@@ -550,7 +566,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             if let Some(Command::Shutdown(reply)) = head {
                 let turn = self.process_released_command(Command::Shutdown(reply));
                 self.launch(turn);
-                return;
+                return Drive::Stopped;
             }
 
             #[cfg(feature = "test-util")]
@@ -571,27 +587,37 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             let turn = self.install_structure();
 
             if !self.launch(turn) {
-                return;
+                return Drive::Stopped;
             }
             if let Some(command) = head {
                 let turn = self.process_command(command);
                 #[cfg(feature = "test-util")]
                 let turn = turn.await;
                 if !self.launch(turn) {
-                    return;
+                    return Drive::Stopped;
                 }
             }
         }
         let mut prefer = ReadySource::Commands;
-        let mut active_timer: Option<ActiveTimerWake<C::Future>> = None;
         let mut timer_free_turns = 0;
         loop {
             let control_turn = self.process_control();
             if !self.launch(control_turn) {
-                break;
+                return Drive::Stopped;
             }
             if self.timers.is_empty() {
                 drop(active_timer.take());
+                #[cfg(feature = "diagnostics")]
+                let can_park = retained_head.is_none();
+                #[cfg(not(feature = "diagnostics"))]
+                let can_park = true;
+                if LEND
+                    && can_park
+                    && self.receiver.is_idle()
+                    && self.control.epoch() == self.control_epoch
+                {
+                    return Drive::Idle(None);
+                }
                 // An implicit-root prelude retains at most one admitted
                 // head, consumed only after the ordinary control pass.
                 #[cfg(feature = "diagnostics")]
@@ -616,17 +642,19 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                         }
                     }
                     WaitOutcome::Shutdown => {
-                        return;
+                        return Drive::Stopped;
                     }
-                    WaitOutcome::Closed => return,
+                    WaitOutcome::Closed => return Drive::Stopped,
                 }
                 continue;
             }
             timer_free_turns = 0;
 
-            if prefer == ReadySource::Timers && self.timers.has_due(C::now(&self.runtime)) {
-                if !self.process_due_timer_batch().await {
-                    return;
+            if prefer == ReadySource::Timers
+                && let Some(now) = self.due_time()
+            {
+                if !self.process_due_timer_batch(now).await {
+                    return Drive::Stopped;
                 }
                 prefer = ReadySource::Commands;
                 continue;
@@ -643,7 +671,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 let turn = turn.await;
                 if !self.launch(turn) {
                     drop(active_timer.take());
-                    return;
+                    return Drive::Stopped;
                 }
                 processed += 1;
             }
@@ -655,49 +683,34 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 continue;
             }
 
-            if self.timers.has_due(C::now(&self.runtime)) {
-                if !self.process_due_timer_batch().await {
-                    return;
+            if let Some(now) = self.due_time() {
+                if !self.process_due_timer_batch(now).await {
+                    return Drive::Stopped;
                 }
                 prefer = ReadySource::Commands;
                 continue;
             }
 
-            let wake = {
-                // Register before checking the epoch; keep the pinned listener
-                // and all losing borrowed futures inside this wait boundary.
-                event_listener::listener!(self.control.event() => listener);
-                if self.control.epoch() != self.control_epoch {
-                    continue;
-                }
-
-                let next_wake = self.timers.next_wake();
-                if active_timer.as_ref().map(ActiveTimerWake::key) != next_wake {
-                    active_timer = next_wake.map(|(deadline, generation)| ActiveTimerWake {
-                        deadline,
-                        generation,
-                        sleep: C::sleep_until(&self.runtime, deadline),
-                    });
-                }
-
-                // Admission can precede registration without a lifecycle change.
-                // Inspect the queue after registration too.
-                match self.receiver.try_recv() {
-                    Ok(command) => TimedWake::Command(Ok(command)),
-                    Err(mailbox::TryRecvError::Disconnected) => {
-                        TimedWake::Command(Err(mailbox::RecvError))
-                    }
-                    Err(mailbox::TryRecvError::Empty) => {
-                        let control = listener;
-                        let timer = match active_timer.as_mut() {
-                            Some(wake) => Either::Left(std::pin::Pin::new(&mut wake.sleep)),
-                            None => Either::Right(std::future::pending()),
-                        };
-                        futures_util::pin_mut!(control, timer);
-                        match select(control, timer).await {
-                            Either::Left(((), _)) => TimedWake::Control,
-                            Either::Right(((), _)) => TimedWake::Timer,
-                        }
+            let wake = if LEND {
+                // The lending host registers and rechecks after offering the actor.
+                // No listener is needed here: this branch never sleeps.
+                let Some(wake) = self.check_timed_wait(&mut active_timer) else {
+                    return Drive::Idle(active_timer);
+                };
+                wake
+            } else {
+                let listener = self.control.host_wait();
+                if let Some(wake) = self.check_timed_wait(&mut active_timer) {
+                    wake
+                } else {
+                    let timer = match active_timer.as_mut() {
+                        Some(wake) => Either::Left(std::pin::Pin::new(&mut wake.sleep)),
+                        None => Either::Right(std::future::pending()),
+                    };
+                    futures_util::pin_mut!(listener, timer);
+                    match select(listener, timer).await {
+                        Either::Left(((), _)) => TimedWake::Control,
+                        Either::Right(((), _)) => TimedWake::Timer,
                     }
                 }
             };
@@ -708,17 +721,17 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                     let turn = turn.await;
                     if !self.launch(turn) {
                         drop(active_timer.take());
-                        return;
+                        return Drive::Stopped;
                     }
                     prefer = ReadySource::Timers;
                 }
-                TimedWake::Command(Err(_closed)) => return,
+                TimedWake::Command(Err(_closed)) => return Drive::Stopped,
                 TimedWake::Control => {}
                 TimedWake::Timer => {
                     // Keep the completed sleep alive until timer actions finish processing.
                     let _wake = active_timer.take();
                     if !self.process_timer_batch().await {
-                        return;
+                        return Drive::Stopped;
                     }
                     prefer = ReadySource::Commands;
                 }
@@ -726,9 +739,50 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         }
     }
 
+    /// Refreshes the runtime sleep and rechecks admission before parking.
+    fn check_timed_wait(
+        &self,
+        active_timer: &mut Option<ActiveTimerWake<C::Future>>,
+    ) -> Option<TimedWake<State, Action, C>> {
+        if self.control.epoch() != self.control_epoch {
+            return Some(TimedWake::Control);
+        }
+
+        let next_wake = self.timers.next_wake();
+        if active_timer.as_ref().map(ActiveTimerWake::key) != next_wake {
+            *active_timer = next_wake.map(|(deadline, generation)| ActiveTimerWake {
+                deadline,
+                generation,
+                sleep: C::sleep_until(&self.runtime, deadline),
+            });
+        }
+
+        match self.receiver.try_recv() {
+            Ok(command) => Some(TimedWake::Command(Ok(command))),
+            Err(mailbox::TryRecvError::Disconnected) => {
+                Some(TimedWake::Command(Err(mailbox::RecvError)))
+            }
+            Err(mailbox::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Returns the sample that established the first deadline is due.
+    fn due_time(&self) -> Option<crate::MonotonicInstant> {
+        let now = C::now(&self.runtime);
+        self.timers.has_due(now).then_some(now)
+    }
+
+    /// An expired host sleep still needs a fresh clock sample on the first poll.
+    fn process_timer_batch(&mut self) -> impl Future<Output = bool> + '_ {
+        self.process_timer_batch_at(None)
+    }
+
     /// Processes one due batch, then yields before another source gets its turn.
-    async fn process_due_timer_batch(&mut self) -> bool {
-        if !self.process_timer_batch().await {
+    async fn process_due_timer_batch(&mut self, now: crate::MonotonicInstant) -> bool {
+        // With only one timer the selected batch cannot grow. Otherwise a
+        // second deadline might have passed since the initial check.
+        let known = (self.timers.len() == 1).then_some(now);
+        if !self.process_timer_batch_at(known).await {
             return false;
         }
         C::yield_now(&self.runtime).await;
@@ -750,7 +804,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 if let Some(before_listener) = self.before_untimed_listener.take() {
                     before_listener();
                 }
-                event_listener::listener!(self.control.event() => listener);
+                let listener = self.control.host_wait();
                 if self.control.epoch() != self.control_epoch {
                     return WaitOutcome::Continue;
                 }
@@ -1092,10 +1146,13 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         gate: crate::testing::TransactionGateCore<State, Action, C>,
         mut startup_head: Option<&mut Option<Command<State, Action, C>>>,
     ) -> Turn<C::Future> {
+        // Only the actor can hold a transaction at this gate. Its normal
+        // mailbox wait has ended, so it owns the host waker until release.
+        let signal = Arc::clone(&self.control);
         let mut committed = None;
         loop {
             let changed = gate.listen().fuse();
-            let control = self.control.listen().fuse();
+            let control = signal.host_wait().fuse();
             if self.receiver.is_closed() {
                 Self::retire_typed_transaction(&gate).await;
                 return Turn::empty(false);
@@ -1242,7 +1299,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 before_listen();
             }
             let gate_changed = gate.listen().fuse();
-            let control_changed = self.control.listen().fuse();
+            let control_changed = self.control.host_wait().fuse();
             futures_util::pin_mut!(gate_changed, control_changed);
             if gate.is_decided() || gate.has_state_assertions() || self.receiver.is_closed() {
                 continue;
@@ -1366,11 +1423,19 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             if task.status == TaskStatus::RuntimeDropped {
                 return Turn::empty(false);
             }
-            if !self.task_groups.is_empty() {
-                self.transaction_parts().complete_task(task, &mut launches);
-            } else if !self.timers.is_empty() {
-                // Only a sequence successor needs the completion time.
+            if !self.timers.is_empty() {
                 drop(self.timers.remove(task.id));
+            }
+            if !self.task_groups.is_empty()
+                && let Some(group) = self
+                    .transaction_parts_with_stamp(())
+                    .resume_continuation(task, &mut launches)
+            {
+                self.transaction_parts().complete_group_member(
+                    group,
+                    task.status != TaskStatus::Completed,
+                    &mut launches,
+                );
             }
         }
         // Terminal processing can destroy timer/sequence payloads after the
@@ -1409,6 +1474,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             #[cfg(feature = "diagnostics")]
             lifecycle_sink: self.lifecycle_sink.as_deref_mut(),
             ingress: &self.ingress,
+            caller: self.caller.as_ref(),
             registry: &mut self.registry,
             scopes: &mut self.scopes,
             mounted: &mut self.mounted,
@@ -1418,7 +1484,6 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             control: &self.control,
             commit_version: &mut self.commit_version,
             task_groups: &mut self.task_groups,
-            sequence_waits: &mut self.sequence_waits,
             sequences: &mut self.sequences,
             next_sequence_id: &mut self.next_sequence_id,
             timers: &mut self.timers,
@@ -1481,12 +1546,15 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             reason = "the batch starts on first poll in every feature configuration; only typed test gates can suspend it"
         )
     )]
-    async fn process_timer_batch(&mut self) -> bool {
+    async fn process_timer_batch_at(&mut self, known: Option<crate::MonotonicInstant>) -> bool {
         // Detach storage before dispatch so callbacks may change the queue.
         // A return or unwind drops the local queue and every remaining payload.
         let mut due = std::mem::take(&mut self.due_timers);
-        self.timers
-            .pop_due_into(C::now(&self.runtime), TIMER_BATCH_LIMIT, &mut due);
+        self.timers.pop_due_into(
+            known.unwrap_or_else(|| C::now(&self.runtime)),
+            TIMER_BATCH_LIMIT,
+            &mut due,
+        );
         // A typed gate may drain unrelated runtime control while this finite
         // batch is suspended. Its own timer completions become continuable only
         // after later due actions have had their normal chance to retire scopes.
@@ -1507,12 +1575,23 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         while let Some(timer) = due.pop_front() {
             // An earlier timer action can remove a scope and cancel another
             // timer already popped into this batch.
-            if !self.registry.task_is_running(timer.task) {
+            let Some((scope, task)) = self.registry.timer_authority(timer.task) else {
                 continue;
-            }
+            };
+            // A wait never produces a command. Create weak authority only
+            // for dispatch that can run callbacks or suspend at a gate.
+            let dispatch = |context| TimerProvenance {
+                scope,
+                task: Arc::downgrade(task),
+                context,
+            };
+            let context = timer.payload.context;
+            // Keep dispatch authority outside the match so a cancelled interval
+            // drops its factory before releasing the final cancellation key.
+            let source;
             match timer.payload.kind {
                 super::mounted::DeferredTimer::Root(TimerKind::Wait) => {
-                    let status = if timer.payload.provenance.is_live() {
+                    let status = if context.authority_is_live() {
                         TaskStatus::Completed
                     } else {
                         TaskStatus::Cancelled
@@ -1520,8 +1599,9 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                     complete(&self.registry, timer.task, status);
                 }
                 super::mounted::DeferredTimer::Root(TimerKind::OneShot(action)) => {
-                    if timer.payload.provenance.is_live() {
-                        let committed = self.commit_timer_action(action, &timer.payload.provenance);
+                    if context.authority_is_live() {
+                        source = dispatch(context);
+                        let committed = self.commit_timer_action(action, &source);
                         #[cfg(feature = "test-util")]
                         let Some(committed) = committed.await else {
                             self.refresh_assertion_snapshot();
@@ -1545,16 +1625,16 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                     period,
                     mut make_action,
                 }) => {
-                    if timer.payload.provenance.is_live() {
-                        let turn =
-                            self.commit_timer_action(make_action(), &timer.payload.provenance);
+                    if context.authority_is_live() {
+                        source = dispatch(context);
+                        let turn = self.commit_timer_action(make_action(), &source);
                         #[cfg(feature = "test-util")]
                         let Some(turn) = turn.await else {
                             self.refresh_assertion_snapshot();
                             return false;
                         };
                         self.launch(turn);
-                        if !timer.payload.provenance.is_live() {
+                        if !source.is_live() {
                             if self.registry.task_is_running(timer.task) {
                                 complete(&self.registry, timer.task, TaskStatus::Cancelled);
                             }
@@ -1565,7 +1645,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                             timer.task,
                             deadline,
                             TimerPayload {
-                                provenance: timer.payload.provenance,
+                                context: source.context,
                                 kind: super::mounted::DeferredTimer::Root(TimerKind::Interval {
                                     period,
                                     make_action,
@@ -1578,7 +1658,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                     }
                 }
                 super::mounted::DeferredTimer::Routed(mut routed) => {
-                    let provenance = timer.payload.provenance.as_provenance();
+                    source = dispatch(context);
+                    let provenance = source.as_provenance();
                     if self
                         .transaction_parts()
                         .rejection(&provenance, routed.authority())
@@ -1597,9 +1678,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                         return false;
                     }
                     if let Some(period) = period {
-                        if !timer.payload.provenance.is_live()
-                            || !self.scopes.accepts(routed.authority())
-                        {
+                        if !source.is_live() || !self.scopes.accepts(routed.authority()) {
                             if self.registry.task_is_running(timer.task) {
                                 complete(&self.registry, timer.task, TaskStatus::Cancelled);
                             }
@@ -1609,7 +1688,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                             timer.task,
                             timer.deadline.saturating_add(period),
                             TimerPayload {
-                                provenance: timer.payload.provenance,
+                                context: source.context,
                                 kind: super::mounted::DeferredTimer::Routed(routed),
                                 operation_work: timer.payload.operation_work,
                             },
@@ -1665,14 +1744,14 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 action,
                 provenance: super::command::Provenance::Effect {
                     scope: provenance.scope,
-                    lineage: Arc::clone(&provenance.lineage),
+                    lineage: Arc::clone(&provenance.context.lineage),
                     task: Weak::clone(&provenance.task),
-                    generations: provenance.generations.clone(),
-                    operations: provenance.operations.clone(),
+                    generations: provenance.context.generations.clone(),
+                    operations: provenance.context.operations.clone(),
                 },
                 reply: super::command::CommitSender::disconnected(),
                 assertion_reply: None,
-                operation_work: provenance.operations.retain_work(),
+                operation_work: provenance.context.operations.retain_work(),
             });
             gate.begin(pending, self.runtime_diagnostics(), false);
             let turn = self.release_typed_transaction(gate, None).await;
@@ -1709,11 +1788,11 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             action,
             reply,
             provenance.scope,
-            Arc::clone(&provenance.lineage),
+            Arc::clone(&provenance.context.lineage),
             Weak::clone(&provenance.task),
-            provenance.generations.clone(),
-            provenance.operations.clone(),
-            provenance.operations.retain_work(),
+            provenance.context.generations.clone(),
+            provenance.context.operations.clone(),
+            provenance.context.operations.retain_work(),
         )
     }
 }
@@ -1811,8 +1890,8 @@ pub(super) struct TimerPayload<
     Action,
     C: super::carriers::Carriers<State, Action> = super::carriers::Shared,
 > {
-    /// Authority and cancellation snapshot checked before firing and rescheduling.
-    pub(super) provenance: TimerProvenance,
+    /// Keep cancellation and operation lifetimes, but not a second task identity.
+    pub(super) context: TimerContext,
     /// Unexecuted root action or mounted callback; drops before named-work ownership.
     pub(super) kind: super::mounted::DeferredTimer<State, Action, C>,
     /// Keeps named work unfinished until the timer payload is destroyed.
@@ -1853,17 +1932,39 @@ pub(super) enum TimerKind<Action, I = Box<dyn FnMut() -> Action + Send>> {
 
 /// Cancellation and operation context retained by actor-owned timers.
 #[derive(Clone)]
-pub(super) struct TimerProvenance {
-    /// Structural lifetime used when converting the timer into a command.
-    pub(super) scope: ScopeToken,
+pub(super) struct TimerContext {
     /// Shared cancellation lineage for the originating action and its descendants.
     pub(super) lineage: Arc<LineageState>,
-    /// Non-owning task identity; a retired registry entry cannot be revived by a timer.
-    pub(super) task: Weak<TaskCompletion>,
     /// Immutable cancellation generations captured at registration.
     pub(super) generations: TaskGenerations,
     /// Named-operation ancestry inherited by each produced action.
     pub(super) operations: crate::effect::operation::OperationAncestry,
+}
+
+impl TimerContext {
+    /// Checks cancellation while the actor knows the timer task is running.
+    ///
+    /// Only the actor can retire this task. The caller may use its registration
+    /// or lookup until the next callback or suspension.
+    pub(super) fn authority_is_live(&self) -> bool {
+        !self.lineage.is_cancelled()
+            && self
+                .generations
+                .as_slice()
+                .iter()
+                .all(GenerationToken::is_live)
+    }
+}
+
+/// Authority for one dispatch, checked again after callbacks or suspension.
+#[derive(Clone)]
+pub(super) struct TimerProvenance {
+    /// Structural lifetime used when converting the timer into a command.
+    pub(super) scope: ScopeToken,
+    /// Non-owning task identity; a retired registry entry cannot be revived by a timer.
+    pub(super) task: Weak<TaskCompletion>,
+    /// Cancellation and operation data held for the lifetime of the timer.
+    pub(super) context: TimerContext,
 }
 
 impl TimerProvenance {
@@ -1871,22 +1972,17 @@ impl TimerProvenance {
     pub(super) fn as_provenance(&self) -> super::command::Provenance {
         super::command::Provenance::Effect {
             scope: self.scope,
-            lineage: Arc::clone(&self.lineage),
+            lineage: Arc::clone(&self.context.lineage),
             task: Weak::clone(&self.task),
-            generations: self.generations.clone(),
-            operations: self.operations.clone(),
+            generations: self.context.generations.clone(),
+            operations: self.context.operations.clone(),
         }
     }
 
-    /// Rejects cancelled, retired or superseded work before invoking a timer callback.
-    pub(super) fn is_live(&self) -> bool {
-        !self.lineage.is_cancelled()
-            && self.task.upgrade().is_some_and(|task| task.is_running())
-            && self
-                .generations
-                .as_slice()
-                .iter()
-                .all(GenerationToken::is_live)
+    /// Rechecks the task after a callback or suspension could have retired it.
+    fn is_live(&self) -> bool {
+        self.task.upgrade().is_some_and(|task| task.is_running())
+            && self.context.authority_is_live()
     }
 }
 
@@ -1911,16 +2007,16 @@ pub(super) struct Sequence<Q> {
     pub(super) remaining: Q,
     /// Lifetime checked before starting each remaining segment.
     pub(super) scope: ScopeToken,
-    /// Cancellation lineage shared by every segment.
-    pub(super) lineage: Arc<LineageState>,
-    /// Immutable sequence generations, copied into mutable input only when a segment starts.
+    /// Delay task to cancel if pruning removes the entire suffix.
+    pub(super) wait: Option<TaskId>,
+    /// Cancellation tokens shared by the segments of this sequence.
     pub(super) generations: Box<[GenerationToken]>,
     /// Prefix inherited from enclosing work rather than explicit sequence declarations.
     pub(super) inherited_generations: usize,
     /// Outer segment whose ownership includes this sequence.
     pub(super) parent_group: Option<Arc<WorkGroup>>,
     /// Keeps the causal receipt unfinished until all deferred captures are released.
-    pub(super) _work: LineageWork,
+    pub(super) work: LineageWork,
     /// Named-operation ancestry passed to each segment as it starts.
     pub(super) operations: crate::effect::operation::OperationAncestry,
     /// Keeps named work unfinished through destruction of all preceding fields.
@@ -2048,7 +2144,7 @@ ordinary_test_items! {
                 .try_send(Command::Action(ActionCommand::external((), reply)))
                 .unwrap();
 
-            assert!(actor.run_loop().now_or_never().is_some());
+            assert!(actor.drive::<false>(true, None).now_or_never().is_some());
             assert!(actor.receiver.is_closed());
             assert_eq!(
                 actor.commit_version, 1,
@@ -2189,7 +2285,7 @@ ordinary_test_items! {
                 let mut wait = Box::pin(actor.wait_without_timers(&mut turns));
                 assert!(wait.as_mut().poll(&mut context).is_pending());
                 // The queue can be empty before a producer finishes its admission notification.
-                control.event().notify(usize::MAX);
+                control.notify_admission();
                 wait.as_mut().poll(&mut context)
             };
             assert!(matches!(outcome, std::task::Poll::Ready(WaitOutcome::Continue)));
@@ -3006,7 +3102,6 @@ ordinary_test_items! {
             assert!(!task.is_cancelled());
             assert!(actor.timers.is_empty());
             assert!(actor.task_groups.is_empty());
-            assert!(actor.sequence_waits.is_empty());
             assert!(actor.sequences.is_empty());
             assert!(actor.registry.process_control().terminal.is_empty());
             drop(task);
@@ -3020,6 +3115,92 @@ ordinary_test_items! {
                 samples, 0,
                 "terminal harvest needs no transaction clock without timers or groups"
             );
+        }
+
+        /// The clock advances by one second per sample. When two waits overlap,
+        /// the second deadline must still join the first batch.
+        #[test]
+        fn a_single_due_wait_needs_one_sample_but_a_batch_rechecks_time() {
+            use std::time::Duration;
+
+            for count in [1_usize, 2] {
+                let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let now_calls = Arc::new(AtomicUsize::new(0));
+                let now_seconds = Arc::new(AtomicUsize::new(0));
+                let effect = Effect::merge((0..count).map(|offset| {
+                    Effect::future(std::future::ready(None))
+                        .delay(Duration::from_secs(5 + offset as u64))
+                }));
+                let (mut actor, _ingress) = launch_actor(
+                    effect,
+                    Runtime::new(CountingClockDriver {
+                        launch: LaunchDriver {
+                            tasks: Arc::clone(&tasks),
+                            panic_after: usize::MAX,
+                        },
+                        now_calls: Arc::clone(&now_calls),
+                        now_seconds: Arc::clone(&now_seconds),
+                    }),
+                );
+                let (reply, mut receive) = crate::store::command::commit_channel();
+                let turn = actor.commit_action(ActionCommand::external((), reply));
+                assert!(actor.launch(turn));
+                let task = receive.try_recv().unwrap().unwrap().unwrap();
+                assert_eq!(actor.timers.len(), count);
+
+                now_seconds.store(5, Ordering::Relaxed);
+                now_calls.store(0, Ordering::Relaxed);
+                let now = actor.due_time().expect("the first wait is due");
+                assert!(futures_executor::block_on(actor.process_due_timer_batch(now)));
+                assert!(actor.timers.is_empty());
+                assert_eq!(now_calls.load(Ordering::Relaxed), count);
+
+                let turn = actor.process_control();
+                assert!(actor.launch(turn));
+                let launches = std::mem::take(&mut *tasks.lock().unwrap());
+                assert_eq!(launches.len(), count);
+                for launch in launches {
+                    assert!(launch.now_or_never().is_some());
+                }
+                let turn = actor.process_control();
+                assert!(actor.launch(turn));
+                assert!(task.is_finished());
+            }
+        }
+
+        #[test]
+        fn delayed_future_needs_no_new_clock_sample_after_its_wait() {
+            let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let now_calls = Arc::new(AtomicUsize::new(0));
+            let (mut actor, _ingress) = launch_actor(
+                Effect::future(std::future::ready(None)).delay(std::time::Duration::from_secs(5)),
+                Runtime::new(CountingClockDriver {
+                    launch: LaunchDriver {
+                        tasks: Arc::clone(&tasks),
+                        panic_after: usize::MAX,
+                    },
+                    now_calls: Arc::clone(&now_calls),
+                    now_seconds: Arc::new(AtomicUsize::new(0)),
+                }),
+            );
+            let (reply, mut receive) = crate::store::command::commit_channel();
+            let turn = actor.commit_action(ActionCommand::external((), reply));
+            assert!(actor.launch(turn));
+            let task = receive.try_recv().unwrap().unwrap().unwrap();
+            let timer = actor.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
+            actor.registry.complete_actor(timer.task, TaskStatus::Completed);
+            drop(timer);
+
+            now_calls.store(0, Ordering::Relaxed);
+            let turn = actor.process_control();
+            assert!(actor.launch(turn));
+            let launch = tasks.lock().unwrap().pop().unwrap();
+            assert!(launch.now_or_never().is_some());
+            assert!(!task.is_finished());
+            let turn = actor.process_control();
+            assert!(actor.launch(turn));
+            assert!(task.is_finished());
+            assert_eq!(now_calls.load(Ordering::Relaxed), 0);
         }
 
         #[test]
@@ -3095,7 +3276,6 @@ ordinary_test_items! {
             assert!(task.is_cancelled());
             assert!(actor.timers.is_empty());
             assert!(actor.task_groups.is_empty());
-            assert!(actor.sequence_waits.is_empty());
             assert!(actor.sequences.is_empty());
             assert!(actor.registry.process_control().terminal.is_empty());
         }
@@ -3133,7 +3313,6 @@ ordinary_test_items! {
             assert!(task.is_cancelled());
             assert!(actor.timers.is_empty());
             assert!(actor.task_groups.is_empty());
-            assert!(actor.sequence_waits.is_empty());
             assert!(actor.sequences.is_empty());
             assert!(actor.registry.process_control().terminal.is_empty());
         }

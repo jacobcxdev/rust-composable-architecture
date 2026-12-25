@@ -3,8 +3,9 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::panic::Location;
+use std::sync::Arc;
 
-use futures_util::future::AbortHandle;
+use super::registry::TaskCompletion;
 
 use super::{Effect, EffectSender, Program, RuntimeLeaf};
 use crate::issue::{IssueDelivery, OperationReport};
@@ -15,7 +16,9 @@ use crate::{Issue, IssueReporter, RuntimeFuture};
 ///
 /// The outer box erases closure types. The returned future erases operation and handler types.
 pub(crate) type FallibleRun<Action> = Box<
-    dyn FnOnce(EffectSender<Action>, Provenance, AbortHandle) -> RuntimeFuture + Send + 'static,
+    dyn FnOnce(EffectSender<Action>, Provenance, Arc<TaskCompletion>) -> RuntimeFuture
+        + Send
+        + 'static,
 >;
 
 /// Distinguishes explicit cancellation from an operation's original typed failure.
@@ -185,7 +188,7 @@ impl<Action: 'static> Effect<Action> {
 pub(crate) fn report_result<Error>(
     result: Result<(), EffectError<Error>>,
     provenance: &Provenance,
-    cancellation: &AbortHandle,
+    cancellation: &TaskCompletion,
     reporter: &IssueReporter,
     location: &'static Location<'static>,
     issue: impl FnOnce(&Error) -> Issue,
@@ -220,7 +223,7 @@ pub(crate) fn handle_result<Sender, Error, HandlerFuture>(
     result: Result<(), EffectError<Error>>,
     sender: Sender,
     provenance: &Provenance,
-    cancellation: &AbortHandle,
+    cancellation: &TaskCompletion,
     handler: impl FnOnce(Error, Sender) -> HandlerFuture,
 ) -> Option<HandlerFuture> {
     match result {

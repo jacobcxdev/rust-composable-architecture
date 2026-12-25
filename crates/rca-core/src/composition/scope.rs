@@ -95,8 +95,7 @@ where
             return Effect::none();
         };
 
-        let node = ReduceContext::node(&mut self.slot);
-        let token = context.mount(node, ScopeIdentity::unit());
+        let token = context.mount_unit(&mut self.slot);
         let effect = context.with_scope(token, |context| {
             self.child
                 .reduce(self.state.get_mut(state), child_action, context)

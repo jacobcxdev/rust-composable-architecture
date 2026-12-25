@@ -1407,6 +1407,314 @@ fn store_uses_one_sleep_authority_for_many_timers() {
     runtime.join_all();
 }
 
+/// Leaves polling under test control while using the same registered sleeps.
+#[derive(Debug)]
+struct ParkedDriver {
+    /// Tests choose when to poll each spawned task.
+    tasks: std::sync::mpsc::Sender<RuntimeFuture>,
+    /// Time can advance while the actor is on loan.
+    clock: VirtualDriver,
+    /// A test can arrange for the host to stop during the next clock sample.
+    stop: Mutex<std::sync::mpsc::Receiver<RuntimeFuture>>,
+}
+
+/// Gives the test control over both polling and loss of the runtime.
+fn parked(
+    runtime: &VirtualRuntime,
+) -> (
+    Runtime,
+    std::sync::mpsc::Receiver<RuntimeFuture>,
+    std::sync::mpsc::Sender<RuntimeFuture>,
+) {
+    let (tasks, receiver) = std::sync::mpsc::channel();
+    let (shutdown, stop) = std::sync::mpsc::channel();
+    let driver = ParkedDriver {
+        tasks,
+        clock: VirtualDriver {
+            shared: Arc::clone(&runtime.shared),
+        },
+        stop: Mutex::new(stop),
+    };
+    (Runtime::new(driver), receiver, shutdown)
+}
+
+impl RuntimeDriver for ParkedDriver {
+    fn spawn(&self, task: RuntimeFuture) {
+        self.tasks.send(task).unwrap();
+    }
+
+    fn now(&self) -> MonotonicInstant {
+        let terminated = self.stop.lock().unwrap().try_recv().ok();
+        drop(terminated);
+        self.clock.now()
+    }
+
+    fn sleep_until(&self, deadline: MonotonicInstant) -> RuntimeFuture {
+        self.clock.sleep_until(deadline)
+    }
+
+    fn yield_now(&self) -> RuntimeFuture {
+        self.clock.yield_now()
+    }
+}
+
+#[test]
+fn dropping_the_last_owner_in_a_child_interval_rejects_the_tick() {
+    use futures_util::FutureExt as _;
+    use rca_core::{MountIdentity, OptionalMount, Reduce};
+
+    let runtime = VirtualRuntime::new();
+    let (driver, receiver, _) = parked(&runtime);
+    let owner = Arc::new(Mutex::new(None));
+    let fired = Arc::new(AtomicBool::new(false));
+    let final_owner = Arc::clone(&owner);
+    let tick = Arc::clone(&fired);
+    let mount = OptionalMount::new(
+        |root: &Option<()>| root.as_ref(),
+        |root: &mut Option<()>| root.as_mut(),
+        |root| {
+            root.map(|()| MountIdentity {
+                key: (),
+                replacement: 0,
+                configuration: 0,
+            })
+        },
+        move |()| {
+            let owner = Arc::clone(&final_owner);
+            let tick = Arc::clone(&tick);
+            Reduce::new(move |(): &mut (), is_tick: &bool, _| {
+                if *is_tick {
+                    tick.store(true, Ordering::Release);
+                    return Effect::none();
+                }
+                let owner = Arc::clone(&owner);
+                Effect::interval(Duration::from_secs(1), move || {
+                    let last = owner.lock().unwrap().take().unwrap();
+                    drop(last);
+                    true
+                })
+            })
+        },
+    );
+    let root = Reduce::new(|_: &mut Option<()>, (): &(), _| Effect::none());
+    let (builder, site) = Store::builder(Some(()), root, driver).mount_with_site(mount);
+    let caller = builder.build_for_caller().unwrap();
+    let mut host = receiver.try_recv().unwrap();
+    assert!(host.as_mut().now_or_never().is_none());
+
+    let mut acquire = Box::pin(caller.handle().acquire(&site));
+    assert!(acquire.as_mut().now_or_never().is_none());
+    assert!(host.as_mut().now_or_never().is_none());
+    let child = acquire.now_or_never().unwrap().unwrap().unwrap();
+    let mut start = Box::pin(child.send(false));
+    assert!(start.as_mut().now_or_never().is_none());
+    assert!(host.as_mut().now_or_never().is_none());
+    let timer = start.now_or_never().unwrap().unwrap();
+    assert_eq!(runtime.active_sleeps(), 1);
+    drop(child);
+    *owner.lock().unwrap() = Some(caller);
+
+    runtime.advance_to(MonotonicInstant::from_elapsed(Duration::from_secs(1)));
+    host.now_or_never().unwrap();
+    assert!(owner.lock().unwrap().is_none());
+    assert!(!fired.load(Ordering::Acquire));
+    timer.finish().now_or_never().unwrap();
+    assert_eq!(runtime.active_sleeps(), 0);
+}
+
+#[test]
+fn caller_rechecks_the_host_and_deadline_after_sampling_time() {
+    use futures_util::FutureExt as _;
+
+    for lose_host in [false, true] {
+        let runtime = VirtualRuntime::new();
+        let (driver, receiver, stop) = parked(&runtime);
+        let caller = Store::builder(Vec::new(), TimerReducer, driver)
+            .build_for_caller()
+            .unwrap();
+        let mut host = receiver.try_recv().unwrap();
+        assert!(host.as_mut().now_or_never().is_none());
+        let timer = caller
+            .send(TimerAction::ScheduleFar)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(host.as_mut().now_or_never().is_none());
+        assert_eq!(runtime.active_sleeps(), 1);
+
+        if lose_host {
+            stop.send(host).unwrap();
+            caller
+                .read(Clone::clone)
+                .now_or_never()
+                .unwrap()
+                .unwrap_err();
+            assert!(caller.handle().is_closed());
+        } else {
+            runtime.advance_to(MonotonicInstant::from_elapsed(Duration::from_secs(100)));
+            let mut read = Box::pin(caller.read(Clone::clone));
+            assert!(read.as_mut().now_or_never().is_none());
+            assert!(host.as_mut().now_or_never().is_none());
+            // Admission wins when both wakes are ready. The host then
+            // processes the due timer and yields before it can lend again.
+            assert_eq!(
+                read.now_or_never().unwrap().unwrap(),
+                Vec::<TimerAction>::new()
+            );
+            let mut after = Box::pin(caller.read(Clone::clone));
+            assert!(after.as_mut().now_or_never().is_none());
+            assert!(host.as_mut().now_or_never().is_none());
+            assert_eq!(after.now_or_never().unwrap().unwrap(), [TimerAction::Timer]);
+            drop(caller);
+            host.now_or_never().unwrap();
+        }
+        timer.finish().now_or_never().unwrap();
+        assert_eq!(runtime.active_sleeps(), 0);
+    }
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+fn issue_reporting_outlives_the_host_sleep_after_a_borrowed_query_panics() {
+    use futures_util::FutureExt as _;
+    use rca_core::{Issue, testing::IssueRecorder};
+
+    let runtime = VirtualRuntime::new();
+    let (driver, receiver, _) = parked(&runtime);
+    let issues = IssueRecorder::default();
+    let reporter = issues.reporter();
+    let caller = Store::builder(Vec::new(), TimerReducer, driver)
+        .issue_recorder(issues)
+        .build_for_caller()
+        .unwrap();
+    let mut host = receiver.try_recv().unwrap();
+    assert!(host.as_mut().now_or_never().is_none());
+    let _timer = caller
+        .send(TimerAction::ScheduleFar)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert!(host.as_mut().now_or_never().is_none());
+    assert_eq!(runtime.active_sleeps(), 1);
+
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        caller.read(|_| -> () { panic!("query") }).now_or_never()
+    }));
+    assert_eq!(failure.unwrap_err().downcast_ref::<&str>(), Some(&"query"));
+    assert!(caller.handle().is_closed());
+    assert_eq!(runtime.active_sleeps(), 1);
+    reporter
+        .report(Issue::new("during", "sleep cleanup"))
+        .unwrap();
+    host.now_or_never().unwrap();
+    assert_eq!(runtime.active_sleeps(), 0);
+    assert!(
+        reporter
+            .report(Issue::new("after", "closed"))
+            .unwrap_err()
+            .is_closed()
+    );
+}
+
+#[test]
+fn admitted_cancellation_precedes_a_later_deadline_while_the_actor_is_borrowed() {
+    check_borrowed_timer(false);
+}
+
+#[test]
+fn selected_deadline_precedes_later_cancellation_while_the_actor_is_borrowed() {
+    check_borrowed_timer(true);
+}
+
+/// The first wake selected by the host must survive the wait for the borrower.
+fn check_borrowed_timer(deadline_first: bool) {
+    use futures_util::FutureExt as _;
+
+    let runtime = VirtualRuntime::new();
+    let (driver, receiver, _) = parked(&runtime);
+    let caller = Store::builder(Vec::new(), TimerReducer, driver)
+        .build_for_caller()
+        .unwrap();
+    let mut host = receiver.try_recv().unwrap();
+    assert!(host.as_mut().now_or_never().is_none());
+    let timer = caller
+        .send(TimerAction::ScheduleFar)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert!(host.as_mut().now_or_never().is_none());
+    assert_eq!(runtime.active_sleeps(), 1);
+
+    let handle = caller.handle().clone();
+    let (mut host, stop) = caller
+        .read(move |_| {
+            let deadline = MonotonicInstant::from_elapsed(Duration::from_secs(100));
+            if deadline_first {
+                runtime.advance_to(deadline);
+                assert!(host.as_mut().now_or_never().is_none());
+            }
+            let stop = handle.try_send(TimerAction::CancelFar).unwrap();
+            assert!(host.as_mut().now_or_never().is_none());
+            if !deadline_first {
+                runtime.advance_to(deadline);
+                assert!(host.as_mut().now_or_never().is_none());
+            }
+            (host, stop)
+        })
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+
+    assert!(host.as_mut().now_or_never().is_none());
+    let _ = stop.finish().now_or_never().unwrap().unwrap();
+    timer.finish().now_or_never().unwrap();
+    let delivered = caller.read(Clone::clone).now_or_never().unwrap().unwrap();
+    let expected: &[TimerAction] = if deadline_first {
+        &[TimerAction::Timer]
+    } else {
+        &[]
+    };
+    assert_eq!(delivered, expected);
+    drop(caller);
+    host.now_or_never().unwrap();
+}
+
+#[test]
+fn caller_can_replace_a_sleep_without_taking_the_runtime_clock() {
+    let runtime = VirtualRuntime::new();
+    let reducer = rca_core::Reduce::new(|state: &mut Vec<u8>, action: &u8, _| match *action {
+        1 | 2 => Effect::send_after(Duration::from_secs(u64::from(*action)), *action + 10)
+            .cancellable_in_flight("lookup"),
+        value => {
+            state.push(value);
+            Effect::none()
+        }
+    });
+    let caller = Store::builder(Vec::new(), reducer, runtime.runtime())
+        .build_for_caller()
+        .unwrap();
+    futures_executor::block_on(async {
+        let old = caller.send(2).await.unwrap();
+        runtime.wait_for_sleep();
+        let caller_id = std::thread::current().id();
+        let first = caller.read(|_| std::thread::current().id()).await.unwrap();
+        let request = caller.send(1).await.unwrap();
+        old.finish().await;
+        runtime.wait_for_sleep_calls(2);
+        VirtualRuntime::wait_until(|| runtime.active_sleeps() == 1);
+
+        runtime.advance_to(MonotonicInstant::from_elapsed(Duration::from_secs(1)));
+        request.finish().await;
+        runtime.advance_to(MonotonicInstant::from_elapsed(Duration::from_secs(2)));
+        assert_eq!(caller.read(Clone::clone).await.unwrap(), [11]);
+        caller.handle().shutdown().await.unwrap();
+        assert_eq!(runtime.max_active_sleeps(), 1);
+        assert_eq!(runtime.sleep_calls(), 2);
+        assert_eq!(first, caller_id);
+    });
+    runtime.join_all();
+}
+
 /// Drives the shared timer, interval, sequence and mailbox-fairness scenarios.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TimerAction {
@@ -2370,11 +2678,17 @@ fn dropping_observation_during_timer_construction_closes_queued_take() {
 /// Mailbox work admitted during sleep construction commits without waiting for time.
 #[test]
 fn command_admitted_during_timer_construction_commits_before_deadline() {
+    check_command_during_timer_construction(false);
+    check_command_during_timer_construction(true);
+}
+
+/// Exercises both the ordinary actor and the host that lends it to a caller.
+fn check_command_during_timer_construction(lend: bool) {
     let clock = VirtualRuntime::new();
     let queued = Arc::new(Mutex::new(Vec::new()));
     let hook: Arc<Mutex<Option<TimerConstructionHook>>> = Arc::new(Mutex::new(None));
     let wait_drops = Arc::new(AtomicUsize::new(0));
-    let store = Store::new(
+    let builder = Store::builder(
         Vec::new(),
         TimerReducer,
         Runtime::new(TimerConstructionDriver {
@@ -2386,6 +2700,11 @@ fn command_admitted_during_timer_construction_commits_before_deadline() {
             wait_drops: Arc::clone(&wait_drops),
         }),
     );
+    let store = if lend {
+        builder.build_for_caller().unwrap().handle().clone()
+    } else {
+        builder.build().unwrap()
+    };
     let timer_receipt = store
         .try_send(TimerAction::ScheduleOne)
         .expect("timer admission");
@@ -2744,6 +3063,92 @@ fn already_due_gated_timer_obeys_owner_lifetime_across_command_arbitration() {
             assert_eq!(wait_drops.load(Ordering::SeqCst), 0);
         }
     }
+}
+
+/// Cancelling a tick at the transaction gate releases its factory before the final key.
+#[cfg(feature = "test-util")]
+#[test]
+fn cancelling_a_gated_interval_drops_the_factory_before_the_key() {
+    use futures_util::FutureExt as _;
+
+    /// Records whether the factory still owns its capture when RCA releases the key.
+    struct Key(Weak<()>, Arc<AtomicUsize>);
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.ptr_eq(&other.0)
+        }
+    }
+
+    impl Eq for Key {}
+
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.0.as_ptr().hash(state);
+        }
+    }
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            self.1.store(self.0.strong_count(), Ordering::SeqCst);
+        }
+    }
+
+    let clock = VirtualRuntime::new();
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::new(());
+    let remaining = Arc::new(AtomicUsize::new(usize::MAX));
+    let key = Key(Arc::downgrade(&capture), Arc::clone(&remaining));
+    let mut effect = Some(
+        Effect::interval(Duration::from_secs(1), move || {
+            assert_eq!(Arc::strong_count(&capture), 1);
+            true
+        })
+        .cancellable(key),
+    );
+    let reducer = rca_core::Reduce::new(move |(): &mut (), tick: &bool, _| {
+        assert!(!tick, "cancelled tick must not reduce");
+        effect.take().unwrap()
+    });
+    let gate = rca_core::testing::TransactionGate::new();
+    let store = Store::builder(
+        (),
+        reducer,
+        Runtime::new(TimerConstructionDriver {
+            clock: VirtualDriver {
+                shared: Arc::clone(&clock.shared),
+            },
+            queued: Arc::clone(&queued),
+            hook: Arc::new(Mutex::new(None)),
+            wait_drops: Arc::new(AtomicUsize::new(0)),
+        }),
+    )
+    .transaction_gate(gate.clone())
+    .build()
+    .unwrap();
+    let mut actor = queued.lock().unwrap().pop().unwrap();
+    let mut context = Context::from_waker(Waker::noop());
+    let scheduled = store.try_send(false).unwrap();
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    let boundary = gate.boundary().unwrap();
+    let release = gate.release_pending_with_receipt().unwrap();
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    drop(release.finish().now_or_never().unwrap().unwrap());
+    let task = scheduled.finish().now_or_never().unwrap().unwrap();
+    assert!(gate.acknowledge(boundary));
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+
+    clock.set_now(MonotonicInstant::from_elapsed(Duration::from_secs(1)));
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    assert_eq!(gate.inspect_pending(|tick| *tick), Some(true));
+    task.cancel();
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    assert!(task.is_finished());
+    assert!(!gate.has_pending());
+    assert!(gate.acknowledge_terminal(&gate.pending_boundary().unwrap()));
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    assert_eq!(gate.boundary(), None);
+    assert_eq!(remaining.load(Ordering::SeqCst), 0);
 }
 
 /// A held later timer cannot hide cancellation of an earlier deferred completion.

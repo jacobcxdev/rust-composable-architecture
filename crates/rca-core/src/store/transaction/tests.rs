@@ -467,13 +467,17 @@ fn local_native_reducer_maps_future_fallible_and_interval_leaves_through_one_pro
     else {
         panic!("interval leaf")
     };
-    let p = timer.payload.provenance;
+    let (scope, authority) = host
+        .registry
+        .timer_authority(timer.task)
+        .expect("running timer");
+    let p = timer.payload.context;
     let action = ActionCommand::effect(
         make_action(),
         super::super::command::CommitSender::disconnected(),
-        p.scope,
+        scope,
         p.lineage,
-        p.task,
+        Arc::downgrade(authority),
         p.generations,
         p.operations,
         timer.payload.operation_work,
@@ -570,6 +574,448 @@ fn dense_merge_keeps_factories_lazy_across_generation_and_leaf_classification() 
     }
 }
 
+/// A cancelled or panicking delay must release the user's key before waking finish waiters.
+#[test]
+fn delayed_leaf_drops_key_before_finish_on_cancellation_and_unwind() {
+    use std::sync::{Mutex, OnceLock};
+
+    /// Records whether a waiter could already have observed completion.
+    struct Key {
+        task: Arc<OnceLock<ActionTask>>,
+        panic_at: Arc<AtomicUsize>,
+        observed: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            assert_ne!(
+                self.panic_at.fetch_sub(1, Ordering::Relaxed),
+                1,
+                "key comparison during transfer"
+            );
+            Arc::ptr_eq(&self.task, &other.task)
+        }
+    }
+
+    impl Eq for Key {}
+
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            Arc::as_ptr(&self.task).hash(state);
+        }
+    }
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            *self.observed.lock().unwrap() = self.task.get().map(ActionTask::is_finished);
+        }
+    }
+
+    /// May panic while a cancelled future releases its unpolled captures.
+    struct Capture(bool);
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            assert!(!self.0, "cancelled future destructor");
+        }
+    }
+
+    let mut observations = Vec::new();
+    for (transfer, panic_on_drop, panic_at) in [
+        (false, false, 0),
+        (false, true, 0),
+        (true, false, 0),
+        (true, true, 0),
+        // The first comparison detaches the timer. The next admits the leaf.
+        (true, false, 2),
+    ] {
+        let task = Arc::new(OnceLock::new());
+        let observed = Arc::new(Mutex::new(None));
+        let countdown = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut key = Some(Key {
+            panic_at: Arc::clone(&countdown),
+            task: Arc::clone(&task),
+            observed: Arc::clone(&observed),
+        });
+        let mut host = Host::<(), (), Shared>::new(
+            (),
+            Box::new(crate::Reduce::new(
+                move |(): &mut (), (): &(), _: &mut ReduceContext<'_>| {
+                    let capture = Capture(panic_on_drop);
+                    crate::Effect::future(async move {
+                        drop(capture);
+                        None
+                    })
+                    .delay(std::time::Duration::from_secs(1))
+                    .cancellable(key.take().unwrap())
+                },
+            )),
+        );
+        let (_, mut reply) = host.action(());
+        task.set(reply.try_recv().unwrap().unwrap().unwrap())
+            .unwrap();
+        if transfer {
+            let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
+            host.registry
+                .complete_actor(timer.task, TaskStatus::Completed);
+            drop(timer);
+        } else {
+            task.get().unwrap().cancel();
+        }
+        countdown.store(panic_at, Ordering::Relaxed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(host.collect());
+        }));
+        assert_eq!(result.is_err(), panic_on_drop || panic_at > 0);
+        drop(host);
+        observations.push(*observed.lock().unwrap());
+        assert!(task.get().unwrap().is_finished());
+    }
+    assert_eq!(observations, [Some(false); 5]);
+}
+
+/// Neither the fast path nor the fallback may discard an outer cancellation key.
+#[test]
+fn cancelling_either_key_blocks_a_nested_direct_send_before_admission() {
+    for key in ["outer", "inner"] {
+        let mut host = counter_host();
+        let scope = host.scopes.root();
+        let mut lineage = None;
+        let mut launches = Launches::default();
+        host.parts().compile_effect(
+            crate::Effect::merge([
+                crate::Effect::send(7)
+                    .cancellable("inner")
+                    .cancellable("outer"),
+                crate::Effect::cancel(key),
+            ]),
+            WorkOrigin {
+                scope,
+                lineage: &mut lineage,
+                generations: &mut Vec::new(),
+                operations: &OperationAncestry::default(),
+                inherited_generations: 0,
+                group: None,
+            },
+            &mut launches,
+        );
+
+        let lineage = lineage.unwrap();
+        lineage.finish_registration();
+        let mut launch = launches.into_iter().next().unwrap();
+        assert!(
+            launch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        assert!(host.collect().into_iter().next().is_none());
+        assert!(lineage.is_finished());
+        assert_eq!((host.state, host.version), (0, 0));
+    }
+}
+
+/// One outer cancellation key needs no temporary generation vector. This
+/// applies to a direct delay and to a sequence supplied by the caller.
+#[test]
+fn a_cancellable_sequence_borrows_its_single_outer_generation() {
+    use std::time::Duration;
+
+    let delay = crate::Effect::future(std::future::ready(Some(7))).delay(Duration::MAX);
+    let sequence = crate::Effect::concatenate([crate::Effect::send_after(Duration::MAX, 7)]);
+    for effect in [delay, sequence] {
+        let mut host = counter_host();
+        let scope = host.scopes.root();
+        let mut lineage = None;
+        let mut generations = Vec::new();
+        let mut launches = Launches::default();
+        host.parts().compile_effect(
+            effect.cancellable_in_flight("search"),
+            WorkOrigin {
+                scope,
+                lineage: &mut lineage,
+                generations: &mut generations,
+                operations: &OperationAncestry::default(),
+                inherited_generations: 0,
+                group: None,
+            },
+            &mut launches,
+        );
+
+        assert_eq!(generations.capacity(), 0);
+        assert_eq!(host.timers.len(), 1);
+        assert!(launches.into_iter().next().is_none());
+        let lineage = lineage.unwrap();
+        lineage.finish_registration();
+        let task = crate::ActionTask::live(lineage);
+        task.cancel();
+        assert!(host.collect().into_iter().next().is_none());
+        assert!(task.is_finished());
+        assert!(host.timers.is_empty());
+    }
+}
+
+/// An empty sequence registers its cancellation key but leaves no outstanding work.
+#[test]
+fn empty_cancellable_sequence_releases_its_key() {
+    let mut host = counter_host();
+    let scope = host.scopes.root();
+    let key = Arc::new(42);
+    let mut lineage = None;
+    let mut launches = Launches::default();
+    host.parts().compile_effect(
+        crate::Effect::concatenate([]).cancellable(Arc::clone(&key)),
+        WorkOrigin {
+            scope,
+            lineage: &mut lineage,
+            generations: &mut Vec::new(),
+            operations: &OperationAncestry::default(),
+            inherited_generations: 0,
+            group: None,
+        },
+        &mut launches,
+    );
+    assert_eq!(Arc::strong_count(&key), 1);
+    assert!(lineage.is_none());
+    assert!(launches.into_iter().next().is_none());
+}
+
+/// A rejected leaf releases its resources before retirement can call user equality.
+#[test]
+fn rejected_delay_drops_its_capture_before_comparing_the_key() {
+    struct Key(Arc<AtomicUsize>);
+
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            Arc::as_ptr(&self.0).hash(state);
+        }
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            assert_eq!(
+                self.0.load(Ordering::SeqCst),
+                1,
+                "still holding the capture"
+            );
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl Eq for Key {}
+
+    let mut host = counter_host();
+    let scope = host.scopes.root();
+    let lineage = LineageState::new(Arc::downgrade(&host.control));
+    lineage.cancel();
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let effect = crate::Effect::future(async move {
+        drop(capture);
+        Some(7)
+    })
+    .delay(std::time::Duration::MAX)
+    .cancellable(Key(Arc::clone(&drops)));
+
+    let mut launches = Launches::default();
+    host.parts().compile_effect(
+        effect,
+        WorkOrigin {
+            scope,
+            lineage: &mut Some(Arc::clone(&lineage)),
+            generations: &mut Vec::new(),
+            operations: &OperationAncestry::default(),
+            inherited_generations: 0,
+            group: None,
+        },
+        &mut launches,
+    );
+
+    assert_eq!(Arc::strong_count(&drops), 1, "registration kept the key");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(launches.into_iter().next().is_none());
+    assert!(host.timers.is_empty());
+    lineage.finish_registration();
+    assert!(lineage.is_finished());
+}
+
+/// A cancellation, child removal or replacement can invalidate an origin
+/// before registration or after the clock fires but before the actor resumes it.
+#[test]
+fn a_stale_delay_never_starts_its_successor() {
+    use crate::store::scope::{ScopeIdentity, ScopeSlot};
+
+    enum Lost {
+        Task,
+        Child,
+        Generation,
+    }
+
+    for lost in [Lost::Task, Lost::Child, Lost::Generation] {
+        for invalidate_before_wait in [true, false] {
+            let mut host = counter_host();
+            let root = host.scopes.root();
+            let node = ScopeRegistry::node(&mut ScopeSlot::new());
+            let scope = host.scopes.mount(root, node, ScopeIdentity::unit());
+            let lineage = LineageState::new(Arc::downgrade(&host.control));
+            let identity = OperationDeclaration::identity("search").in_scope(scope);
+            let mut generations = vec![host.registry.register_generation(identity.clone())];
+
+            let invalidate = |host: &mut Host<usize, usize, Shared>| match lost {
+                Lost::Task => lineage.cancel(),
+                Lost::Child => drop(host.scopes.leave(scope)),
+                Lost::Generation => {
+                    let _ = host.registry.cancel_identity(&identity);
+                }
+            };
+            if invalidate_before_wait {
+                invalidate(&mut host);
+            }
+
+            let effect = crate::Effect::future(std::future::ready(Some(7)))
+                .delay(std::time::Duration::from_secs(1));
+            let mut launches = Launches::default();
+            host.parts().compile_effect(
+                effect,
+                WorkOrigin {
+                    scope,
+                    lineage: &mut Some(Arc::clone(&lineage)),
+                    generations: &mut generations,
+                    operations: &OperationAncestry::default(),
+                    inherited_generations: 1,
+                    group: None,
+                },
+                &mut launches,
+            );
+            host.registry.release_generation(&generations[0]);
+            lineage.finish_registration();
+            assert!(launches.into_iter().next().is_none());
+            assert_eq!(lineage.is_finished(), invalidate_before_wait);
+
+            if !invalidate_before_wait {
+                let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
+                host.registry
+                    .complete_actor(timer.task, TaskStatus::Completed);
+                drop(timer);
+                invalidate(&mut host);
+            }
+
+            assert!(host.timers.is_empty());
+            assert!(host.collect().into_iter().next().is_none());
+            assert!(host.task_groups.is_empty());
+            assert!(lineage.is_finished());
+            assert_eq!((host.state, host.version), (0, 0));
+        }
+    }
+}
+
+/// Named work and nested sequences must keep their parent alive through
+/// both phases of the delay, even across an empty segment.
+#[test]
+fn delayed_work_keeps_its_parent_until_the_last_harvest() {
+    for named in [false, true] {
+        let mut host = counter_host();
+        let scope = host.scopes.root();
+        let delay = crate::Effect::future(std::future::ready(Some(7)))
+            .delay(std::time::Duration::from_secs(1));
+        let effect = if named {
+            delay
+                .cancellable("request")
+                .named("batch", crate::OperationPolicy::Coexist)
+        } else {
+            crate::Effect::concatenate([crate::Effect::concatenate([]), delay])
+        };
+        let mut lineage = None;
+        let mut launches = Launches::default();
+        host.parts().compile_effect(
+            effect,
+            WorkOrigin {
+                scope,
+                lineage: &mut lineage,
+                generations: &mut Vec::new(),
+                operations: &OperationAncestry::default(),
+                inherited_generations: 0,
+                group: None,
+            },
+            &mut launches,
+        );
+        let lineage = lineage.unwrap();
+        lineage.finish_registration();
+        assert!(launches.into_iter().next().is_none());
+        let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
+        host.registry
+            .complete_actor(timer.task, TaskStatus::Completed);
+        drop(timer);
+
+        let mut launch = host.collect().into_iter().next().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(launch.as_mut().poll(&mut cx).is_pending());
+        drop(host.next());
+        assert!(launch.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(host.state, 7);
+        assert!(!lineage.is_finished());
+        assert!(host.collect().into_iter().next().is_none());
+        assert!(lineage.is_finished());
+        assert!(host.sequences.is_empty());
+    }
+}
+
+/// A delay can keep one leaf without a general sequence. Its wait and leaf
+/// still have separate task identities and a continuous cancellation lifetime.
+#[test]
+fn delayed_leaf_transfers_authority_only_after_wait_harvest() {
+    use std::time::Duration;
+
+    for cancel_at in [0, 1, 2] {
+        let mut host = Host::<usize, usize, Shared>::new(
+            0,
+            Box::new(crate::Reduce::new(
+                |state: &mut usize, action: &usize, _: &mut ReduceContext<'_>| match *action {
+                    0 => crate::Effect::future(std::future::ready(Some(7)))
+                        .delay(Duration::from_secs(1))
+                        .cancellable_in_flight("search"),
+                    1 => crate::Effect::cancel("search"),
+                    value => {
+                        *state += value;
+                        crate::Effect::none()
+                    }
+                },
+            )),
+        );
+        let (turn, mut reply) = host.action(0);
+        let task = reply.try_recv().unwrap().unwrap().unwrap();
+        assert!(turn.launches.into_iter().next().is_none());
+        assert!(host.sequences.is_empty(), "no general sequence needed");
+        let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
+        host.registry
+            .complete_actor(timer.task, TaskStatus::Completed);
+        drop(timer);
+        assert!(!task.is_finished());
+
+        if cancel_at == 0 {
+            drop(host.action(1));
+            assert!(host.collect().into_iter().next().is_none());
+        } else {
+            let mut launch = host.collect().into_iter().next().unwrap();
+            assert!(!task.is_finished());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(launch.as_mut().poll(&mut cx).is_pending());
+            if cancel_at == 1 {
+                drop(host.action(1));
+            }
+            drop(host.next());
+            assert!(launch.as_mut().poll(&mut cx).is_ready());
+            assert!(!task.is_finished());
+            drop(host.collect());
+        }
+        assert!(task.is_finished());
+        assert_eq!(host.state, if cancel_at == 2 { 7 } else { 0 });
+        assert!(host.task_groups.is_empty());
+        assert!(host.timers.is_empty());
+    }
+}
+
 #[test]
 fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     use crate::store::scope::{ScopeIdentity, ScopeSlot};
@@ -600,7 +1046,7 @@ fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     lineage.finish_registration();
     let task = crate::ActionTask::live(lineage);
     assert!(launches.into_iter().next().is_none());
-    let wait = *host.sequence_waits.values().next().unwrap();
+    let wait = host.sequences.values().next().unwrap().wait.unwrap();
     assert!(host.registry.task_is_running(wait));
     host.parts().prune_deferred_scopes();
     assert_eq!(host.timers.len(), 1);
@@ -618,7 +1064,6 @@ fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     assert!(host.collect().into_iter().next().is_none());
     assert!(task.is_finished());
     assert!(host.sequences.is_empty());
-    assert!(host.sequence_waits.is_empty());
     assert!(host.task_groups.is_empty());
     assert_eq!((host.state, host.version), (0, 0));
 }
@@ -2060,7 +2505,6 @@ fn mounted_effect_with_retired_inner_scope_rejects_while_mount_authority_stays_l
     assert!(host.collect().into_iter().next().is_none());
     assert!(task.is_finished());
     assert!(host.task_groups.is_empty());
-    assert!(host.sequence_waits.is_empty());
     assert!(host.sequences.is_empty());
     #[cfg(feature = "test-util")]
     assert_eq!(host.registry.live_task_ids(), [] as [u64; 0]);

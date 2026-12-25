@@ -7,6 +7,9 @@ For owner-thread tests, import `rca_test::local::TestStore` from `rca-test` with
 Exercise the same reducer or feature as the application. Supply a controlled client with `TestStore::builder(...).with_dependency::<Key>(client)`.
 For a client that waits for the test to supply a response, add `rca-test` as a dev-dependency. It exports `controlled_future` for one response and `controlled_stream` for several.
 For deadlines, use the test clock. Use `with_clock_dependency` for a client that needs the same clock.
+For a 300 ms delay, call `store.advance(Duration::from_millis(299)).await?` first.
+Check `assert!(store.pending_boundary().is_none());` before advancing the final millisecond and receiving the action.
+This checks for an early transaction, not whether the client started. Check the client separately if that matters.
 
 1. Send the external input. Use `send_with` to describe the expected state change.
 2. Release the pending client result or advance virtual time. A sleep does not establish that work started.

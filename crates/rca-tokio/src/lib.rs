@@ -171,10 +171,15 @@ impl TokioDriver {
         Ok(Self { handle, origin })
     }
 
-    /// Reads the retained host's clock, even when another host is currently active.
-    fn elapsed(&self) -> Duration {
-        let _entered = self.handle.enter();
-        tokio::time::Instant::now().saturating_duration_since(self.origin)
+    /// Enters the retained host only when this thread is outside it.
+    ///
+    /// Another runtime may have a different paused clock. Check the host,
+    /// not just the presence of a Tokio context.
+    fn enter_clock(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(current) if current.id() == self.handle.id() => None,
+            _ => Some(self.handle.enter()),
+        }
     }
 }
 
@@ -185,19 +190,24 @@ impl RuntimeDriver for TokioDriver {
     }
 
     fn now(&self) -> MonotonicInstant {
-        MonotonicInstant::from_elapsed(self.elapsed())
+        let _entered = self.enter_clock();
+        MonotonicInstant::from_elapsed(
+            tokio::time::Instant::now().saturating_duration_since(self.origin),
+        )
     }
 
     fn sleep_until(&self, deadline: MonotonicInstant) -> RuntimeFuture {
         let driver = self.clone();
         Box::pin(async move {
             loop {
-                let remaining = deadline.elapsed().saturating_sub(driver.elapsed());
-                if remaining.is_zero() {
-                    return;
-                }
                 let sleep = {
-                    let _entered = driver.handle.enter();
+                    let _entered = driver.enter_clock();
+                    let elapsed =
+                        tokio::time::Instant::now().saturating_duration_since(driver.origin);
+                    let remaining = deadline.elapsed().saturating_sub(elapsed);
+                    if remaining.is_zero() {
+                        return;
+                    }
                     tokio::time::sleep(remaining.min(MAX_SLEEP_CHUNK))
                 };
                 sleep.await;

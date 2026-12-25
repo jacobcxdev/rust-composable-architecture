@@ -33,5 +33,10 @@ If elapsed time varies more than the difference between versions, the run does n
   A selector reads the part of the state that the observer needs. For membership and order alone, use `store.observe_ordered_ids(|s| &s.children)`.
   An edit to a child value reuses the ID list. If a row needs its child's value, observe the row itself.
   See [observation](runtime.md#observation) and the [row example](../../examples/composition/src/main.rs).
+- **Reuse a frequent cancellation ID.** If every edit replaces the same request, [create one key](runtime.md#reuse-a-cancellation-id) when you build the reducer.
+  Reusing it saves a hash and an allocation per edit. An ordinary ID is simpler for one-off work.
+- **Return the action directly.** When writing a new future, build the reply inside it, as in the [search example](../../examples/search/src/main.rs).
+  This avoids a separate mapping step. Use `Effect::map` when you already have an effect and need to change its output.
 - **Keep state changes short.** Give expensive computation to a worker. Use an effect to await its result without blocking the Store.
+- **Measure the cost of handing off work.** For a loop of short actions and reads, compare the ordinary Store with [caller turns](runtime.md#let-a-caller-run-a-short-turn). Include any delay other callers see.
   The [uploader example](../../examples/composition/docs/uploader.md) shows how to report progress and reject results from a replaced child.

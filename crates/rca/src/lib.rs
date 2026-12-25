@@ -121,9 +121,9 @@ pub use rca_core::diagnostics;
 #[doc(inline)]
 pub use rca_core::{
     ActionEmbedding, ActionPath, ActionReceipt, ActionReceiptFuture, ActionTask,
-    AggregateActionPath, AggregateCase, AggregateStatePath, ApplicationIds, CaseStatePath,
-    CivilData, Clock, ClockCapabilities, ClockDriver, ClockTimer, CloneActionPath, Combine,
-    ComposedActionEmbedding, ComposedActionPath, ComputedPath, DEFAULT_MAILBOX_CAPACITY,
+    AggregateActionPath, AggregateCase, AggregateStatePath, ApplicationIds, CallerStore,
+    CaseStatePath, CivilData, Clock, ClockCapabilities, ClockDriver, ClockTimer, CloneActionPath,
+    Combine, ComposedActionEmbedding, ComposedActionPath, ComputedPath, DEFAULT_MAILBOX_CAPACITY,
     DependencyDefaultPolicy, DependencyDefaults, DependencyKey, DependencyMockMismatch,
     DependencyPreparationError, DependencyReducer, DependencyRegistrationError, DependencyValues,
     Dismiss, DuplicateId, Effect, EffectError, EffectSendError, EffectSender, ExternalObservation,
@@ -150,6 +150,8 @@ pub use rca_core::{
 #[cfg(feature = "macros")]
 extern crate self as rca;
 
+#[doc(inline)]
+pub use rca_core::CancellationKey;
 #[doc(inline)]
 pub use rca_core::Snapshot;
 #[doc(inline)]

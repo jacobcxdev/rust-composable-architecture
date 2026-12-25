@@ -40,6 +40,8 @@ Put `.cancellable_in_flight(RequestId::Search)` **after** `.delay(...)`. The new
 In the reverse order, the Store registers the ID only after the wait ends.
 To cancel without starting another search, return `Effect::cancel(RequestId::Search)`.
 The delay uses the Store runtime's clock.
+If the same search ID serves many edits, you can [reuse the ID](runtime.md#reuse-a-cancellation-id).
+Keep the replacement outside the delay in either case.
 
 ## Throttle: explicit first/latest fixed windows
 

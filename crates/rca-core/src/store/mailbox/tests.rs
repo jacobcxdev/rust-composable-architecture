@@ -112,7 +112,7 @@ fn ingress_admission_preserves_epoch_and_wakes_registered_consumer() {
 
         // Admission before the first listener must remain visible in the queue.
         ingress.try_send(11).unwrap();
-        event_listener::listener!(control.event() => listener);
+        let mut listener = control.host_wait();
         assert_eq!(control.epoch(), 0);
         assert_eq!(receiver.try_recv(), Ok(11));
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
@@ -160,7 +160,7 @@ fn ingress_admission_cannot_sleep_across_first_listener_registration() {
         let producer_ingress = WakerArc::clone(&ingress);
         let producer = thread::spawn(move || producer_ingress.try_send(11).unwrap());
 
-        event_listener::listener!(control.event() => listener);
+        let mut listener = control.host_wait();
         let initial_result = receiver.try_recv();
         let (waker, notifications) = counted_waker();
         let pending = initial_result == Err(TryRecvError::Empty)

@@ -33,6 +33,8 @@ The long-name package re-exports `rca`. Both facades have no default features. I
   With several child routes, prefer `StatePaths` and `ActionPaths`. Without macros, use explicit traits and paths.
 - For work that must stay on one thread, use `local`. Keep the owner thread free to drive the Store.
   If a synchronous callback must return a committed result, use an independently driven Store or another boundary that permits progress. Mailbox admission is not commit.
+- Start with an ordinary Store. If handoffs dominate a loop of short actions and reads, compare `build_for_caller()` when the resolved version supports it.
+  Callbacks can run on either task. Keep the runtime running; caller turns do not guarantee a synchronous reply.
 
 ## Bundled guides
 
