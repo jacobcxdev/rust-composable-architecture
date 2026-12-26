@@ -360,6 +360,70 @@ pub(super) fn commit_direct<S: Send + 'static, A: Send + 'static>(
     )
 }
 
+/// Runs the post-reconciliation roster only when this Store has mounts.
+fn run_reactions<S: 'static, A: 'static, C: Execution<S, A>>(
+    parts: &mut TransactionParts<'_, S, A, C>,
+    transitions: &mut ScopeTransitionBatch,
+    captures: &mut super::reaction::Frame<S, Batch<S, A, C>>,
+    initial_work: &mut Vec<Batch<S, A, C>>,
+) {
+    // Freeze metadata before invoking any hook. Factories can construct owned
+    // work, but cannot discover another registration or poll it in this turn.
+    let mut initial_roster = Vec::new();
+    let mut root_initial = None;
+    // Only recipe-enabled rosters need the depth stack. The ordinary flat path
+    // keeps its existing single finite roster allocation and declaration order.
+    let mut parents = Vec::new();
+    for (index, mount) in parts.mounts.iter().enumerate() {
+        let scope = mount.reaction_entry().map(|(scope, _)| scope);
+        if scope == Some(parts.scopes.root()) {
+            root_initial = scope.map(|scope| (index, scope));
+            continue;
+        }
+        if parts.has_mount_recipes {
+            while let Some((_, entry)) = parents.pop_if(|(depth, _)| *depth >= mount.depth()) {
+                initial_roster.push(entry);
+            }
+        }
+        if let Some(scope) = scope {
+            let entry = (index, scope);
+            if parts.has_mount_recipes {
+                parents.push((mount.depth(), entry));
+            } else {
+                initial_roster.push(entry);
+            }
+        }
+    }
+    initial_roster.extend(parents.into_iter().rev().map(|(_, entry)| entry));
+    // The root is the actual enclosing scope, not a depth-zero sibling whose
+    // physical registration position could run it before a mounted subtree.
+    initial_roster.extend(root_initial);
+    for (index, scope) in initial_roster {
+        // The frozen roster cannot change through dependency-only factories
+        // while this turn owns State/scopes. Root closure can still happen in a
+        // callback (or on another thread), and must prevent the next entry.
+        if !parts.scopes.installation_is_live() {
+            break;
+        }
+        let context = ReduceContext::new(parts.dependencies, parts.now, parts.scopes, transitions)
+            .with_issue_reporter(parts.issues.clone())
+            .in_scope(scope);
+        #[cfg(feature = "diagnostics")]
+        let context =
+            context.with_lifecycle_diagnostics(parts.lifecycle_sink.as_deref_mut().map(|sink| {
+                crate::diagnostics::LifecycleCall::new(
+                    C::lifecycle_sink(sink),
+                    *parts.commit_version,
+                )
+            }));
+        parts.mounts[index]
+            .reaction_entry()
+            .expect("frozen reaction entry remains selected")
+            .1
+            .run(parts.state, scope, context, captures, initial_work);
+    }
+}
+
 /// Both reply paths share every check and publish at the same commit boundary.
 #[expect(
     clippy::too_many_lines,
@@ -699,74 +763,16 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
         parts
             .mounted
             .retain(|node| parts.scopes.is_current(node.scope()));
+        parts.observations.close_scopes(&transitions);
     }
-    parts.observations.close_scopes(&transitions);
-    // Freeze metadata before invoking any hook. Factories can construct owned
-    // work, but cannot discover another registration or poll it in this turn.
-    let mut initial_roster = Vec::new();
-    let mut root_initial = None;
-    // Only recipe-enabled rosters need the depth stack. The ordinary flat path
-    // keeps its existing single finite roster allocation and declaration order.
-    let mut parents = Vec::new();
-    for (index, mount) in parts.mounts.iter().enumerate() {
-        let scope = mount.reaction_entry().map(|(scope, _)| scope);
-        if scope == Some(parts.scopes.root()) {
-            root_initial = scope.map(|scope| (index, scope));
-            continue;
-        }
-        if parts.has_mount_recipes {
-            while let Some((_, entry)) = parents.pop_if(|(depth, _)| *depth >= mount.depth()) {
-                initial_roster.push(entry);
-            }
-        }
-        if let Some(scope) = scope {
-            let entry = (index, scope);
-            if parts.has_mount_recipes {
-                parents.push((mount.depth(), entry));
-            } else {
-                initial_roster.push(entry);
-            }
-        }
-    }
-    initial_roster.extend(parents.into_iter().rev().map(|(_, entry)| entry));
-    // The root is the actual enclosing scope, not a depth-zero sibling whose
-    // physical registration position could run it before a mounted subtree.
-    initial_roster.extend(root_initial);
     let mut initial_work = Vec::new();
-    for (index, scope) in initial_roster {
-        // The frozen roster cannot change through dependency-only factories
-        // while this turn owns State/scopes. Root closure can still happen in a
-        // callback (or on another thread), and must prevent the next entry.
-        if !parts.scopes.installation_is_live() {
-            break;
-        }
-        let context = ReduceContext::new(
-            parts.dependencies,
-            parts.now,
-            parts.scopes,
+    if !parts.mounts.is_empty() {
+        run_reactions(
+            &mut parts,
             &mut transitions,
-        )
-        .with_issue_reporter(parts.issues.clone())
-        .in_scope(scope);
-        #[cfg(feature = "diagnostics")]
-        let context =
-            context.with_lifecycle_diagnostics(parts.lifecycle_sink.as_deref_mut().map(|sink| {
-                crate::diagnostics::LifecycleCall::new(
-                    C::lifecycle_sink(sink),
-                    *parts.commit_version,
-                )
-            }));
-        parts.mounts[index]
-            .reaction_entry()
-            .expect("frozen reaction entry remains selected")
-            .1
-            .run(
-                parts.state,
-                scope,
-                context,
-                &mut captures,
-                &mut initial_work,
-            );
+            &mut captures,
+            &mut initial_work,
+        );
     }
     // Unmatched old values can themselves close the root during destruction.
     // Drain them outside guards BEFORE deciding whether returned work is live.

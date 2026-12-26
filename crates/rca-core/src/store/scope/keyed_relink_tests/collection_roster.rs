@@ -303,7 +303,7 @@ fn two_collections_optional_and_unselected_slots_follow_one_actual_parent_projec
         "one newly constructed Feature, retained caches not rebuilt"
     );
     assert!(transitions.contains(b3));
-    assert_eq!(transitions.membership.as_ref().unwrap().len(), 1);
+    assert!(transitions.departed.as_ref().unwrap().rest.is_empty());
     #[cfg(feature = "diagnostics")]
     assert!(transitions.iter().eq([b3]));
     for (token, node, authority) in identities {

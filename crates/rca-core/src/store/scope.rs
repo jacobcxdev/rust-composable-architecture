@@ -11,7 +11,7 @@
 //! panics propagate to the enclosing Store operation; this registry does not
 //! offer recovery after partial retirement.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -48,22 +48,16 @@ pub(crate) enum ScopeIdentity<Value = ()> {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct IdentityFingerprint(u64);
 
-impl<Value: 'static> ScopeIdentity<Value> {
-    /// Combines identity kind, concrete type and cached user hash for lookup.
+impl<Value> ScopeIdentity<Value> {
+    /// Reuses the cached hash within this declaration. A hit must still match
+    /// the identity kind, concrete type, and value, even for a zero hash.
     fn fingerprint(&self) -> IdentityFingerprint {
-        let mut hasher = DefaultHasher::new();
         match self {
-            Self::Unit => {
-                // Kind bytes keep unit and value identities in separate hash domains.
-                0_u8.hash(&mut hasher);
-            }
+            Self::Unit => IdentityFingerprint(0),
             Self::Value { value_hash, .. } | Self::Shared { value_hash, .. } => {
-                1_u8.hash(&mut hasher);
-                TypeId::of::<Value>().hash(&mut hasher);
-                value_hash.hash(&mut hasher);
+                IdentityFingerprint(*value_hash)
             }
         }
-        IdentityFingerprint(hasher.finish())
     }
 }
 
@@ -119,6 +113,14 @@ pub(crate) enum OwnedScopeIdentity {
 }
 
 impl OwnedScopeIdentity {
+    /// Recovers the lookup key without hashing the user value during retirement.
+    fn fingerprint(&self) -> IdentityFingerprint {
+        match self {
+            Self::Unit => IdentityFingerprint(0),
+            Self::Value { value_hash, .. } => IdentityFingerprint(*value_hash),
+        }
+    }
+
     /// Compares a lookup value without allocating another erased owner.
     fn matches<Value>(&self, identity: &ScopeIdentity<Value>) -> bool
     where
@@ -248,14 +250,12 @@ struct MountSite {
 struct MountRecord {
     /// Retains the declaration identity until this mount is unlinked.
     node: ScopeNodeId,
-    /// Locates the chain without hashing the user value during retirement.
-    fingerprint: IdentityFingerprint,
-    /// Identifies the preceding collision, or the root sentinel for the head.
-    previous_collision: ScopeToken,
-    /// Identifies the following collision, or the root sentinel for the tail.
-    next_collision: ScopeToken,
     /// Retains the user value for exact equality after fingerprint matches.
     identity: OwnedScopeIdentity,
+    /// Links the previous collision or the root sentinel.
+    previous_collision: ScopeToken,
+    /// Links the next collision or the root sentinel.
+    next_collision: ScopeToken,
 }
 
 /// Anchors a circular sibling ring in its current retirement order.
@@ -287,57 +287,64 @@ struct ScopeRecord {
 }
 
 /// Deduplicates departed tokens and preserves their order for diagnostics.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct ScopeTransitionBatch {
-    /// Records first-seen order for lifecycle reports.
-    #[cfg(feature = "diagnostics")]
-    invalidated: Vec<ScopeToken>,
-    /// Creates randomised membership storage only after an actual departure.
-    membership: Option<HashSet<ScopeToken>>,
+    /// Most actions retire no children. Initialise the batch on the first departure.
+    departed: Option<DepartedScopes>,
 }
 
-impl Default for ScopeTransitionBatch {
-    /// Starts a transaction without membership hashing or allocation.
-    #[inline]
-    fn default() -> Self {
-        Self {
-            #[cfg(feature = "diagnostics")]
-            invalidated: Vec::new(),
-            membership: None,
-        }
-    }
+/// Keeps one departure inline, with no allocation for a single child.
+#[derive(Debug)]
+struct DepartedScopes {
+    /// Identifies the first departed scope.
+    first: ScopeToken,
+    /// Only the Store assigns these numbers. Use the same hasher as its scope table.
+    rest: HashSet<ScopeToken, std::hash::BuildHasherDefault<crate::id_map::IdHasher>>,
+    /// Records the first-seen order after the first departure.
+    #[cfg(feature = "diagnostics")]
+    ordered_rest: Vec<ScopeToken>,
 }
 
 impl ScopeTransitionBatch {
     /// Appends each newly departed incarnation once, in the supplied order.
     pub(crate) fn extend(&mut self, tokens: impl IntoIterator<Item = ScopeToken>) {
         for token in tokens {
-            let membership = self.membership.get_or_insert_with(HashSet::new);
+            let departed = self.departed.get_or_insert_with(|| DepartedScopes {
+                first: token,
+                rest: HashSet::default(),
+                #[cfg(feature = "diagnostics")]
+                ordered_rest: Vec::new(),
+            });
+            if departed.first == token {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
-            if membership.insert(token) {
-                self.invalidated.push(token);
+            if departed.rest.insert(token) {
+                departed.ordered_rest.push(token);
             }
             #[cfg(not(feature = "diagnostics"))]
-            membership.insert(token);
+            departed.rest.insert(token);
         }
     }
 
     /// Checks whether this transaction already recorded the departed incarnation.
     pub(crate) fn contains(&self, token: ScopeToken) -> bool {
-        self.membership
+        self.departed
             .as_ref()
-            .is_some_and(|membership| membership.contains(&token))
+            .is_some_and(|scopes| scopes.first == token || scopes.rest.contains(&token))
     }
 
     /// Reports whether reconciliation has any structural departures to process.
     pub(crate) fn is_empty(&self) -> bool {
-        self.membership.as_ref().is_none_or(HashSet::is_empty)
+        self.departed.is_none()
     }
 
     /// Visits each departure once in the order first recorded.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn iter(&self) -> impl Iterator<Item = ScopeToken> + '_ {
-        self.invalidated.iter().copied()
+        self.departed.iter().flat_map(|scopes| {
+            std::iter::once(scopes.first).chain(scopes.ordered_rest.iter().copied())
+        })
     }
 }
 
@@ -761,7 +768,18 @@ impl<Selector: ?Sized> HandleRegistryCore<Selector> {
     ///
     /// Surviving signals remain owned during selection. Expiry is published before
     /// selector captures are dropped; selector and destructor panics propagate.
+    #[inline]
     pub(crate) fn refresh<State>(&mut self, state: &State)
+    where
+        Selector: HandleSelector<State>,
+    {
+        if !self.registrations.is_empty() {
+            self.refresh_registered(state);
+        }
+    }
+
+    /// Validates registered handles without adding selector work to empty registries.
+    fn refresh_registered<State>(&mut self, state: &State)
     where
         Selector: HandleSelector<State>,
     {
@@ -1340,10 +1358,9 @@ impl ScopeRegistry {
                 next_sibling: self.root,
                 mount: MountRecord {
                     node: site.node.clone(),
-                    fingerprint,
+                    identity,
                     previous_collision: self.root,
                     next_collision: collision_head,
-                    identity,
                 },
             },
         );
@@ -1372,17 +1389,29 @@ impl ScopeRegistry {
     /// A previously retired token is a no-op. The permanent root cannot leave.
     /// Cache and identity destructors run during retirement and can propagate panics.
     pub(crate) fn leave(&mut self, token: ScopeToken) -> Vec<ScopeToken> {
+        let Some(mut retired) = self.retire(token) else {
+            return Vec::new();
+        };
+        retired.push(token);
+        retired
+    }
+
+    /// Retires the entire subtree. Returns its descendants in retirement order,
+    /// or `None` if the scope had already left. The caller knows the last token,
+    /// so retiring a leaf needs no temporary allocation.
+    pub(crate) fn retire(&mut self, token: ScopeToken) -> Option<Vec<ScopeToken>> {
         assert_ne!(token, self.root, "the root scope cannot leave");
         if !self.is_current(token) {
-            return Vec::new();
+            return None;
         }
 
-        let mut invalidated = Vec::new();
-        self.invalidate_subtree(token, &mut invalidated);
-        invalidated
+        let mut descendants = Vec::new();
+        self.invalidate_subtree(token, &mut descendants);
+        Some(descendants)
     }
 
     /// Checks structural membership, independently of Store readiness and root closure.
+    #[inline]
     pub(crate) fn is_current(&self, token: ScopeToken) -> bool {
         token == self.root || self.records.contains_key(&token)
     }
@@ -1446,10 +1475,10 @@ impl ScopeRegistry {
     /// Checks that structural removal already revoked output authority before cancellation.
     pub(crate) fn invalidate_outputs(&self, transitions: &ScopeTransitionBatch) {
         debug_assert!(
-            transitions
-                .membership
-                .as_ref()
-                .is_none_or(|tokens| tokens.iter().all(|token| !self.is_current(*token))),
+            transitions.departed.as_ref().is_none_or(|scopes| {
+                !self.is_current(scopes.first)
+                    && scopes.rest.iter().all(|token| !self.is_current(*token))
+            }),
             "departed scopes must reject outputs before resource cancellation"
         );
     }
@@ -1481,11 +1510,10 @@ impl ScopeRegistry {
             let next_sibling = record.next_sibling;
             self.unlink_child(cursor, &record);
             self.unlink_mount(parent, cursor, record.mount);
-            invalidated.push(cursor);
-
             if cursor == token {
                 break;
             }
+            invalidated.push(cursor);
             cursor = if has_next_sibling {
                 next_sibling
             } else {
@@ -1590,11 +1618,11 @@ impl ScopeRegistry {
     fn unlink_mount(&mut self, parent: ScopeToken, token: ScopeToken, mount: MountRecord) {
         let MountRecord {
             node,
-            fingerprint,
+            identity,
             previous_collision,
             next_collision,
-            identity,
         } = mount;
+        let fingerprint = identity.fingerprint();
         drop(identity);
         let site = MountSite { parent, node };
         if previous_collision == self.root {
@@ -2230,6 +2258,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_hash_keeps_unit_and_typed_mounts_distinct_after_retirement() {
+        let (_lifecycle, mut registry) = ScopeRegistry::for_test();
+        let root = registry.root();
+        let node = ScopeNodeId::new();
+        // Force the same cached hash without relying on a particular hasher.
+        let byte = || ScopeIdentity::Value { value_hash: 0, value: 7_u8 };
+        let word = || ScopeIdentity::Shared { value_hash: 0, value: Arc::new(7_u16) };
+
+        let unit = registry.mount(root, node.clone(), ScopeIdentity::unit());
+        let first = registry.mount(root, node.clone(), byte());
+        let second = registry.mount(root, node.clone(), word());
+        assert_ne!(unit, first);
+        assert_ne!(unit, second);
+        assert_ne!(first, second);
+
+        assert_eq!(registry.leave(first), [first]);
+        assert_eq!(registry.mount(root, node.clone(), word()), second);
+        assert_eq!(registry.leave(second), [second]);
+        assert_eq!(registry.mount(root, node.clone(), ScopeIdentity::unit()), unit);
+        let replacement = registry.mount(root, node.clone(), byte());
+        assert_ne!(replacement, first);
+        assert_eq!(registry.leave(unit), [unit]);
+        assert_eq!(registry.mount(root, node, byte()), replacement);
+        assert_eq!(registry.leave(replacement), [replacement]);
+        assert!(registry.active_mounts.is_empty());
+    }
+
+    #[test]
     fn collision_chain_middle_removal_preserves_other_mounts() {
         let (_registry_lifecycle, mut registry) = ScopeRegistry::for_test();
         let root = registry.root();
@@ -2493,12 +2549,20 @@ mod tests {
         transitions.extend(std::iter::empty());
         assert!(transitions.is_empty());
         assert!(!transitions.contains(root));
+        #[cfg(feature = "diagnostics")]
+        assert!(transitions.iter().next().is_none());
+        transitions.extend([child, child]);
+        assert_eq!(transitions.departed.as_ref().unwrap().first, child);
+        assert!(transitions.departed.as_ref().unwrap().rest.is_empty());
+        assert!(transitions.contains(child));
+        assert!(!transitions.contains(parent));
+        registry.invalidate_outputs(&transitions);
         transitions.extend(departed);
         transitions.extend([parent, sibling, child, sibling, parent]);
 
         #[cfg(feature = "diagnostics")]
         assert!(transitions.iter().eq([child, parent, sibling]));
-        assert_eq!(transitions.membership.as_ref().unwrap().len(), 3);
+        assert_eq!(transitions.departed.as_ref().unwrap().rest.len(), 2);
         for token in [child, parent, sibling] {
             assert!(transitions.contains(token));
         }
@@ -2836,9 +2900,12 @@ mod tests {
         );
 
         context.leave(parent);
+        context.leave(parent);
         drop(context);
         let transitions = context_transitions;
 
+        #[cfg(feature = "diagnostics")]
+        assert!(transitions.iter().eq([child, parent]));
         assert!(transitions.contains(parent));
         assert!(transitions.contains(child));
         assert!(!transitions.contains(sibling));
@@ -2876,17 +2943,30 @@ mod allocation_tests {
         let (_lifecycle, mut scopes) = ScopeRegistry::for_test();
         let root = scopes.root();
         let token = scopes.mount(root, ScopeNodeId::new(), ScopeIdentity::unit());
-        let departed = scopes.leave(token);
+        let sibling = scopes.mount(root, ScopeNodeId::new(), ScopeIdentity::unit());
+        let mut dependencies = crate::DependencyValues::new();
         let mut transitions = super::ScopeTransitionBatch::default();
+        let mut context = crate::ReduceContext::new(
+            &mut dependencies,
+            crate::MonotonicInstant::ZERO,
+            &mut scopes,
+            &mut transitions,
+        );
         let profiler = dhat::Profiler::builder().testing().build();
         let before = dhat::HeapStats::get();
-        transitions.extend(departed);
+        context.leave(token);
+        context.leave(token);
+        let single = dhat::HeapStats::get();
+        context.leave(sibling);
         let after = dhat::HeapStats::get();
         drop(profiler);
+        drop(context);
 
         assert!(transitions.contains(token));
+        assert!(transitions.contains(sibling));
         assert!(!transitions.contains(root));
-        assert_eq!(after.total_blocks - before.total_blocks, 1);
+        assert_eq!(single.total_blocks - before.total_blocks, 0);
+        assert_eq!(after.total_blocks - single.total_blocks, 1);
     }
 
     /// Selects the existing exported harness case, not this helper's module path.

@@ -399,11 +399,18 @@ impl<Id, State> KeyedState<Id, State> {
         if from == to {
             return;
         }
-        let revision = self.lineage().allocate_revision();
+        self.record_reorder(self.structure.revision);
         self.entries.move_index(from, to);
+    }
+
+    /// Changes observation order without retiring any insertion. A snapshot
+    /// can skip reconciliation only if it saw the exact previous revision.
+    /// Keep the original revision across swaps in one operation, including
+    /// when a user callback later fails and leaves a partial permutation.
+    fn record_reorder(&mut self, from: u64) {
         self.structure = Structure {
-            revision,
-            edit: Edit::Reorder(self.structure.revision),
+            revision: self.lineage().allocate_revision(),
+            edit: Edit::Reorder(from),
         };
     }
 
@@ -1327,6 +1334,12 @@ fn reconcile_keyed_entries<Id: Eq + Hash + Clone + Send + Sync + 'static, ChildS
     entry_node: &ScopeNodeId,
 ) {
     let epoch = snapshot.epoch;
+    if snapshot.entries.capacity() == 0 && states.len() > 3 {
+        // The first IndexMap allocation already fits three rows. For larger
+        // cold scans, size the dense rows once, without hash table slack.
+        // After a clear, keep normal growth for successively larger refills.
+        snapshot.entries.reserve_exact(states.len());
+    }
     context.with_scope(structural_token, |context| {
         for (id, stamp) in states.entry_stamps() {
             reconcile_entry(id, stamp, context, snapshot, entry_node);
@@ -2946,6 +2959,46 @@ mod tests {
         let mut replacement = original.clone();
         *replacement.get_mut(&7).unwrap() = 20;
         assert_projection_lifetime(original, replacement, true);
+    }
+
+    #[test]
+    fn reorders_keep_tokens_but_cannot_hide_an_unobserved_replacement() {
+        let mut rows = KeyedState::from_iter([(1_u8, ()), (2, ()), (3, ())]);
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies, MonotonicInstant::ZERO, &mut scopes, &mut transitions,
+        );
+        let tokens = |snapshot: &KeyedSnapshot<u8>| {
+            [1, 2, 3].map(|id| snapshot.active(&id).unwrap().1)
+        };
+        let (_, original) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+
+        rows.reverse();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        rows.try_swap_indices(0, 1).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        rows.try_sort_by(|a, (), b, ()| Ok::<_, ()>(a.cmp(b))).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        rows.try_partition(|id, ()| Ok::<_, ()>(*id != 1)).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        let mut words = [0, 0].into_iter();
+        rows.shuffle_with(|| words.next().unwrap());
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        assert_eq!(lifecycle.full_reconciliations(), 1);
+
+        rows.remove(&2).unwrap();
+        rows.insert(2, ());
+        rows.reverse();
+        let (_, [first, replacement, last]) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+        assert_eq!(lifecycle.full_reconciliations(), 2);
+        assert_eq!([first, last], [original[0], original[2]]);
+        assert_ne!(replacement, original[1]);
+        drop(context);
+        assert!(!scopes.is_current(original[1]));
+        assert!(scopes.is_current(replacement));
     }
 
     #[test]

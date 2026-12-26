@@ -336,7 +336,7 @@ impl<Id, State> KeyedState<Id, State> {
     /// Panics if private revision allocation overflows.
     pub fn reverse(&mut self) {
         if self.len() > 1 {
-            self.structure = Structure::scan(self.lineage().allocate_revision());
+            self.record_reorder(self.structure.revision);
             self.entries.reverse();
         }
     }
@@ -353,7 +353,7 @@ impl<Id, State> KeyedState<Id, State> {
             return Err(KeyedPositionError::new());
         }
         if a != b {
-            self.structure = Structure::scan(self.lineage().allocate_revision());
+            self.record_reorder(self.structure.revision);
             self.entries.swap_indices(a, b);
         }
         Ok(())
@@ -418,7 +418,7 @@ impl<Id, State> KeyedState<Id, State> {
             while scratch[source] != source {
                 let target = scratch[source];
                 if !changed {
-                    self.structure = Structure::scan(self.lineage().allocate_revision());
+                    self.record_reorder(self.structure.revision);
                     changed = true;
                 }
                 self.entries.swap_indices(source, target);
@@ -439,12 +439,13 @@ impl<Id, State> KeyedState<Id, State> {
         &mut self,
         mut selected: impl FnMut(&Id, &State) -> Result<bool, E>,
     ) -> Result<usize, E> {
+        let from = self.structure.revision;
         let mut boundary = 0;
         for index in 0..self.len() {
             let (id, state) = self.get_index(index).expect("iteration index exists");
             if selected(id, state)? {
                 if boundary != index {
-                    self.structure = Structure::scan(self.lineage().allocate_revision());
+                    self.record_reorder(from);
                     self.entries.swap_indices(boundary, index);
                 }
                 boundary += 1;
@@ -489,11 +490,12 @@ impl<Id, State> KeyedState<Id, State> {
     /// # Panics
     /// Panics if the source panics or private revision allocation overflows.
     pub fn shuffle_with(&mut self, mut random_word: impl FnMut() -> u64) {
+        let from = self.structure.revision;
         for last in (1..self.len()).rev() {
             let selected = usize::try_from(u128::from(random_word()) % (last as u128 + 1))
                 .expect("selected index fits usize");
             if selected != last {
-                self.structure = Structure::scan(self.lineage().allocate_revision());
+                self.record_reorder(from);
                 self.entries.swap_indices(selected, last);
             }
         }

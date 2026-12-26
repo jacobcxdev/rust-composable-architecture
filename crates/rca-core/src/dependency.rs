@@ -467,10 +467,13 @@ impl<'a> ReduceContext<'a> {
 
     /// Retires a scope subtree and records transitions before lifecycle notifications.
     pub(crate) fn leave(&mut self, token: ScopeToken) {
-        let retired = self.scopes.leave(token);
+        let Some(descendants) = self.scopes.retire(token) else {
+            return;
+        };
+        let retired = descendants.iter().copied().chain(std::iter::once(token));
         #[cfg(feature = "diagnostics")]
         {
-            self.transitions.extend(retired.iter().copied());
+            self.transitions.extend(retired.clone());
             if let Some(call) = self.lifecycle.as_mut() {
                 for token in retired {
                     call.emit(crate::diagnostics::LifecycleKind::Retired {
