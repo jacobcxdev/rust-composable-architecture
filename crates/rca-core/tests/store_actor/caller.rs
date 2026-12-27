@@ -97,6 +97,55 @@ fn delayed_reply_can_borrow_only_an_idle_caller_turn() {
     }
 }
 
+/// A sender can keep the old delay's capture alive beyond its final poll.
+#[test]
+fn a_replacement_does_not_reauthorise_an_escaped_sender() {
+    let runtime = ManualRuntime::new();
+    let (export, receive) = std::sync::mpsc::channel();
+    let key = rca_core::CancellationKey::new("search");
+    let feature = Reduce::new(move |state: &mut u64, action: &u64, _| match action {
+        0 => {
+            let export = export.clone();
+            Effect::run(move |sender| async move {
+                export.send(sender).unwrap();
+            })
+            .delay(Duration::from_millis(300))
+            .cancellable_in_flight_with(&key)
+        }
+        1 => Effect::future(async { Some(7) })
+            .delay(Duration::from_millis(300))
+            .cancellable_in_flight_with(&key),
+        value => {
+            *state = *value;
+            Effect::none()
+        }
+    });
+    let caller = Store::builder(0, feature, runtime.runtime())
+        .build_for_caller()
+        .unwrap();
+    let mut host = runtime.take_only_queued_task();
+    let notified = Arc::new(Notified::default());
+    poll_host(&mut host, &notified);
+
+    let first = caller.send(0).now_or_never().unwrap().unwrap();
+    poll_host(&mut host, &notified);
+    poll_host(&mut host, &notified);
+    runtime.take_only_queued_task().now_or_never().unwrap();
+    let retired = receive.try_recv().unwrap();
+    poll_host(&mut host, &notified);
+    first.finish().now_or_never().unwrap();
+
+    let next = caller.send(1).now_or_never().unwrap().unwrap();
+    assert!(retired.send(99).now_or_never().unwrap().is_err());
+    poll_host(&mut host, &notified);
+    poll_host(&mut host, &notified);
+    runtime.take_only_queued_task().now_or_never().unwrap();
+    poll_host(&mut host, &notified);
+    next.finish().now_or_never().unwrap();
+    assert!(retired.send(100).now_or_never().unwrap().is_err());
+    assert_eq!(caller.read(|s| *s).now_or_never().unwrap().unwrap(), 7);
+}
+
 #[test]
 fn named_reply_waits_for_the_owner_and_keeps_its_operation_live() {
     let runtime = ManualRuntime::new();

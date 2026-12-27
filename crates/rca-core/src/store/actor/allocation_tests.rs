@@ -432,9 +432,15 @@ fn assert_sequence_storage_budget() {
             &mut launches,
         );
         let retained = dhat::HeapStats::get();
-        assert_eq!(actor.sequences.len(), 1);
+        assert_eq!(actor.task_groups.retained().count(), 1);
         assert_eq!(
-            actor.sequences.values().next().unwrap().generations.len(),
+            actor
+                .task_groups
+                .retained()
+                .next()
+                .unwrap()
+                .generations
+                .len(),
             depth as usize,
         );
         drop(launches);

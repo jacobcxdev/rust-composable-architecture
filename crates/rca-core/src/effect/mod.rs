@@ -216,6 +216,15 @@ pub(crate) enum Program<Action, C: leaves::EffectLeaves<Action> = leaves::Shared
         /// Invoked only for due ticks, never during construction or Debug formatting.
         make_action: C::Interval,
     },
+    /// Replaces a short, unscoped delay. Drop the future before its key.
+    ReplacingFuture {
+        /// Defer the very same owned future until after the wait.
+        future: C::Future,
+        /// Exact delay in nanoseconds, stored beside the variant tag.
+        nanos: u32,
+        /// The actor supplies the scope at registration.
+        identity: UnscopedCancellationIdentity,
+    },
     /// Registers a typed cancellation generation around its nested program.
     Cancellable {
         /// Keeps its existing structural scope and all unexecuted payloads.
@@ -567,14 +576,7 @@ impl<Action> Effect<Action> {
     where
         ID: Hash + Eq + Send + Sync + 'static,
     {
-        Self {
-            program: Program::Cancellable {
-                effect: Box::new(self),
-                identity: UnscopedCancellationIdentity::new(id),
-                cancel_in_flight: true,
-            },
-            scope: None,
-        }
+        UnscopedCancellationIdentity::new(id).wrap::<Action, leaves::SharedEffects>(self, true)
     }
 }
 
@@ -608,7 +610,8 @@ impl<Action> fmt::Debug for Effect<Action> {
                 OneShotDeadline::At(_) => "Effect::SendAt",
             }),
             Program::Interval { .. } => f.write_str("Effect::Interval"),
-            Program::Cancellable {
+            Program::ReplacingFuture { .. }
+            | Program::Cancellable {
                 cancel_in_flight: true,
                 ..
             } => f.write_str("Effect::CancellableInFlight"),
@@ -637,16 +640,20 @@ mod allocation_tests {
         let token = ScopeRegistry::for_test().1.root();
         let send = Effect::send(1_u8);
         let run = Effect::<u8>::run(|_| std::future::pending());
+        let key = crate::CancellationKey::new(0_u8);
+        let delayed = Effect::future(std::future::ready(Some(1_u8)))
+            .delay(std::time::Duration::from_millis(300));
         let profiler = dhat::Profiler::builder().testing().build();
         let before = dhat::HeapStats::get();
 
         let send = black_box(send.in_scope(token));
         let run = black_box(run.in_scope(token));
+        let replace = black_box(delayed.cancellable_in_flight_with(&key).in_scope(token));
 
         let after = dhat::HeapStats::get();
         assert_eq!(after.total_blocks, before.total_blocks);
         assert_eq!(after.total_bytes, before.total_bytes);
-        drop((send, run));
+        drop((send, run, replace));
         drop(profiler);
     }
 }
@@ -709,6 +716,13 @@ mod tests {
                 "Effect::Concatenate(2)",
                 1,
             ),
+            (
+                Effect::future(std::future::ready(Some(payload())))
+                    .delay(Duration::from_millis(300))
+                    .cancellable_in_flight("private-key"),
+                "Effect::CancellableInFlight",
+                1,
+            ),
             (Effect::cancel("private-key"), "Effect::Cancel", 0),
             (
                 Effect::send(payload()).without_inherited_cancellation(),
@@ -752,7 +766,7 @@ mod tests {
             disposed += owned;
             assert_eq!(drops.load(Ordering::Relaxed), disposed);
         }
-        assert_eq!(disposed, 12);
+        assert_eq!(disposed, 13);
     }
 
     #[test]

@@ -1842,6 +1842,58 @@ fn delayed_send_completes_before_concatenate_suffix_starts() {
     runtime.join_all();
 }
 
+/// When a second delay arrives, either delay can still deliver its own reply.
+#[test]
+fn cancelling_one_of_two_delayed_futures_preserves_the_other_reply() {
+    enum Action {
+        Start(usize),
+        Cancel(usize),
+        Reply(usize),
+    }
+
+    for cancelled in [0, 1] {
+        let runtime = VirtualRuntime::new();
+        let delay = Duration::from_millis(300);
+        let reducer =
+            rca_core::Reduce::new(
+                move |replies: &mut Vec<usize>, action: &Action, _| match *action {
+                    Action::Start(id) => Effect::future(async move { Some(Action::Reply(id)) })
+                        .delay(delay)
+                        .cancellable_in_flight(id),
+                    Action::Cancel(id) => Effect::cancel(id),
+                    Action::Reply(id) => {
+                        replies.push(id);
+                        Effect::none()
+                    }
+                },
+            );
+        let store = Store::new(Vec::new(), reducer, runtime.runtime());
+
+        futures_executor::block_on(async {
+            let tasks = [
+                store.send(Action::Start(0)).await.unwrap(),
+                store.send(Action::Start(1)).await.unwrap(),
+            ];
+            store
+                .send(Action::Cancel(cancelled))
+                .await
+                .unwrap()
+                .finish()
+                .await;
+            tasks[cancelled].finish().await;
+            let remaining = 1 - cancelled;
+            assert!(!tasks[remaining].is_finished());
+            assert!(store.read(Vec::is_empty).await.unwrap());
+
+            runtime.advance_to(MonotonicInstant::from_elapsed(delay));
+            tasks[remaining].finish().await;
+            assert_eq!(store.read(Clone::clone).await.unwrap(), [remaining]);
+            store.shutdown().await.unwrap();
+        });
+        runtime.join_all();
+    }
+}
+
 /// Cancellation unregisters a far-future wait without advancing the clock.
 #[test]
 fn cancelling_far_future_timer_reclaims_sleep_promptly() {

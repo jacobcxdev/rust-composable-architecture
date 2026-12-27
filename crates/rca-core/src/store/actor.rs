@@ -10,7 +10,6 @@
 //! Unwinding instead drops pending commands through their failure guards. A second
 //! panic from a destructor or waker during unwinding follows Rust's abort behaviour.
 
-use crate::id_map::IdMap;
 use crate::store::mailbox;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -35,7 +34,7 @@ use super::mounted::RoutedTimer as _;
 use super::observation::ObservationRegistryCore;
 use super::read::{CheckedReadCommand as _, ReadCommand as _};
 use super::scope::{HandleRegistryCore, ScopeRegistry, ScopeToken};
-use super::transaction::{Continuation, Mutation, Turn};
+use super::transaction::{Continuations, Mutation, Turn};
 use super::{CloseState, Lifecycle};
 #[cfg(test)]
 use crate::ReduceContext;
@@ -308,9 +307,7 @@ pub(crate) struct Actor<State, Action, C: Carriers<State, Action> = Shared> {
     /// Monotonic version published by committed state transactions.
     commit_version: u64,
     /// Reverse index from an unfinished task to the sequence segment awaiting it.
-    task_groups: IdMap<Continuation<Action, C::Effects>>,
-    /// Suspended effect sequences and the work they retain until continuation.
-    sequences: IdMap<Sequence<super::mounted::DeferredQueue<State, Action, C>>>,
+    task_groups: Continuations<Action, C::Effects, super::mounted::DeferredQueue<State, Action, C>>,
     /// Next checked sequence identity; identities are not reused.
     next_sequence_id: SequenceId,
     /// Actor-owned deadlines and their unexecuted actions or routed callbacks.
@@ -431,8 +428,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             control,
             control_epoch: 0,
             commit_version: 0,
-            task_groups: IdMap::default(),
-            sequences: IdMap::default(),
+            task_groups: Continuations::default(),
             next_sequence_id: 0,
             timers: TimerQueue::new(),
             due_timers: VecDeque::new(),
@@ -1495,7 +1491,6 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             control: &self.control,
             commit_version: &mut self.commit_version,
             task_groups: &mut self.task_groups,
-            sequences: &mut self.sequences,
             next_sequence_id: &mut self.next_sequence_id,
             timers: &mut self.timers,
             observations: &mut self.observations,
@@ -3139,7 +3134,7 @@ ordinary_test_items! {
             assert!(!task.is_cancelled());
             assert!(actor.timers.is_empty());
             assert!(actor.task_groups.is_empty());
-            assert!(actor.sequences.is_empty());
+            assert!(actor.task_groups.retained().next().is_none());
             assert!(actor.registry.process_control().terminal.is_empty());
             drop(task);
             drop(lineage);
@@ -3313,7 +3308,7 @@ ordinary_test_items! {
             assert!(task.is_cancelled());
             assert!(actor.timers.is_empty());
             assert!(actor.task_groups.is_empty());
-            assert!(actor.sequences.is_empty());
+            assert!(actor.task_groups.retained().next().is_none());
             assert!(actor.registry.process_control().terminal.is_empty());
         }
 
@@ -3350,7 +3345,7 @@ ordinary_test_items! {
             assert!(task.is_cancelled());
             assert!(actor.timers.is_empty());
             assert!(actor.task_groups.is_empty());
-            assert!(actor.sequences.is_empty());
+            assert!(actor.task_groups.retained().next().is_none());
             assert!(actor.registry.process_control().terminal.is_empty());
         }
 

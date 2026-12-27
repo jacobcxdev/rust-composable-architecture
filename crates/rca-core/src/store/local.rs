@@ -278,14 +278,7 @@ impl<A: 'static> Effect<A> {
     where
         ID: std::hash::Hash + Eq + Send + Sync + 'static,
     {
-        Self {
-            program: Program::Cancellable {
-                effect: Box::new(self),
-                identity: UnscopedCancellationIdentity::new(id),
-                cancel_in_flight: true,
-            },
-            scope: None,
-        }
+        UnscopedCancellationIdentity::new(id).wrap::<A, LocalEffects>(self, true)
     }
 
     /// Sends one causal action when a relative timer becomes due.

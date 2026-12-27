@@ -185,6 +185,7 @@ impl ControlWake {
     ///
     /// Equality cannot distinguish a complete wrap between observations. The actor
     /// protocol assumes fewer than 2^64 lifecycle notifications between checks.
+    #[inline]
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
@@ -445,11 +446,13 @@ impl LineageState {
     }
 
     /// Reads whether a cancellation request was accepted, independently of work completion.
+    #[inline]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 
     /// Reads permanent completion after the final registration or work hold ended.
+    #[inline]
     pub(crate) fn is_finished(&self) -> bool {
         self.terminal.load(Ordering::Acquire)
     }

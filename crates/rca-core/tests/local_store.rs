@@ -1595,6 +1595,57 @@ fn local_run_factory_panic_is_deferred_and_releases_capture_on_owner() {
     }
 }
 
+/// A fresh ID and an equal reusable key must govern the same unpolled work.
+#[test]
+fn local_replacement_releases_the_first_future_before_its_deadline() {
+    let host = Host::new();
+    let key = rca_core::CancellationKey::new(7_u8);
+    let polled = Rc::new(RefCell::new(Vec::new()));
+    let calls = Rc::clone(&polled);
+    let reducer = rca_core::local::Reduce::new(
+        move |state: &mut Vec<usize>, action: &Rc<usize>, _: &mut rca_core::ReduceContext<'_>| {
+            if **action > 2 {
+                state.push(**action);
+                return Effect::none();
+            }
+
+            let value = Rc::clone(action);
+            let calls = Rc::clone(&calls);
+            let delayed = Effect::future(async move {
+                calls.borrow_mut().push(*value);
+                Some(Rc::new(*value + 10))
+            })
+            .delay(Duration::from_millis(300));
+
+            if **action == 1 {
+                delayed.cancellable_in_flight(7_u8)
+            } else {
+                delayed.cancellable_in_flight_with(&key)
+            }
+        },
+    );
+    let store = Store::new(Vec::new(), reducer, host.runtime());
+    let input = Rc::new(1);
+    let capture = Rc::downgrade(&input);
+    let first = host.run(store.send(input)).unwrap();
+    host.advance_to(Duration::from_millis(100));
+    assert!(capture.upgrade().is_some());
+
+    let next = host.run(store.send(Rc::new(2))).unwrap();
+    host.run(first.finish());
+    assert!(capture.upgrade().is_none());
+    host.advance_to(Duration::from_millis(399));
+    assert!(!next.is_finished());
+    assert!(polled.borrow().is_empty());
+    assert!(host.run(store.read(Vec::is_empty)).unwrap());
+
+    host.advance_to(Duration::from_millis(400));
+    host.run(next.finish());
+    assert_eq!(*polled.borrow(), [2]);
+    assert_eq!(host.run(store.read(Clone::clone)).unwrap(), [12]);
+    host.run(store.shutdown()).unwrap();
+}
+
 #[test]
 fn local_positive_delay_defers_owned_operation_and_cancellation_releases_it() {
     for cancel in [false, true] {

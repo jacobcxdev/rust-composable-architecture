@@ -99,6 +99,50 @@ fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(waker))
 }
 
+/// Draining the last command must not hide a refill or reopen a closed queue.
+#[test]
+fn only_an_open_empty_mailbox_can_lend_a_turn() {
+    for close in [false, true] {
+        model(move || {
+            let (sender, receiver) = bounded(NonZeroUsize::new(2).unwrap());
+            assert!(receiver.is_idle());
+            sender.try_send(11).unwrap();
+            assert!(!receiver.is_idle());
+
+            let producer = thread::spawn(move || {
+                sender.try_send(22).unwrap();
+                if close {
+                    assert!(sender.close(|| {}));
+                }
+                sender
+            });
+
+            assert_eq!(receiver.try_recv(), Ok(11));
+            let lent = receiver.is_idle();
+            if !lent {
+                // A refill or a close means 22 must already be queued.
+                assert_eq!(receiver.try_recv(), Ok(22));
+            }
+
+            let sender = producer.join().expect("refill completes");
+            assert_eq!(receiver.is_closed(), close);
+            if lent {
+                assert!(!receiver.is_idle());
+                assert_eq!(receiver.try_recv(), Ok(22));
+            }
+            assert_eq!(receiver.is_idle(), !close);
+            let empty = if close {
+                TryRecvError::Disconnected
+            } else {
+                TryRecvError::Empty
+            };
+            assert_eq!(receiver.try_recv(), Err(empty));
+            drop(sender);
+            assert!(!receiver.is_idle());
+        });
+    }
+}
+
 /// Uses real ingress admission without a lifecycle epoch change or a lost wake.
 #[test]
 fn ingress_admission_preserves_epoch_and_wakes_registered_consumer() {
@@ -131,6 +175,7 @@ fn ingress_admission_preserves_epoch_and_wakes_registered_consumer() {
         let ready = poll(Pin::new(&mut listener), &waker).is_ready();
         if ready {
             // A ready listener must expose admission before joining the producer.
+            assert!(!receiver.is_idle());
             assert_eq!(receiver.try_recv(), Ok(22));
         }
         producer.join().expect("ingress admission completes");

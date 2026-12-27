@@ -620,58 +620,65 @@ fn delayed_leaf_drops_key_before_finish_on_cancellation_and_unwind() {
         }
     }
 
-    let mut observations = Vec::new();
-    for (transfer, panic_on_drop, panic_at) in [
-        (false, false, 0),
-        (false, true, 0),
-        (true, false, 0),
-        (true, true, 0),
-        // The first comparison detaches the timer. The next admits the leaf.
-        (true, false, 2),
-    ] {
-        let task = Arc::new(OnceLock::new());
-        let observed = Arc::new(Mutex::new(None));
-        let countdown = Arc::new(AtomicUsize::new(usize::MAX));
-        let mut key = Some(Key {
-            panic_at: Arc::clone(&countdown),
-            task: Arc::clone(&task),
-            observed: Arc::clone(&observed),
-        });
-        let mut host = Host::<(), (), Shared>::new(
-            (),
-            Box::new(crate::Reduce::new(
-                move |(): &mut (), (): &(), _: &mut ReduceContext<'_>| {
-                    let capture = Capture(panic_on_drop);
-                    crate::Effect::future(async move {
-                        drop(capture);
-                        None
-                    })
-                    .delay(std::time::Duration::from_secs(1))
-                    .cancellable(key.take().unwrap())
-                },
-            )),
-        );
-        let (_, mut reply) = host.action(());
-        task.set(reply.try_recv().unwrap().unwrap().unwrap())
-            .unwrap();
-        if transfer {
-            let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
-            host.registry
-                .complete_actor(timer.task, TaskStatus::Completed);
-            drop(timer);
-        } else {
-            task.get().unwrap().cancel();
+    for replace in [false, true] {
+        let mut observations = Vec::new();
+        for (transfer, panic_on_drop, panic_at) in [
+            (false, false, 0),
+            (false, true, 0),
+            (true, false, 0),
+            (true, true, 0),
+            // The first comparison detaches the timer. The next admits the leaf.
+            (true, false, 2),
+        ] {
+            let task = Arc::new(OnceLock::new());
+            let observed = Arc::new(Mutex::new(None));
+            let countdown = Arc::new(AtomicUsize::new(usize::MAX));
+            let mut key = Some(Key {
+                panic_at: Arc::clone(&countdown),
+                task: Arc::clone(&task),
+                observed: Arc::clone(&observed),
+            });
+            let mut host = Host::<(), (), Shared>::new(
+                (),
+                Box::new(crate::Reduce::new(
+                    move |(): &mut (), (): &(), _: &mut ReduceContext<'_>| {
+                        let capture = Capture(panic_on_drop);
+                        let effect = crate::Effect::future(async move {
+                            drop(capture);
+                            None
+                        })
+                        .delay(std::time::Duration::from_secs(1));
+                        let key = key.take().unwrap();
+                        if replace {
+                            effect.cancellable_in_flight(key)
+                        } else {
+                            effect.cancellable(key)
+                        }
+                    },
+                )),
+            );
+            let (_, mut reply) = host.action(());
+            task.set(reply.try_recv().unwrap().unwrap().unwrap())
+                .unwrap();
+            if transfer {
+                let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
+                host.registry
+                    .complete_actor(timer.task, TaskStatus::Completed);
+                drop(timer);
+            } else {
+                task.get().unwrap().cancel();
+            }
+            countdown.store(panic_at, Ordering::Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(host.collect());
+            }));
+            assert_eq!(result.is_err(), panic_on_drop || panic_at > 0);
+            drop(host);
+            observations.push(*observed.lock().unwrap());
+            assert!(task.get().unwrap().is_finished());
         }
-        countdown.store(panic_at, Ordering::Relaxed);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(host.collect());
-        }));
-        assert_eq!(result.is_err(), panic_on_drop || panic_at > 0);
-        drop(host);
-        observations.push(*observed.lock().unwrap());
-        assert!(task.get().unwrap().is_finished());
+        assert_eq!(observations, [Some(false); 5]);
     }
-    assert_eq!(observations, [Some(false); 5]);
 }
 
 /// Neither the fast path nor the fallback may discard an outer cancellation key.
@@ -914,15 +921,18 @@ fn a_stale_delay_never_starts_its_successor() {
 /// both phases of the delay, even across an empty segment.
 #[test]
 fn delayed_work_keeps_its_parent_until_the_last_harvest() {
-    for named in [false, true] {
+    for (named, replace) in [(false, false), (true, false), (true, true)] {
         let mut host = counter_host();
         let scope = host.scopes.root();
         let delay = crate::Effect::future(std::future::ready(Some(7)))
             .delay(std::time::Duration::from_secs(1));
         let effect = if named {
-            delay
-                .cancellable("request")
-                .named("batch", crate::OperationPolicy::Coexist)
+            let request = if replace {
+                delay.cancellable_in_flight("request")
+            } else {
+                delay.cancellable("request")
+            };
+            request.named("batch", crate::OperationPolicy::Coexist)
         } else {
             crate::Effect::concatenate([crate::Effect::concatenate([]), delay])
         };
@@ -957,7 +967,67 @@ fn delayed_work_keeps_its_parent_until_the_last_harvest() {
         assert!(!lineage.is_finished());
         assert!(host.collect().into_iter().next().is_none());
         assert!(lineage.is_finished());
-        assert!(host.sequences.is_empty());
+        assert!(host.task_groups.retained().next().is_none());
+    }
+}
+
+/// Optimising a replacement must not round the delay or discard either key.
+#[test]
+fn mapped_replacement_keeps_its_exact_deadline_and_outer_authority() {
+    use std::time::Duration;
+
+    let limit = u64::from(u32::MAX);
+    for nanos in [limit - 1, limit, limit + 1] {
+        let delay = Duration::from_nanos(nanos);
+        for decision in [1, 2, 3] {
+            let key = crate::CancellationKey::new("lookup");
+            let mut host = Host::<usize, usize, Shared>::new(
+                0,
+                Box::new(crate::Reduce::new(
+                    move |state: &mut usize, action: &usize, _: &mut ReduceContext<'_>| {
+                        match *action {
+                            0 => crate::Effect::future(async { Some(3_u8) })
+                                .delay(delay)
+                                .cancellable_in_flight_with(&key)
+                                .map(|value| usize::from(value) + 4)
+                                .cancellable("outer"),
+                            1 => crate::Effect::cancel("lookup"),
+                            2 => crate::Effect::cancel("outer"),
+                            value => {
+                                *state = value;
+                                crate::Effect::none()
+                            }
+                        }
+                    },
+                )),
+            );
+            let (turn, mut reply) = host.action(0);
+            let task = reply.try_recv().unwrap().unwrap().unwrap();
+            assert!(turn.launches.into_iter().next().is_none());
+            let early = MonotonicInstant::from_elapsed(Duration::from_nanos(nanos - 1));
+            assert!(host.timers.pop_due(early, 1).is_empty());
+
+            let deadline = MonotonicInstant::from_elapsed(delay);
+            let timer = host.timers.pop_due(deadline, 1).pop().unwrap();
+            host.registry
+                .complete_actor(timer.task, TaskStatus::Completed);
+            drop(timer);
+            assert!(!task.is_finished());
+
+            if decision == 3 {
+                let mut launch = host.collect().into_iter().next().unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(launch.as_mut().poll(&mut cx).is_pending());
+                drop(host.next());
+                assert!(launch.as_mut().poll(&mut cx).is_ready());
+            } else {
+                drop(host.action(decision));
+            }
+            assert!(host.collect().into_iter().next().is_none());
+            assert!(task.is_finished());
+            assert_eq!(host.state, if decision == 3 { 7 } else { 0 });
+            assert!(host.task_groups.is_empty());
+        }
     }
 }
 
@@ -986,7 +1056,10 @@ fn delayed_leaf_transfers_authority_only_after_wait_harvest() {
         let (turn, mut reply) = host.action(0);
         let task = reply.try_recv().unwrap().unwrap().unwrap();
         assert!(turn.launches.into_iter().next().is_none());
-        assert!(host.sequences.is_empty(), "no general sequence needed");
+        assert!(
+            host.task_groups.retained().next().is_none(),
+            "no general sequence needed"
+        );
         let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
         host.registry
             .complete_actor(timer.task, TaskStatus::Completed);
@@ -1046,7 +1119,7 @@ fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     lineage.finish_registration();
     let task = crate::ActionTask::live(lineage);
     assert!(launches.into_iter().next().is_none());
-    let wait = host.sequences.values().next().unwrap().wait.unwrap();
+    let wait = host.task_groups.retained().next().unwrap().wait.unwrap();
     assert!(host.registry.task_is_running(wait));
     host.parts().prune_deferred_scopes();
     assert_eq!(host.timers.len(), 1);
@@ -1063,7 +1136,7 @@ fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     host.parts().prune_deferred_scopes();
     assert!(host.collect().into_iter().next().is_none());
     assert!(task.is_finished());
-    assert!(host.sequences.is_empty());
+    assert!(host.task_groups.retained().next().is_none());
     assert!(host.task_groups.is_empty());
     assert_eq!((host.state, host.version), (0, 0));
 }
@@ -2505,7 +2578,7 @@ fn mounted_effect_with_retired_inner_scope_rejects_while_mount_authority_stays_l
     assert!(host.collect().into_iter().next().is_none());
     assert!(task.is_finished());
     assert!(host.task_groups.is_empty());
-    assert!(host.sequences.is_empty());
+    assert!(host.task_groups.retained().next().is_none());
     #[cfg(feature = "test-util")]
     assert_eq!(host.registry.live_task_ids(), [] as [u64; 0]);
 }

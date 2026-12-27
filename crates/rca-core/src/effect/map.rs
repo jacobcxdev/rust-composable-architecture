@@ -214,6 +214,15 @@ where
             period,
             make_action: map.interval(make_action),
         },
+        Program::ReplacingFuture {
+            future,
+            nanos,
+            identity,
+        } => Program::ReplacingFuture {
+            future: map.future(future),
+            nanos,
+            identity,
+        },
         Program::Cancellable {
             effect,
             identity,

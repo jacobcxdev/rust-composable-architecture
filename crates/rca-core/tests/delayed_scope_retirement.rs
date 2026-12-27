@@ -155,6 +155,65 @@ fn zero_delay_commits_in_sequence_without_admitting_a_timer() {
     assert!(host.tasks.lock().unwrap().is_empty());
 }
 
+/// Promoting a pending delay to the sequence index must keep both owners distinct.
+#[test]
+fn cancelling_a_delay_or_a_sequence_keeps_the_other_pending() {
+    for first in [0, 1] {
+        let host = Host::default();
+        let drops = Arc::new(Mutex::new([0, 0]));
+        let observed = Arc::clone(&drops);
+        let key = rca_core::CancellationKey::new(0_usize);
+        let reducer = rca_core::Reduce::new(move |(): &mut (), action: &usize, _| {
+            let capture = |slot| Capture {
+                slot,
+                drops: Arc::clone(&observed),
+            };
+            match *action {
+                0 => {
+                    let pending = capture(0);
+                    Effect::future(async move {
+                        drop(pending);
+                        Some(4)
+                    })
+                    .delay(Duration::from_millis(300))
+                    .cancellable_in_flight_with(&key)
+                }
+                1 => {
+                    let suffix = capture(1);
+                    Effect::concatenate([
+                        Effect::send_after(Duration::from_secs(10), 4),
+                        Effect::future(async move {
+                            drop(suffix);
+                            Some(4)
+                        }),
+                    ])
+                    .cancellable(1_usize)
+                }
+                2 | 3 => Effect::cancel(*action - 2),
+                _ => panic!("the frozen clock must not release either effect"),
+            }
+        });
+        let store = Store::new((), reducer, Runtime::new(host.clone()));
+        let tasks = [0, 1].map(|slot| host.complete(store.send(slot)).unwrap());
+        assert_eq!(*drops.lock().unwrap(), [0, 0]);
+        assert!(tasks.iter().all(|task| !task.is_finished()));
+
+        let second = 1 - first;
+        let _ = host.complete(store.send(first + 2)).unwrap();
+        host.complete(tasks[first].finish());
+        let released = *drops.lock().unwrap();
+        assert_eq!(released[first], 1);
+        assert_eq!(released[second], 0);
+        assert!(!tasks[second].is_finished());
+
+        let _ = host.complete(store.send(second + 2)).unwrap();
+        host.complete(tasks[second].finish());
+        assert_eq!(*drops.lock().unwrap(), [1, 1]);
+        host.complete(store.shutdown()).unwrap();
+        assert!(host.tasks.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn retiring_parent_finishes_a_live_root_wait_without_cancelling_sibling() {
     assert_retired_wait_finishes(false);
