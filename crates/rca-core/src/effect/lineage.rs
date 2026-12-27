@@ -295,11 +295,10 @@ mod control_wake_tests {
 /// completion pending. Callers release each lease after its concrete payload.
 pub(crate) struct LineageState {
     /// One initial registration hold plus one count for each live work lease.
+    /// Zero is final. Only a current owner may increment without checking first.
     pending: AtomicUsize,
     /// Records the first cancellation request accepted before observed completion.
     cancelled: AtomicBool,
-    /// Publishes the final release before any completion listener can wake.
-    terminal: AtomicBool,
     /// Remains true after any event listener registers, even if that waiter leaves.
     finish_interest: AtomicBool,
     /// The first ordinary wait owns this slot. No later wait can reuse it.
@@ -320,7 +319,6 @@ impl LineageState {
         Arc::new(Self {
             pending: AtomicUsize::new(1),
             cancelled: AtomicBool::new(false),
-            terminal: AtomicBool::new(false),
             finish_interest: AtomicBool::new(false),
             first: WakerSlot::default(),
             first_claimed: AtomicBool::new(false),
@@ -416,7 +414,6 @@ impl LineageState {
     /// so a panicking waker cannot leave the lineage nonterminal.
     fn complete_work(&self) {
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.terminal.store(true, Ordering::Release);
             // Pair with finish's fence: either completion sees interest or the
             // registered waiter sees terminal, so skipping notify cannot strand it.
             fence(Ordering::SeqCst);
@@ -436,7 +433,7 @@ impl LineageState {
     /// This does not release work. A request concurrent with completion can win;
     /// a request that observes terminal completion has no effect.
     pub(crate) fn cancel(&self) {
-        if !self.terminal.load(Ordering::Acquire)
+        if !self.is_finished()
             && !self.cancelled.swap(true, Ordering::AcqRel)
             && let Some(control) = self.control.upgrade()
         {
@@ -449,9 +446,9 @@ impl LineageState {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    /// Reads permanent completion after the final registration or work hold ended.
+    /// Observing zero also makes the work before the last release visible.
     pub(crate) fn is_finished(&self) -> bool {
-        self.terminal.load(Ordering::Acquire)
+        self.pending.load(Ordering::Acquire) == 0
     }
 
     /// Polls completion with caller-owned listener storage for this lineage alone.
@@ -537,7 +534,7 @@ impl fmt::Debug for LineageState {
         f.debug_struct("LineageState")
             .field("pending", &self.pending)
             .field("cancelled", &self.cancelled)
-            .field("terminal", &self.terminal)
+            .field("terminal", &self.is_finished())
             .finish_non_exhaustive()
     }
 }

@@ -1211,9 +1211,7 @@ impl TaskRegistry {
             #[cfg(feature = "diagnostics")]
             &mut cancellation_applied,
         );
-        let mut finished = None;
-        let single = self.nodes.len() == 1;
-        for (id, node) in self.nodes.iter() {
+        let cancel = |node: &TaskNode| {
             if node.work.lineage().is_cancelled() {
                 match &node.authority {
                     TaskAuthority::Runtime => {
@@ -1234,20 +1232,24 @@ impl TaskRegistry {
                     }
                 }
             }
-            // With no siblings, cancellation has reached the whole roster.
-            // Inspect this task now instead of walking the table a second time.
-            if single && node.completion.status() != TaskStatus::Running {
-                finished = Some(*id);
-            }
-        }
+        };
 
-        let terminal = if single {
+        #[cfg(feature = "diagnostics")]
+        let mut cancel = cancel;
+        let terminal = if self.nodes.len() == 1 {
+            // The last task can still be in the table after its siblings exit.
+            // Inspect it once, even when the table has retained spare capacity.
+            let (&id, node) = self.nodes.iter().next().expect("one registered task");
+            cancel(node);
             let mut tasks = TerminalTasks::Inline(None);
-            if let Some(id) = finished {
+            if !node.completion.is_running() {
                 self.harvest_terminal(id, &mut tasks);
             }
             tasks
         } else {
+            for node in self.nodes.values() {
+                cancel(node);
+            }
             self.harvest_terminals()
         };
         ControlResult {
@@ -2979,6 +2981,17 @@ mod tests {
         assert!(registry.task_is_running(ids[2]));
         assert!(registry.task_is_running(ids[5]));
         assert!(!lineage.is_finished());
+
+        // The first task is gone. The last sibling still lives in the table.
+        registry.complete_actor(ids[2], TaskStatus::Completed);
+        assert_eq!(registry.process_control().terminal[0].id, ids[2]);
+        assert!(!lineage.is_finished());
+        lineage.cancel();
+        let last = registry.process_control().terminal;
+        assert_eq!(last.len(), 1);
+        assert_eq!((last[0].id, last[0].status), (ids[5], TaskStatus::Cancelled));
+        assert!(lineage.is_finished());
+        assert!(registry.process_control().terminal.is_empty());
     }
 
     #[test]
