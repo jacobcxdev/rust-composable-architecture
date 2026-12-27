@@ -23,13 +23,16 @@ fn ring(scopes: &ScopeRegistry, parent: ScopeToken) -> Vec<ScopeToken> {
         );
         result.push(cursor);
         assert!(result.len() <= scopes.records.len(), "ring closes");
-        if cursor == list.last {
-            assert_eq!(record.next_sibling, list.first);
+        if record.next_sibling == list.first {
             break;
         }
         cursor = record.next_sibling;
     }
-    assert_eq!(scopes.records[&list.first].previous_sibling, list.last);
+    assert_eq!(result.len(), list.count);
+    assert_eq!(
+        scopes.records[&list.first].previous_sibling,
+        *result.last().unwrap()
+    );
     result
 }
 
@@ -50,7 +53,12 @@ fn relinking_a_subset_preserves_unselected_slots_and_stable_retirement_postorder
         .iter()
         .map(|child| {
             (
-                scopes.records[child].mount.node.clone(),
+                scopes.records[child]
+                    .mount
+                    .as_ref()
+                    .expect("indexed sibling")
+                    .node
+                    .clone(),
                 scopes.records[child].configuration,
             )
         })
@@ -61,7 +69,12 @@ fn relinking_a_subset_preserves_unselected_slots_and_stable_retirement_postorder
     for (token, expected) in children.iter().zip(nodes) {
         assert_eq!(
             (
-                scopes.records[token].mount.node.clone(),
+                scopes.records[token]
+                    .mount
+                    .as_ref()
+                    .expect("indexed sibling")
+                    .node
+                    .clone(),
                 scopes.records[token].configuration
             ),
             expected
@@ -103,4 +116,17 @@ fn empty_singleton_and_reordered_subsets_preserve_complete_rings() {
     assert_eq!(ring(&scopes, root), [b, a]);
     scopes.relink_native_children(a, &[descendant]);
     assert_eq!(ring(&scopes, a), [descendant]);
+
+    // Removing the new tail must leave a singleton that can grow again.
+    assert_eq!(scopes.leave(a), [descendant, a]);
+    assert_eq!(ring(&scopes, root), [b]);
+    let c = scopes.mount(root, ScopeNodeId::new(), ScopeIdentity::unit());
+    let d = scopes.mount(root, ScopeNodeId::new(), ScopeIdentity::unit());
+    assert_eq!(ring(&scopes, root), [b, c, d]);
+
+    // Same head, different suffix: the head alone does not prove order.
+    scopes.relink_native_children(root, &[b, d, c]);
+    assert_eq!(ring(&scopes, root), [b, d, c]);
+    assert_eq!(scopes.leave(b), [b]);
+    assert_eq!(ring(&scopes, root), [d, c]);
 }

@@ -205,6 +205,11 @@ Removal can preserve order or swap in the last entry.
 The collection itself does not require `Id: Clone` or `State: Clone`.
 If an ID already exists, `try_insert` returns the unused ID and state in `DuplicateId`.
 
+If you know how many rows to expect, start with `KeyedState::with_capacity(count)`.
+This avoids repeated growth while loading the rows. It does not limit how many you can add.
+If you no longer need spare space after a large change, `shrink_to_fit` can release it.
+It can move entries, so avoid calling it after every edit.
+
 RCA tracks each collection's origin and each entry's lifetime separately from its business ID.
 Moving an entry preserves its lifetime. Removing and reinserting an equal ID creates a new lifetime.
 Replacing the collection with an independently constructed one ends every previous entry lifetime.
@@ -227,12 +232,18 @@ Each action that a child effect emits needs its own ID for routing. It clones th
 Prefer a small, stable ID.
 
 Before and after the parent runs, RCA checks whether the collection or its structure changed.
-For an unchanged collection that RCA already tracks, this check takes constant time and allocates nothing.
-If the mount, collection origin, or structure changes, RCA scans the entries.
-That includes changes made by an earlier reducer in a `combine` tuple.
-The scan takes time proportional to the number of entries.
+This includes changes made by an earlier reducer in a `combine` tuple.
+Checking an unchanged collection takes constant time and allocates nothing.
+RCA can usually account for a single insertion, removal, or move without a full scan.
+If it cannot identify the change, it checks every entry.
 
-Each structural operation adds constant bookkeeping cost to the cost of the operation itself.
+For example, a document list might contain thousands of rows, but only two might be saving.
+With integer or `char` IDs, `for_each` can reserve a lifetime for each row and keep a full
+runtime record only for rows that start effects or use nested scopes.
+The lifetime still begins on insertion. Moving a row does not restart a save.
+With other ID types or an active lifecycle observer, RCA registers the rows up front.
+
+The collection records each structural change in constant time, separate from the cost of moving entries or checking the change.
 RCA distinguishes two clones that later change independently.
 If user code panics during a scan, restoring an old clone does not let the next check skip unfinished work.
 

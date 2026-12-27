@@ -567,7 +567,7 @@ mod tests {
                     &mut scopes,
                     &mut transitions,
                 )
-                .with_issue_reporter(reporter);
+                .with_issue_reporter(&reporter);
                 let mut state = 2;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     if owned {
@@ -591,6 +591,8 @@ mod tests {
                 }));
                 assert_eq!(state, 5);
                 assert_eq!(reports.load(std::sync::atomic::Ordering::SeqCst), 1);
+                // Release the owner that lent the reporter to the reduction.
+                drop(reporter);
                 assert_eq!(std::sync::Arc::strong_count(&reports), 1);
                 assert!(transitions.is_empty());
                 if mode == 2 {

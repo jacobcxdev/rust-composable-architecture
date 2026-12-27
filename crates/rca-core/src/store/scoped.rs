@@ -37,8 +37,8 @@ use super::observation::{
 };
 use super::read::new_checked_read;
 use super::scope::{
-    HandleRegistrationCommand, HandleScope, HandleSelector, HandleSignal, IdentifiedHandleSelector,
-    ScopeIdentity, TypedHandleSelector,
+    EntryHandleSelector, HandleRegistrationCommand, HandleScope, HandleSelector, HandleSignal,
+    IdentifiedHandleSelector, ScopeIdentity, TypedHandleSelector,
 };
 use super::{RegistrationGuard, Store};
 
@@ -689,10 +689,8 @@ where
 {
     let get = state_path.into_get();
     let projection_id = id.clone();
-    let projection = Box::new(TypedHandleSelector::new(move |state: &ParentState| {
-        get(state)
-            .get_with_stamp(&projection_id)
-            .map(|(child, stamp)| (ScopeIdentity::new(stamp.to_owned()), child))
+    let projection = Box::new(EntryHandleSelector::new(move |state: &ParentState| {
+        get(state).get_with_stamp(&projection_id)
     }));
     let embed = action_path.into_embedder();
     let action_id = id;
@@ -729,10 +727,8 @@ where
 {
     let get = state_path.into_get();
     let projection_id = id.clone();
-    let projection = Box::new(TypedHandleSelector::new(move |state: &ParentState| {
-        get(state)
-            .get_with_stamp(&projection_id)
-            .map(|(child, stamp)| (ScopeIdentity::new(stamp.to_owned()), child))
+    let projection = Box::new(EntryHandleSelector::new(move |state: &ParentState| {
+        get(state).get_with_stamp(&projection_id)
     }));
     let embed = action_path.into_embedder();
     let embed = Arc::new(ScopedActionEmbed::<ChildAction, _>::new(move |action| {

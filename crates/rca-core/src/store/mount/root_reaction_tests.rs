@@ -79,7 +79,7 @@ fn saved_root_reaction_rechecks_admission_before_selector_entry() {
         &mut host.scopes,
         &mut transitions,
     );
-    assert!(captured(&5, context).is_none());
+    assert!(captured.run(&5, context).is_none());
     assert_eq!(selections.load(Ordering::SeqCst), 1);
     assert_eq!(factories.load(Ordering::SeqCst), 0);
     assert_eq!(drops.load(Ordering::SeqCst), 1);

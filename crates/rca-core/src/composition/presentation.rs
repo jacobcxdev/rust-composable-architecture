@@ -326,7 +326,7 @@ where
                     token,
                 );
                 let effect = context.with_scope(token, |context| {
-                    context.with_dismiss_target(target.clone(), |context| {
+                    context.with_dismiss_target(&target, |context| {
                         self.child.reduce(child, action, context)
                     })
                 });

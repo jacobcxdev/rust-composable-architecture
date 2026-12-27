@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::composition::BorrowedEntryStamp;
 use crate::effect::lineage::ControlWake;
 
 /// Supplies one identity lookup without allocating ownership on a warm hit.
@@ -112,13 +113,14 @@ impl OwnedScopeIdentity {
     {
         match identity {
             ScopeIdentity::Unit => matches!(self, Self::Unit),
-            ScopeIdentity::Indexed(stamp) => matches!(
-                self,
-                Self::Value { value_hash, value }
-                    if stamp.revision() == *value_hash && stamp.matches_lineage(value)
-            ),
+            ScopeIdentity::Indexed(stamp) => self.matches_entry(stamp.as_borrowed()),
             ScopeIdentity::Value { value_hash, value } => self.matches_borrowed(*value_hash, value),
         }
+    }
+
+    /// Checks the exact insertion without hashing or retaining the lineage again.
+    fn matches_entry(&self, stamp: BorrowedEntryStamp<'_>) -> bool {
+        matches!(self, Self::Value { value_hash, value } if stamp.identifies(*value_hash, value))
     }
 
     /// Compares a cached hash and borrowed value without cloning its contents.
@@ -203,6 +205,54 @@ impl core::fmt::Debug for ScopeToken {
 impl ScopeToken {
     /// The implicit root always precedes the first issued child token.
     const ROOT: Self = Self(NonZeroU64::MIN);
+
+    /// Restores installation order in place. Sibling tokens are unique.
+    ///
+    /// Split at the highest differing bit. Both halves are nonempty and
+    /// the next split must use a lower bit. Each token visits at most 64
+    /// partitions, even if the Store issued many other tokens in between.
+    /// Keep only the ends of pending right halves, not another array of IDs.
+    fn order_reservations(tokens: &mut [Self]) {
+        let mut ends = [0; u64::BITS as usize];
+        let mut depth = 0;
+        let mut start = 0;
+        let mut end = tokens.len();
+        loop {
+            let group = &mut tokens[start..end];
+            if group.len() <= 64 {
+                // Comparison sorting has a fixed cost bound for small groups.
+                group.sort_unstable_by_key(|token| token.0);
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                start = end;
+                end = ends[depth];
+                continue;
+            }
+
+            let first = group[0].0.get();
+            let differing = group
+                .iter()
+                .fold(0, |bits, token| bits | (token.0.get() ^ first));
+            let mask = 1_u64 << differing.ilog2();
+            let mut left = 0;
+            for index in 0..group.len() {
+                if group[index].0.get() & mask == 0 {
+                    group.swap(left, index);
+                    left += 1;
+                }
+            }
+            ends[depth] = end;
+            depth += 1;
+            end = start + left;
+        }
+    }
+
+    /// Decodes a checked run of consecutive reservations within one collection.
+    pub(crate) fn checked_offset(self, offset: u64) -> Option<Self> {
+        self.0.checked_add(offset).map(Self)
+    }
 
     /// Exposes a Store-local diagnostic label, not transferable authority.
     pub(crate) const fn diagnostic_id(self) -> u64 {
@@ -323,8 +373,8 @@ impl SiteIndex {
 struct ChildList {
     /// Starts the forward traversal of the nonempty ring.
     first: ScopeToken,
-    /// Ends the traversal and links back to the first child.
-    last: ScopeToken,
+    /// Distinguishes a complete native roster from one mixed with other siblings.
+    count: usize,
 }
 
 #[cfg(test)]
@@ -342,8 +392,9 @@ struct ScopeRecord {
     previous_sibling: ScopeToken,
     /// Links to the following sibling, including the wraparound at the last child.
     next_sibling: ScopeToken,
-    /// Owns the independent identity-lookup chain links.
-    mount: MountRecord,
+    /// Only scopes looked up by declaration need a second identity index.
+    /// A keyed reservation already has a unique token in the collection.
+    mount: Option<MountRecord>,
 }
 
 /// Deduplicates departed tokens and preserves their order for diagnostics.
@@ -576,6 +627,44 @@ where
                 None
             }
         }
+    }
+}
+
+/// Keeps a keyed or stack insertion alive once, when the handle is acquired.
+pub(crate) struct EntryHandleSelector<Select>(Select);
+
+impl<Select> EntryHandleSelector<Select> {
+    /// Borrows the insertion stamp and its child from one path selection.
+    pub(crate) fn new<State, Child>(select: Select) -> Self
+    where
+        Select: for<'a> Fn(&'a State) -> Option<(&'a Child, BorrowedEntryStamp<'a>)>,
+    {
+        Self(select)
+    }
+}
+
+impl<State, Child: 'static, Select> HandleSelector<State> for EntryHandleSelector<Select>
+where
+    Select: for<'a> Fn(&'a State) -> Option<(&'a Child, BorrowedEntryStamp<'a>)>,
+{
+    fn acquire(&self, state: &State) -> Option<OwnedScopeIdentity> {
+        let (_, stamp) = (self.0)(state)?;
+        Some(ScopeIdentity::<()>::Indexed(stamp.to_owned()).into_owned())
+    }
+
+    fn select<'a>(
+        &self,
+        state: &'a State,
+        expected: &OwnedScopeIdentity,
+        signal: &HandleSignal,
+    ) -> Option<&'a dyn Any> {
+        if let Some((child, stamp)) = (self.0)(state)
+            && expected.matches_entry(stamp)
+        {
+            return Some(child);
+        }
+        signal.end();
+        None
     }
 }
 
@@ -905,9 +994,12 @@ pub(crate) struct ScopeRegistry {
     presentation_namespace: Option<Arc<()>>,
     /// Supplies fresh non-root incarnations without recycling retired tokens.
     next_token: u64,
+    /// Advances only when a live subtree leaves. A reserved token need not
+    /// have a record, so table length cannot measure departures.
+    retirement_epoch: u64,
     /// Owns live non-root scopes. The permanent root has no record.
     records: crate::id_map::ScopeMap<ScopeRecord>,
-    /// Stores endpoints only for parents with at least one live child.
+    /// Stores a ring head and size only for parents with at least one live child.
     child_lists: crate::id_map::ScopeMap<ChildList>,
     /// Locates collision-chain heads by parent, declaration site and fingerprint.
     active_mounts: HashMap<MountSite, SiteIndex>,
@@ -1087,6 +1179,7 @@ impl ScopeRegistry {
             lifecycle: Arc::downgrade(lifecycle),
             presentation_namespace: None,
             next_token: 1,
+            retirement_epoch: 1,
             records: crate::id_map::ScopeMap::default(),
             child_lists: crate::id_map::ScopeMap::default(),
             active_mounts: HashMap::new(),
@@ -1101,15 +1194,13 @@ impl ScopeRegistry {
 
     /// Identifies the last change to scope membership caused by retirement.
     ///
-    /// Fresh tokens never repeat. Issuing one grows both the token count and the
-    /// live table by one. Removing a record raises their difference before any
-    /// later reconciliation can see the roster. The implicit root contributes one.
+    /// Installing a previously reserved entry cannot undo a departure.
     /// Once the token space is exhausted, callers must check membership directly.
     pub(super) fn retirement_stamp(&self) -> Option<NonZeroU64> {
         if self.next_token == u64::MAX {
             return None;
         }
-        NonZeroU64::new(self.next_token - self.records.len() as u64)
+        NonZeroU64::new(self.retirement_epoch)
     }
 
     /// Reads the revision of an installed incarnation for lifecycle diagnostics.
@@ -1273,9 +1364,10 @@ impl ScopeRegistry {
         // registry can supply the same number for a different declaration.
         let token = ScopeToken(NonZeroU64::new(node.0.load(Ordering::Relaxed))?);
         let record = self.records.get(&token)?;
+        let mount = record.mount.as_ref()?;
         (record.parent == parent
-            && &record.mount.node == node
-            && matches!(record.mount.identity, OwnedScopeIdentity::Unit))
+            && &mount.node == node
+            && matches!(mount.identity, OwnedScopeIdentity::Unit))
         .then_some(token)
     }
 
@@ -1364,7 +1456,9 @@ impl ScopeRegistry {
                 .records
                 .get(&candidate)
                 .expect("active mount must have a scope record")
-                .mount;
+                .mount
+                .as_ref()
+                .expect("indexed scope must have a mount");
             if mount.identity.matches(&identity) {
                 return MountOutcome {
                     token: candidate,
@@ -1378,12 +1472,50 @@ impl ScopeRegistry {
                 .and_then(|link| link.older);
         }
 
+        let token = self.reserve_token();
+        self.install_mount(site, fingerprint, token, identity.into_owned())
+    }
+
+    /// Issues an identity once. Reservations follow installation order even
+    /// when the first operation to need a record is a much later child effect.
+    pub(crate) fn reserve_token(&mut self) -> ScopeToken {
         let encoded = NonZeroU64::MIN
             .checked_add(self.next_token)
             .expect("scope token ID space exhausted");
-        let token = ScopeToken(encoded);
         self.next_token = encoded.get();
-        self.install_mount(site, fingerprint, token, identity.into_owned())
+        ScopeToken(encoded)
+    }
+
+    /// Counts direct children with registry records, excluding idle reservations.
+    pub(crate) fn child_count(&self, parent: ScopeToken) -> usize {
+        self.child_lists.get(&parent).map_or(0, |list| list.count)
+    }
+
+    /// Installs the original reservation of a previously idle keyed child.
+    /// Its collection discards the reservation on removal, just like a live token.
+    pub(crate) fn activate_entry(&mut self, parent: ScopeToken, token: ScopeToken) {
+        if let Some(record) = self.records.get(&token) {
+            assert!(record.parent == parent && record.mount.is_none());
+            return;
+        }
+        self.insert_record(parent, token, None);
+        self.append_child(parent, token);
+    }
+
+    /// Registers one issued lifetime before linking it into the sibling ring.
+    fn insert_record(&mut self, parent: ScopeToken, token: ScopeToken, mount: Option<MountRecord>) {
+        let previous = self.records.insert(
+            token,
+            ScopeRecord {
+                configuration: 0,
+                input_open: true,
+                parent,
+                previous_sibling: self.root,
+                next_sibling: self.root,
+                mount,
+            },
+        );
+        debug_assert!(previous.is_none(), "scope token must be unique");
     }
 
     /// Installs a fresh mount after typed identity lookup finds no match.
@@ -1396,21 +1528,14 @@ impl ScopeRegistry {
         identity: OwnedScopeIdentity,
     ) -> MountOutcome {
         let parent = site.parent;
-        let previous = self.records.insert(
+        self.insert_record(
+            parent,
             token,
-            ScopeRecord {
-                configuration: 0,
-                input_open: true,
-                parent,
-                previous_sibling: self.root,
-                next_sibling: self.root,
-                mount: MountRecord {
-                    node: site.node.clone(),
-                    identity,
-                },
-            },
+            Some(MountRecord {
+                node: site.node.clone(),
+                identity,
+            }),
         );
-        debug_assert!(previous.is_none(), "scope token must be unique");
         self.active_mounts
             .entry(site)
             .or_default()
@@ -1444,6 +1569,9 @@ impl ScopeRegistry {
             return None;
         }
 
+        // Each retirement consumes at least one distinct, non-root token.
+        // There are at most u64::MAX - 1 such tokens over this Store's life.
+        self.retirement_epoch += 1;
         let mut descendants = Vec::new();
         self.invalidate_subtree(token, &mut descendants);
         Some(descendants)
@@ -1479,52 +1607,58 @@ impl ScopeRegistry {
             .child_lists
             .get(&parent)
             .expect("selected children have a sibling ring");
-        let mut order = Vec::with_capacity(desired.len());
-        let mut cursor = children.first;
-        loop {
-            order.push(cursor);
-            if cursor == children.last {
-                break;
+        // A full roster already supplies the entire ring. No lookup of the
+        // previous order or temporary copy is needed, even when it changed.
+        if desired.len() == children.count {
+            if children.first != desired[0]
+                || desired
+                    .windows(2)
+                    .any(|pair| self.records[&pair[0]].next_sibling != pair[1])
+            {
+                self.link_order(parent, desired);
             }
+            return;
+        }
+
+        // Replace only the selected slots. Other declarations keep their positions.
+        let selected: HashSet<_> = desired.iter().copied().collect();
+        let mut native = desired.iter();
+        let mut order = Vec::with_capacity(children.count);
+        let mut cursor = children.first;
+        let mut changed = false;
+        for _ in 0..children.count {
+            let replacement = if selected.contains(&cursor) {
+                *native.next().expect("selected native slot")
+            } else {
+                cursor
+            };
+            changed |= cursor != replacement;
+            order.push(replacement);
             cursor = self.records[&cursor].next_sibling;
         }
         #[cfg(all(test, feature = "allocation-measurement"))]
         super::mount::collection_costs::record_ring(order.len());
-        // The roster supplies distinct live children. When it fills the ring,
-        // there are no other siblings whose positions we need to preserve.
-        let order = if order.len() == desired.len() {
-            if order == desired {
-                return;
-            }
-            desired
-        } else {
-            let selected: HashSet<_> = desired.iter().copied().collect();
-            let mut native = desired.iter();
-            let mut changed = false;
-            for token in &mut order {
-                if selected.contains(token) {
-                    let replacement = *native.next().expect("selected native slot");
-                    changed |= *token != replacement;
-                    *token = replacement;
-                }
-            }
-            if !changed {
-                return;
-            }
-            &order
-        };
+        if changed {
+            self.link_order(parent, &order);
+        }
+    }
+
+    /// Applies an order containing every live child of this parent exactly once.
+    fn link_order(&mut self, parent: ScopeToken, order: &[ScopeToken]) {
         // All allocation is complete. This loop runs no user code.
-        for (index, token) in order.iter().enumerate() {
-            let record = self.records.get_mut(token).expect("validated sibling");
-            record.previous_sibling = order[(index + order.len() - 1) % order.len()];
-            record.next_sibling = order[(index + 1) % order.len()];
+        let mut previous = *order.last().expect("nonempty sibling ring");
+        for (&token, &next) in order.iter().zip(order[1..].iter().chain(&order[..1])) {
+            let record = self.records.get_mut(&token).expect("validated sibling");
+            record.previous_sibling = previous;
+            record.next_sibling = next;
+            previous = token;
         }
         let children = self
             .child_lists
             .get_mut(&parent)
             .expect("validated sibling ring");
         children.first = order[0];
-        children.last = *order.last().expect("nonempty sibling ring");
+        debug_assert_eq!(children.count, order.len());
     }
 
     /// Checks that structural removal already revoked output authority before cancellation.
@@ -1538,6 +1672,34 @@ impl ScopeRegistry {
         );
     }
 
+    /// A keyed collection reserves tokens in insertion order, but its children
+    /// may first request work in any order. Only enclosing retirement observes
+    /// their sibling ring. Sort the live subset there, reusing the result buffer.
+    fn first_retiring_child(
+        &mut self,
+        parent: ScopeToken,
+        children: ChildList,
+        retired: &mut Vec<ScopeToken>,
+    ) -> ScopeToken {
+        if children.count == 1 || self.records[&children.first].mount.is_some() {
+            return children.first;
+        }
+        let start = retired.len();
+        let mut cursor = children.first;
+        for _ in 0..children.count {
+            retired.push(cursor);
+            cursor = self.records[&cursor].next_sibling;
+        }
+        let order = &mut retired[start..];
+        if !order.is_sorted_by_key(|token| token.diagnostic_id()) {
+            ScopeToken::order_reservations(order);
+            self.link_order(parent, order);
+        }
+        let first = order[0];
+        retired.truncate(start);
+        first
+    }
+
     /// Removes descendants before parents, releasing cache metadata before identity ownership.
     ///
     /// The traversal follows stored links and needs no recursive call stack.
@@ -1545,8 +1707,8 @@ impl ScopeRegistry {
     fn invalidate_subtree(&mut self, token: ScopeToken, invalidated: &mut Vec<ScopeToken>) {
         let mut cursor = token;
         loop {
-            if let Some(children) = self.child_lists.get(&cursor) {
-                cursor = children.first;
+            if let Some(&children) = self.child_lists.get(&cursor) {
+                cursor = self.first_retiring_child(cursor, children, invalidated);
                 continue;
             }
 
@@ -1560,11 +1722,13 @@ impl ScopeRegistry {
                 .child_lists
                 .get(&parent)
                 .expect("current child must have a parent child list")
-                .last
-                != cursor;
+                .first
+                != record.next_sibling;
             let next_sibling = record.next_sibling;
             self.unlink_child(cursor, &record);
-            self.unlink_mount(parent, cursor, record.mount);
+            if let Some(mount) = record.mount {
+                self.unlink_mount(parent, cursor, mount);
+            }
             if cursor == token {
                 break;
             }
@@ -1583,50 +1747,40 @@ impl ScopeRegistry {
             self.is_current(parent),
             "cannot append beneath an inactive scope"
         );
-        let Some(children) = self.child_lists.get(&parent).copied() else {
+        let Some(children) = self.child_lists.get_mut(&parent) else {
             let child = self
                 .records
                 .get_mut(&token)
                 .expect("appended child must have a scope record");
             child.previous_sibling = token;
             child.next_sibling = token;
-            let previous = self.child_lists.insert(
+            self.child_lists.insert(
                 parent,
                 ChildList {
                     first: token,
-                    last: token,
+                    count: 1,
                 },
             );
-            debug_assert!(previous.is_none(), "new child list must be unique");
             return;
         };
 
-        if children.first == children.last {
-            // The fresh token cannot alias the single existing sibling.
-            let [existing, child] = self.records.get_disjoint_mut([&children.first, &token]);
-            let existing = existing.expect("first child must have a scope record");
-            let child = child.expect("appended child must have a scope record");
-            child.previous_sibling = children.first;
-            child.next_sibling = children.first;
-            existing.next_sibling = token;
-            existing.previous_sibling = token;
-        } else {
-            // Mount allocated a fresh token, distinct from both existing siblings.
-            let [first, last, child] =
-                self.records
-                    .get_disjoint_mut([&children.first, &children.last, &token]);
-            let first = first.expect("first child must have a scope record");
-            let last = last.expect("last child must have a scope record");
-            let child = child.expect("appended child must have a scope record");
-            child.previous_sibling = children.last;
-            child.next_sibling = children.first;
-            last.next_sibling = token;
-            first.previous_sibling = token;
-        }
-        self.child_lists
-            .get_mut(&parent)
-            .expect("current parent must have a child list")
-            .last = token;
+        // The first child's back link is the tail, even in a singleton ring.
+        let first = self
+            .records
+            .get_mut(&children.first)
+            .expect("first child must have a scope record");
+        let last = std::mem::replace(&mut first.previous_sibling, token);
+        let child = self
+            .records
+            .get_mut(&token)
+            .expect("appended child must have a scope record");
+        child.previous_sibling = last;
+        child.next_sibling = children.first;
+        self.records
+            .get_mut(&last)
+            .expect("last child must have a scope record")
+            .next_sibling = token;
+        children.count += 1;
     }
 
     /// Removes one already-detached record from its still-live parent's sibling ring.
@@ -1640,7 +1794,8 @@ impl ScopeRegistry {
             .get(&record.parent)
             .copied()
             .expect("current child must have a parent child list");
-        if children.first == token && children.last == token {
+        if children.count == 1 {
+            debug_assert_eq!(children.first, token);
             let removed = self.child_lists.remove(&record.parent);
             debug_assert!(removed.is_some(), "only child list must exist");
             return;
@@ -1661,9 +1816,7 @@ impl ScopeRegistry {
         if children.first == token {
             children.first = record.next_sibling;
         }
-        if children.last == token {
-            children.last = record.previous_sibling;
-        }
+        children.count -= 1;
     }
 
     /// Releases a removed identity and reconnects its collision-chain neighbours.
@@ -1912,7 +2065,6 @@ mod tests {
         );
         let same = context.mount(node, ScopeIdentity::new(Arc::new(Identity(7))));
         assert_eq!(same, first);
-        drop(context);
 
         assert!(
             weak.upgrade().is_some(),
@@ -2136,6 +2288,39 @@ mod tests {
         assert!(registry.active_mounts.is_empty());
         let child = registry.mount(root, node_1.clone(), ScopeIdentity::unit());
         assert!(registry.is_current(child));
+    }
+
+    #[test]
+    fn retirement_follows_reservations_across_sparse_and_dense_token_ranges() {
+        let mut tokens = (0..2048)
+            .map(|n| ScopeToken::ROOT.checked_offset(n).unwrap())
+            .collect::<Vec<_>>();
+        tokens.extend((11..64).map(|bit| ScopeToken::ROOT.checked_offset(1_u64 << bit).unwrap()));
+        tokens.push(ScopeToken::ROOT.checked_offset(u64::MAX - 1).unwrap());
+        let expected = tokens.clone();
+        for i in 0..tokens.len() {
+            let j = (i * 1117 + 37) % tokens.len();
+            tokens.swap(i, j);
+        }
+        ScopeToken::order_reservations(&mut tokens);
+        assert_eq!(tokens, expected);
+    }
+
+    #[test]
+    fn activating_a_reserved_sibling_cannot_hide_a_retirement() {
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let root = scopes.root();
+        let collection = scopes.mount(root, ScopeNodeId::new(), ScopeIdentity::unit());
+        let idle = scopes.reserve_token();
+        let other = scopes.mount(root, ScopeNodeId::new(), ScopeIdentity::unit());
+        let validated = scopes.retirement_stamp();
+        assert_eq!(scopes.leave(other), [other]);
+        let retired = scopes.retirement_stamp();
+        assert_ne!(validated, retired);
+
+        scopes.activate_entry(collection, idle);
+        assert_eq!(scopes.retirement_stamp(), retired);
+        assert_ne!(scopes.retirement_stamp(), validated);
     }
 
     #[test]
@@ -2450,7 +2635,7 @@ mod tests {
         assert_eq!(scopes.next_token, next_token);
         assert_eq!(scopes.records.len(), 1);
         assert_eq!(scopes.child_lists[&root].first, original);
-        assert_eq!(scopes.child_lists[&root].last, original);
+        assert_eq!(scopes.child_lists[&root].count, 1);
         drop(scopes);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
@@ -2888,7 +3073,7 @@ mod tests {
         assert_eq!(registry.active_mounts.len(), 1);
         assert_eq!(registry.child_lists.len(), 1);
         assert_eq!(registry.child_lists[&root].first, last);
-        assert_eq!(registry.child_lists[&root].last, last);
+        assert_eq!(registry.child_lists[&root].count, 1);
         assert!(registry.is_current(last));
         assert_eq!(registry.leave(last), [last]);
         assert!(registry.retirement_stamp().is_none());
@@ -2915,7 +3100,6 @@ mod tests {
         assert!(panic.is_err());
         let sibling_node = ReduceContext::node(&mut ScopeSlot::new());
         let sibling = context.mount(sibling_node, ScopeIdentity::unit());
-        drop(context);
         drop(context_transitions);
 
         assert_eq!(
@@ -2945,7 +3129,6 @@ mod tests {
 
         context.leave(parent);
         context.leave(parent);
-        drop(context);
         let transitions = context_transitions;
 
         #[cfg(feature = "diagnostics")]
@@ -3034,7 +3217,7 @@ mod allocation_tests {
                 registry
                     .records
                     .values()
-                    .map(|record| Arc::strong_count(&record.mount.node.0))
+                    .map(|record| Arc::strong_count(&record.mount.as_ref().unwrap().node.0))
                     .sum()
             };
             let before = dhat::HeapStats::get();

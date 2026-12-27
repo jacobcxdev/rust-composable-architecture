@@ -546,7 +546,7 @@ where
                         "active stack child must retain its insertion lifetime through the mutable projection"
                     );
                     let effect = context.with_scope(token, |context| {
-                        context.with_dismiss_target(target.clone(), |context| {
+                        context.with_dismiss_target(&target, |context| {
                             self.child.reduce(child, action, context)
                         })
                     });
@@ -1080,7 +1080,7 @@ mod tests {
                     &mut scopes,
                     &mut context_transitions,
                 )
-                .with_issue_reporter(reporter);
+                .with_issue_reporter(&reporter);
                 let action = if duplicate {
                     StackAction::Push { id, input: () }
                 } else {
@@ -1117,13 +1117,14 @@ mod tests {
         let mut dependencies = DependencyValues::new();
         let (_scopes_lifecycle, mut scopes) = ScopeRegistry::for_test();
         let mut context_transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let reporter = IssueReporter::new(|_| std::panic::panic_any(23_u8));
         let mut context = ReduceContext::new(
             &mut dependencies,
             MonotonicInstant::ZERO,
             &mut scopes,
             &mut context_transitions,
         )
-        .with_issue_reporter(IssueReporter::new(|_| std::panic::panic_any(23_u8)));
+        .with_issue_reporter(&reporter);
         let failure = catch_unwind(AssertUnwindSafe(|| {
             let _ = reducer.reduce(
                 &mut state,

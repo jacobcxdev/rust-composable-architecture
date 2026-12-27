@@ -91,7 +91,7 @@ mod tests {
                 &mut scopes,
                 &mut context_transitions,
             )
-            .with_issue_reporter(reporter);
+            .with_issue_reporter(&reporter);
             let mut source_line = 0;
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 source_line = line!() + 1;

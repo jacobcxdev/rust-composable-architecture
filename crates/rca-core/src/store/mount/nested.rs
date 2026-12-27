@@ -323,6 +323,20 @@ fn relink_reordered_children<R, A, C: Carriers<R, A>>(
     mut desired: crate::id_map::ScopeMap<Vec<ScopeToken>>,
     scopes: &mut ScopeRegistry,
 ) {
+    // A single changed parent needs no per-child lookup in the reorder map.
+    if desired.len() == 1 {
+        let parent = *desired.keys().next().expect("one changed parent");
+        let mut siblings = Vec::with_capacity(scopes.child_count(parent).min(mounts.len()));
+        for owner in mounts {
+            if let Some(token) = owner.installed_scope()
+                && scopes.parent(token) == Some(parent)
+            {
+                siblings.push(token);
+            }
+        }
+        scopes.relink_native_children(parent, &siblings);
+        return;
+    }
     for owner in mounts {
         if let Some(token) = owner.installed_scope()
             && let Some(parent) = scopes.parent(token)

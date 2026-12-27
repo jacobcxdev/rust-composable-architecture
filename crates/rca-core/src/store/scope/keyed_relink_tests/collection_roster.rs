@@ -257,7 +257,12 @@ fn two_collections_optional_and_unselected_slots_follow_one_actual_parent_projec
             scopes.refresh_configuration(*token);
             (
                 *token,
-                scopes.records[token].mount.node.clone(),
+                scopes.records[token]
+                    .mount
+                    .as_ref()
+                    .expect("indexed sibling")
+                    .node
+                    .clone(),
                 scopes.authority(*token),
             )
         })
@@ -308,7 +313,14 @@ fn two_collections_optional_and_unselected_slots_follow_one_actual_parent_projec
     #[cfg(feature = "diagnostics")]
     assert!(transitions.iter().eq([b3]));
     for (token, node, authority) in identities {
-        assert_eq!(scopes.records[&token].mount.node, node);
+        assert_eq!(
+            scopes.records[&token]
+                .mount
+                .as_ref()
+                .expect("indexed sibling")
+                .node,
+            node
+        );
         assert!(scopes.accepts(&authority));
         let registration = mounts
             .iter()

@@ -81,6 +81,71 @@ fn ordered<T>(actor: &mut RuntimeFuture, request: impl Future<Output = T>) -> T 
     }
 }
 
+#[test]
+fn an_observer_sees_idle_keyed_rows_before_their_first_action() {
+    use rca_core::{Effect, KeyedActionPath, KeyedState, KeyedStatePath, Reduce, for_each};
+
+    let runtime = support::ManualRuntime::new();
+    let events = Arc::new(Mutex::new(Events::default()));
+    let sink = Arc::clone(&events);
+    let reducer = for_each(
+        Reduce::new(|rows: &mut KeyedState<u64, ()>, remove: &bool, _| {
+            if *remove {
+                rows.remove(&11);
+            }
+            Effect::none()
+        }),
+        KeyedStatePath::new(|rows| rows, |rows| rows),
+        KeyedActionPath::new(|_: &bool| None, |_| false),
+        Reduce::new(|(): &mut (), (): &(), _| Effect::none()),
+    );
+    let rows = KeyedState::from_iter([(11, ()), (7, ())]);
+    let store = Store::builder(rows, reducer, runtime.runtime())
+        .with_lifecycle_diagnostics(move |event| sink.lock().unwrap().record(event))
+        .build()
+        .unwrap();
+    let mut actor = runtime.take_only_queued_task();
+    assert!(poll(actor.as_mut()).is_pending());
+    events.lock().unwrap().take();
+    drop(ordered(&mut actor, store.send(false)).unwrap());
+    let (installed, count) = events.lock().unwrap().take();
+    assert_eq!(count, 3);
+    let [collection, first, second] = [0, 1, 2].map(|index| {
+        let event = installed[index].unwrap();
+        assert_eq!(event.last_committed_version(), 0);
+        let LifecycleKind::Installed {
+            lifetime,
+            parent,
+            configuration: None,
+        } = event.kind()
+        else {
+            panic!("the collection and each row must report installation");
+        };
+        (lifetime, parent)
+    });
+    assert_eq!(collection.1, Some(0));
+    assert_eq!(first.1, Some(collection.0));
+    assert_eq!(second.1, Some(collection.0));
+    assert_ne!(first.0, second.0);
+
+    drop(ordered(&mut actor, store.send(true)).unwrap());
+    let (removed, count) = events.lock().unwrap().take();
+    assert_eq!(count, 2);
+    assert_eq!(
+        removed[0].unwrap().kind(),
+        LifecycleKind::Retired { lifetime: first.0 }
+    );
+    assert_eq!(
+        removed[1].unwrap().kind(),
+        LifecycleKind::CancellationRequested {
+            cause: CancellationCause::ScopeRetirement,
+            scope: Some(first.0),
+        }
+    );
+    drop(store);
+    assert!(poll(actor.as_mut()).is_ready());
+}
+
 struct RootState {
     child: Option<Cell<usize>>,
     selections: Arc<AtomicUsize>,

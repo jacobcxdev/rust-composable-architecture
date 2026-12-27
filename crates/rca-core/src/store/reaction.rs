@@ -134,12 +134,22 @@ pub(super) fn freeze<S, A, C: Carriers<S, A>>(
     initial_roster
 }
 
+/// Receives the same authority used to validate this capture before delivery.
+type Delivery<S, T> = dyn for<'a> FnOnce(&S, ReduceContext<'a>, ScopeAuthority) -> Option<T>;
+
 /// Keeps one projection paired with its original scope configuration.
-struct Saved<S, T> {
+pub(super) struct Saved<S, T> {
     /// Authority captured before the mutation, including ancestor configurations.
     authority: ScopeAuthority,
     /// Owns the old value and a weak callback header until pairing or disposal.
-    capture: Box<Captured<S, T>>,
+    capture: Box<Delivery<S, T>>,
+}
+
+impl<S, T> Saved<S, T> {
+    /// Gives the callback its checked authority without a second retained copy.
+    pub(super) fn run(self, state: &S, context: ReduceContext<'_>) -> Option<T> {
+        (self.capture)(state, context, self.authority)
+    }
 }
 
 /// Pairs a live declaration address with its callback ordinal.
@@ -173,7 +183,7 @@ impl<S, T> Frame<S, T> {
         declaration: usize,
         ordinal: usize,
         authority: ScopeAuthority,
-        capture: Box<Captured<S, T>>,
+        capture: Box<Delivery<S, T>>,
     ) {
         debug_assert!(
             self.captures
@@ -193,7 +203,7 @@ impl<S, T> Frame<S, T> {
         declaration: usize,
         ordinal: usize,
         scopes: &ScopeRegistry,
-    ) -> Option<Box<Captured<S, T>>> {
+    ) -> Option<Saved<S, T>> {
         let key = (declaration, ordinal);
         let saved = if self
             .captures
@@ -207,7 +217,7 @@ impl<S, T> Frame<S, T> {
         };
         // New incarnations run Initial hooks instead of consuming old captures.
         // Retained incarnations must still validate their captured authority.
-        scopes.accepts(&saved.authority).then_some(saved.capture)
+        scopes.accepts(&saved.authority).then_some(saved)
     }
 
     /// Leave saved values in place. Each skipped position enters the index once.
@@ -487,7 +497,7 @@ mod frame_tests {
             for missing in [false, true] {
                 let mut frame = Frame::<(), ()>::default();
                 for declaration in 0..16 {
-                    frame.insert(declaration, 0, scopes.authority(scopes.root()), Box::new(|(), _| None));
+                    frame.insert(declaration, 0, scopes.authority(scopes.root()), Box::new(|(), _, _| None));
                 }
                 if missing {
                     assert!(frame.take(16, 0, &scopes).is_none());
@@ -517,7 +527,7 @@ mod frame_tests {
                     declaration,
                     ordinal,
                     scopes.authority(scope),
-                    Box::new(move |(), _| {
+                    Box::new(move |(), _, _| {
                         drop(captured);
                         Some(())
                     }),
@@ -551,7 +561,7 @@ mod frame_tests {
                 7,
                 3,
                 scopes.authority(scope),
-                Box::new(move |(), _| {
+                Box::new(move |(), _, _| {
                     drop(value);
                     Some(())
                 }),
@@ -576,7 +586,7 @@ mod frame_tests {
                 7,
                 3,
                 scopes.authority(scope),
-                Box::new(move |(), _| {
+                Box::new(move |(), _, _| {
                     drop(value);
                     Some(())
                 }),

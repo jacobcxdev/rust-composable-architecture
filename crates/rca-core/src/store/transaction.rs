@@ -404,7 +404,7 @@ fn run_reactions<S: 'static, A: 'static, C: Execution<S, A>>(
             break;
         }
         let context = ReduceContext::new(parts.dependencies, parts.now, parts.scopes, transitions)
-            .with_issue_reporter(parts.issues.clone())
+            .with_issue_reporter(parts.issues)
             .in_scope(scope);
         #[cfg(feature = "diagnostics")]
         let context =
@@ -533,7 +533,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 parts.scopes,
                 &mut transitions,
             )
-            .with_issue_reporter(parts.issues.clone());
+            .with_issue_reporter(parts.issues);
             #[cfg(feature = "diagnostics")]
             let context = context.with_lifecycle_diagnostics(
                 parts.lifecycle_sink.as_deref_mut().map(|sink| {
@@ -580,7 +580,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 parts.scopes,
                 &mut transitions,
             )
-            .with_issue_reporter(parts.issues.clone());
+            .with_issue_reporter(parts.issues);
             #[cfg(feature = "diagnostics")]
             let context = context.with_lifecycle_diagnostics(
                 parts.lifecycle_sink.as_deref_mut().map(|sink| {
@@ -608,7 +608,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 parts.scopes,
                 &mut transitions,
             )
-            .with_issue_reporter(parts.issues.clone());
+            .with_issue_reporter(parts.issues);
             #[cfg(feature = "diagnostics")]
             let context = context.with_lifecycle_diagnostics(
                 parts.lifecycle_sink.as_deref_mut().map(|sink| {
@@ -654,7 +654,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 parts.scopes,
                 &mut transitions,
             )
-            .with_issue_reporter(parts.issues.clone());
+            .with_issue_reporter(parts.issues);
             #[cfg(feature = "diagnostics")]
             let context = context.with_lifecycle_diagnostics(
                 parts.lifecycle_sink.as_deref_mut().map(|sink| {

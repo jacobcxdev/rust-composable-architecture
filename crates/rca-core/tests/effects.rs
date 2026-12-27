@@ -1590,6 +1590,86 @@ fn cancelling_admitted_lineage_during_reduction_stops_sequence_successors() {
 }
 
 #[test]
+fn retiring_an_idle_row_prunes_a_stale_replacement_before_it_cancels_root_work() {
+    use rca_core::{KeyedAction, KeyedActionPath, KeyedState, KeyedStatePath, for_each};
+
+    type Rows = KeyedState<u8, ()>;
+    /// Retains a child effect beyond its lifetime, then tries to replace live root work.
+    #[derive(Debug)]
+    enum Action {
+        Capture(KeyedAction<u8, ()>),
+        Retire,
+        Replay,
+    }
+
+    // Removing row 2 either empties the collection or leaves a sibling behind.
+    for count in [2, 3] {
+        let mut keyed = for_each(
+            Reduce::new(|rows: &mut Rows, action: &Action, _| {
+                match action {
+                    Action::Capture(_) => {}
+                    Action::Retire => assert_eq!(rows.remove(&1), Some(())),
+                    Action::Replay => assert_eq!(rows.remove(&2), Some(())),
+                }
+                Effect::none()
+            }),
+            KeyedStatePath::new(|rows: &Rows| rows, |rows: &mut Rows| rows),
+            KeyedActionPath::new(
+                |action: &Action| match action {
+                    Action::Capture(child) => Some(child),
+                    Action::Retire | Action::Replay => None,
+                },
+                Action::Capture,
+            ),
+            Reduce::new(|(): &mut (), (): &(), _| Effect::send(())),
+        );
+        let mut retained = None;
+        let reducer = Reduce::new(move |rows: &mut Rows, action: &Action, context| {
+            let effect = keyed.reduce(rows, action, context);
+            match action {
+                Action::Capture(_) => {
+                    retained = Some(effect);
+                    Effect::future(std::future::pending()).cancellable("root")
+                }
+                Action::Retire => effect,
+                Action::Replay => retained
+                    .take()
+                    .expect("retained child effect")
+                    .cancellable_in_flight("root"),
+            }
+        });
+        let runtime = manual_support::ManualRuntime::new();
+        let rows: Rows = (1..=count).map(|id| (id, ())).collect();
+        let store = Store::new(rows, reducer, runtime.runtime());
+        let mut actor = runtime.take_only_queued_task();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut commit = |action| {
+            let receipt = store.try_send(action).expect("action admission");
+            assert!(actor.as_mut().poll(&mut cx).is_pending());
+            let mut receipt = std::pin::pin!(receipt.finish());
+            let Poll::Ready(Ok(task)) = receipt.as_mut().poll(&mut cx) else {
+                panic!("each action must commit in one poll");
+            };
+            task
+        };
+
+        let root = commit(Action::Capture(KeyedAction::new(1, ())));
+        let mut live = runtime.take_only_queued_task();
+        assert!(commit(Action::Retire).is_finished());
+        assert!(commit(Action::Replay).is_finished());
+        assert!(
+            live.as_mut().poll(&mut cx).is_pending(),
+            "row count: {count}"
+        );
+        root.cancel();
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert!(live.as_mut().poll(&mut cx).is_ready());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert!(root.is_cancelled() && root.is_finished());
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "the retained cross-scope effect and retirement schedule form one observable case"

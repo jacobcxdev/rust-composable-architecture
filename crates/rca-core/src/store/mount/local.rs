@@ -623,7 +623,7 @@ where
                     self.registration_identity().expect("child registration"),
                     ordinal,
                     context.scopes(),
-                ) && let Some(batch) = captured(state, context.reborrow())
+                ) && let Some(batch) = captured.run(state, context.reborrow())
                 {
                     work.push(batch);
                 }
@@ -701,28 +701,29 @@ where
                         .clone();
                     let ingress =
                         Weak::clone(&self.0.binding.get().expect("bound reaction").ingress);
-                    let captured_authority = authority.clone();
                     frame.insert(
                         self.registration_identity().expect("child registration"),
                         ordinal,
                         authority.clone(),
-                        Box::new(move |state: &R, context: ReduceContext<'_>| {
-                            let child =
-                                path.read_structural(state, &|| context.installation_is_live());
-                            if !context.installation_is_live() {
-                                return None;
-                            }
-                            let task = captured(child?, context)?;
-                            Some(Batch::Mounted {
-                                work: Some(node.initial_work(
-                                    path,
-                                    ingress,
-                                    captured_authority,
-                                    task,
-                                )),
-                                scope,
-                            })
-                        }),
+                        Box::new(
+                            move |state: &R, context: ReduceContext<'_>, captured_authority| {
+                                let child =
+                                    path.read_structural(state, &|| context.installation_is_live());
+                                if !context.installation_is_live() {
+                                    return None;
+                                }
+                                let task = captured(child?, context)?;
+                                Some(Batch::Mounted {
+                                    work: Some(node.initial_work(
+                                        path,
+                                        ingress,
+                                        captured_authority,
+                                        task,
+                                    )),
+                                    scope,
+                                })
+                            },
+                        ),
                     );
                 }
             }
