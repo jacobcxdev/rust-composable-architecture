@@ -779,8 +779,9 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
     async fn process_due_timer_batch(&mut self) -> bool {
         // With only one timer the selected batch cannot grow. Otherwise a
         // second deadline might have passed since the initial check.
-        let only_timer_due = self.timers.len() == 1;
-        if !self.dispatch_timer_batch(only_timer_due).await {
+        if let Some(wait) = self.timers.take_wait(crate::MonotonicInstant::MAX) {
+            self.finish_wait(wait);
+        } else if !self.dispatch_timer_batch(self.timers.len() == 1).await {
             return false;
         }
         C::yield_now(&self.runtime).await;
@@ -1539,6 +1540,16 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         turn.flow
     }
 
+    /// Retire the detached wait before publishing the new test snapshot.
+    fn finish_wait(&mut self, timer: DueTimer<TimerContext>) {
+        if self.registry.task_is_running(timer.task) {
+            self.registry
+                .complete_actor(timer.task, timer.payload.wait_status());
+        }
+        drop(timer);
+        self.refresh_assertion_snapshot();
+    }
+
     /// Processes a finite due batch, rechecking cancellation before interval rescheduling.
     ///
     /// Typed frontiers defer this batch's terminal notifications until later due
@@ -1563,17 +1574,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         } else {
             C::now(&self.runtime)
         };
-        if let Some(timer) = self.timers.take_wait(cutoff) {
-            let DueTimer {
-                task,
-                payload: context,
-                ..
-            } = timer;
-            if self.registry.task_is_running(task) {
-                self.registry.complete_actor(task, context.wait_status());
-            }
-            drop(context);
-            self.refresh_assertion_snapshot();
+        if !only_timer_due && let Some(timer) = self.timers.take_wait(cutoff) {
+            self.finish_wait(timer);
             return true;
         }
         // Detach storage before dispatch so callbacks may change the queue.
