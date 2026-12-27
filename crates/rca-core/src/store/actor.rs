@@ -650,10 +650,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             }
             timer_free_turns = 0;
 
-            if prefer == ReadySource::Timers
-                && let Some(now) = self.due_time()
-            {
-                if !self.process_due_timer_batch(now).await {
+            if prefer == ReadySource::Timers && self.has_due_timer() {
+                if !self.process_due_timer_batch().await {
                     return Drive::Stopped;
                 }
                 prefer = ReadySource::Commands;
@@ -683,8 +681,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 continue;
             }
 
-            if let Some(now) = self.due_time() {
-                if !self.process_due_timer_batch(now).await {
+            if self.has_due_timer() {
+                if !self.process_due_timer_batch().await {
                     return Drive::Stopped;
                 }
                 prefer = ReadySource::Commands;
@@ -766,23 +764,23 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         }
     }
 
-    /// Returns the sample that established the first deadline is due.
-    fn due_time(&self) -> Option<crate::MonotonicInstant> {
-        let now = C::now(&self.runtime);
-        self.timers.has_due(now).then_some(now)
+    /// Checks the first deadline without removing the timer.
+    fn has_due_timer(&self) -> bool {
+        self.timers.has_due(C::now(&self.runtime))
     }
 
-    /// An expired host sleep still needs a fresh clock sample on the first poll.
+    /// An expired host sleep needs a fresh clock sample on the first poll.
     fn process_timer_batch(&mut self) -> impl Future<Output = bool> + '_ {
-        self.process_timer_batch_at(None)
+        self.dispatch_timer_batch(false)
     }
 
     /// Processes one due batch, then yields before another source gets its turn.
-    async fn process_due_timer_batch(&mut self, now: crate::MonotonicInstant) -> bool {
+    /// Call immediately after `has_due_timer` succeeds, before changing the queue.
+    async fn process_due_timer_batch(&mut self) -> bool {
         // With only one timer the selected batch cannot grow. Otherwise a
         // second deadline might have passed since the initial check.
-        let known = (self.timers.len() == 1).then_some(now);
-        if !self.process_timer_batch_at(known).await {
+        let only_timer_due = self.timers.len() == 1;
+        if !self.dispatch_timer_batch(only_timer_due).await {
             return false;
         }
         C::yield_now(&self.runtime).await;
@@ -1557,9 +1555,15 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
             reason = "the batch starts on first poll in every feature configuration; only typed test gates can suspend it"
         )
     )]
-    async fn process_timer_batch_at(&mut self, known: Option<crate::MonotonicInstant>) -> bool {
-        let now = known.unwrap_or_else(|| C::now(&self.runtime));
-        if let Some(timer) = self.timers.take_wait(now) {
+    async fn dispatch_timer_batch(&mut self, only_timer_due: bool) -> bool {
+        // The cutoff only selects timers. If we already checked the sole
+        // deadline, take it without carrying a timestamp across the wait.
+        let cutoff = if only_timer_due {
+            crate::MonotonicInstant::MAX
+        } else {
+            C::now(&self.runtime)
+        };
+        if let Some(timer) = self.timers.take_wait(cutoff) {
             let DueTimer {
                 task,
                 payload: context,
@@ -1575,7 +1579,8 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         // Detach storage before dispatch so callbacks may change the queue.
         // A return or unwind drops the local queue and every remaining payload.
         let mut due = std::mem::take(&mut self.due_timers);
-        self.timers.pop_due_into(now, TIMER_BATCH_LIMIT, &mut due);
+        self.timers
+            .pop_due_into(cutoff, TIMER_BATCH_LIMIT, &mut due);
         // A typed gate may drain unrelated runtime control while this finite
         // batch is suspended. Its own timer completions become continuable only
         // after later due actions have had their normal chance to retire scopes.
@@ -3187,8 +3192,13 @@ ordinary_test_items! {
 
                 now_seconds.store(5, Ordering::Relaxed);
                 now_calls.store(0, Ordering::Relaxed);
-                let now = actor.due_time().expect("the first wait is due");
-                assert!(futures_executor::block_on(actor.process_due_timer_batch(now)));
+                drop(actor.process_timer_batch());
+                assert_eq!(
+                    now_calls.load(Ordering::Relaxed), 0,
+                    "a discarded timer batch must not sample the clock"
+                );
+                assert!(actor.has_due_timer(), "the first wait is due");
+                assert!(futures_executor::block_on(actor.process_due_timer_batch()));
                 assert!(actor.timers.is_empty());
                 assert_eq!(now_calls.load(Ordering::Relaxed), count);
 
