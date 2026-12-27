@@ -10,11 +10,14 @@ mod guard_tests;
 
 use super::carriers::Carriers;
 use super::mount::MountDeclaration;
+use super::mount::ReactionRunner;
+use super::scope::ScopeToken;
 use super::scope::{ScopeAuthority, ScopeRegistry};
 use super::transaction::Batch;
 use crate::feature::{InitialPolicy, ReactionChange};
 use crate::{ReactionContext, ReduceContext, Task};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
@@ -24,6 +27,113 @@ use std::sync::{Arc, Weak};
 /// means that the Store closed and the caller must not enter the mutation.
 pub(crate) type BeforeMutation<'a, S> = dyn FnMut(&S, &ScopeRegistry) -> bool + 'a;
 
+/// Positions of changed hooks in a completed run of direct, fixed leaves.
+///
+/// The collection retains no state, scope authority, or callbacks here.
+/// Contiguous runs need no allocation, even when every leaf has a hook.
+#[derive(Clone)]
+pub(crate) enum LeafReactions {
+    /// All leaves can be skipped.
+    None(usize),
+    /// Visit every leaf without asking it for subtree metadata.
+    All(usize),
+    /// Visit only these offsets within the given number of leaves.
+    Sparse(usize, Arc<[usize]>),
+}
+
+/// Visits every structural boundary, but skips known hook-free leaves.
+///
+/// Keeping the collection itself in the traversal closes earlier subtrees
+/// before a sibling starts. The count lets callers reserve storage before a
+/// known group of callbacks, without guessing from the total roster size.
+pub(super) fn roster<R, A, C: Carriers<R, A>>(
+    mounts: &[Box<C::Mount>],
+) -> impl Iterator<Item = (usize, &C::Mount)> {
+    let mut cursor = 0;
+    let mut active: Option<Arc<[usize]>> = None;
+    let mut start = 0;
+    let mut offset = 0;
+    let mut dense_end = 0;
+    std::iter::from_fn(move || {
+        if let Some(offsets) = &active {
+            if let Some(&relative) = offsets.get(offset) {
+                offset += 1;
+                let index = start + relative;
+                return Some((0, mounts[index].as_ref()));
+            }
+            active = None;
+        }
+        let index = cursor;
+        let owner = mounts.get(index)?;
+        cursor += 1;
+        let mut upcoming = 0;
+        if index >= dense_end
+            && let Some(leaves) = owner.leaf_reactions()
+        {
+            match leaves {
+                LeafReactions::None(count) => cursor += count,
+                LeafReactions::All(count) => {
+                    upcoming = count;
+                    dense_end = cursor + count;
+                }
+                LeafReactions::Sparse(count, offsets) => {
+                    upcoming = offsets.len();
+                    start = cursor;
+                    cursor += count;
+                    active = Some(offsets);
+                    offset = 0;
+                }
+            }
+        }
+        Some((upcoming, owner.as_ref()))
+    })
+}
+
+/// The runner and scope selected before the first factory runs.
+type Entry<'a, S, A, C> = (ScopeToken, &'a dyn ReactionRunner<S, A, C>);
+
+/// Orders child factories before parents, with the root last.
+pub(super) fn freeze<S, A, C: Carriers<S, A>>(
+    mounts: &[Box<C::Mount>],
+    root: ScopeToken,
+    has_recipes: bool,
+) -> Vec<Entry<'_, S, A, C>> {
+    // Freeze metadata before invoking any hook. Factories can construct owned
+    // work, but cannot discover another registration or poll it in this turn.
+    let mut initial_roster = Vec::new();
+    let mut root_initial = None;
+    // Only recipe-enabled rosters need the depth stack. The ordinary flat path
+    // keeps its existing single finite roster allocation and declaration order.
+    let mut parents = Vec::new();
+    for (upcoming, mount) in roster::<S, A, C>(mounts) {
+        let selected = mount.reaction_entry();
+        if selected.is_some_and(|(scope, _)| scope == root) {
+            root_initial = selected;
+            continue;
+        }
+        if upcoming != 0 {
+            initial_roster.reserve(upcoming);
+        }
+        if has_recipes {
+            while let Some((_, entry)) = parents.pop_if(|(depth, _)| *depth >= mount.depth()) {
+                initial_roster.push(entry);
+            }
+        }
+        if let Some(entry) = selected {
+            if has_recipes {
+                parents.push((mount.depth(), entry));
+            } else {
+                initial_roster.push(entry);
+            }
+        }
+    }
+    initial_roster.extend(parents.into_iter().rev().map(|(_, entry)| entry));
+    // The root is the actual enclosing scope, not a depth-zero sibling whose
+    // physical registration position could run it before a mounted subtree.
+    initial_roster.extend(root_initial);
+    initial_roster
+}
+
 /// Keeps one projection paired with its original scope configuration.
 struct Saved<S, T> {
     /// Authority captured before the mutation, including ancestor configurations.
@@ -32,27 +142,32 @@ struct Saved<S, T> {
     capture: Box<Captured<S, T>>,
 }
 
+/// Pairs a live declaration address with its callback ordinal.
+type Key = (usize, usize);
+
 /// Holds the independent reaction projections for one admitted mutation.
-///
-/// The key combines a live declaration address with its reaction ordinal.
-/// Lookup does not determine callback order. The post-mutation roster does.
+/// The post-mutation roster decides delivery order, never this container.
 pub(crate) struct Frame<S, T> {
-    /// Initialises the map and its hash state only after the first capture.
-    captures: Option<std::collections::HashMap<(usize, usize), Saved<S, T>>>,
+    /// In capture order, often also the order in which hooks run.
+    captures: Vec<(Key, Option<Saved<S, T>>)>,
+    /// First value not yet delivered or indexed.
+    next: usize,
+    /// Only a reorder, removal, or child-before-parent visit needs an index.
+    skipped: Option<HashMap<Key, usize>>,
 }
 
 impl<S, T> Default for Frame<S, T> {
     fn default() -> Self {
-        Self { captures: None }
+        Self {
+            captures: Vec::new(),
+            next: 0,
+            skipped: None,
+        }
     }
 }
 
 impl<S, T> Frame<S, T> {
-    /// Saves one capture for a declaration and its reaction ordinal.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the same registration already has a capture in this mutation.
+    /// Capture visits each declaration once and its ordinals in order.
     pub(super) fn insert(
         &mut self,
         declaration: usize,
@@ -60,14 +175,13 @@ impl<S, T> Frame<S, T> {
         authority: ScopeAuthority,
         capture: Box<Captured<S, T>>,
     ) {
-        let old = self
-            .captures
-            .get_or_insert_with(std::collections::HashMap::new)
-            .insert((declaration, ordinal), Saved { authority, capture });
-        assert!(
-            old.is_none(),
-            "one capture per admitted mutation and registration"
+        debug_assert!(
+            self.captures
+                .last()
+                .is_none_or(|((last, index), _)| { *last != declaration || *index < ordinal })
         );
+        self.captures
+            .push(((declaration, ordinal), Some(Saved { authority, capture })));
     }
 
     /// Removes a capture and returns it only while its authority still matches.
@@ -80,10 +194,41 @@ impl<S, T> Frame<S, T> {
         ordinal: usize,
         scopes: &ScopeRegistry,
     ) -> Option<Box<Captured<S, T>>> {
-        let saved = self.captures.as_mut()?.remove(&(declaration, ordinal))?;
+        let key = (declaration, ordinal);
+        let saved = if self
+            .captures
+            .get(self.next)
+            .is_some_and(|(first, _)| *first == key)
+        {
+            self.next += 1;
+            self.captures[self.next - 1].1.take()?
+        } else {
+            self.take_out_of_order(key)?
+        };
         // New incarnations run Initial hooks instead of consuming old captures.
         // Retained incarnations must still validate their captured authority.
         scopes.accepts(&saved.authority).then_some(saved.capture)
+    }
+
+    /// Leave saved values in place. Each skipped position enters the index once.
+    fn take_out_of_order(&mut self, key: Key) -> Option<Saved<S, T>> {
+        if let Some(index) = self.skipped.as_mut().and_then(|map| map.remove(&key)) {
+            return self.captures[index].1.take();
+        }
+        // Reversing a list needs no index either.
+        if self.next < self.captures.len() && self.captures.last()?.0 == key {
+            return self.captures.pop()?.1;
+        }
+        while let Some((next, saved)) = self.captures.get_mut(self.next) {
+            let index = self.next;
+            self.next += 1;
+            if *next == key {
+                return saved.take();
+            }
+            let previous = self.skipped.get_or_insert_default().insert(*next, index);
+            assert!(previous.is_none(), "one capture per registration");
+        }
+        None
     }
 }
 
@@ -97,9 +242,12 @@ pub(super) fn capture<R, A, C: Carriers<R, A>>(
     scopes: &ScopeRegistry,
     frame: &mut Frame<R, Batch<R, A, C>>,
 ) -> bool {
-    for mount in mounts {
+    for (upcoming, mount) in roster::<R, A, C>(mounts) {
         if !scopes.installation_is_live() {
             return false;
+        }
+        if upcoming != 0 {
+            frame.captures.reserve(upcoming);
         }
         mount.capture_reactions(state, scopes, frame);
     }
@@ -332,6 +480,63 @@ mod frame_tests {
     ordinary_test_items! {
         use super::{Frame, ScopeRegistry};
         use std::rc::Rc;
+
+        #[test]
+        fn reversed_delivery_needs_no_index_and_a_missing_first_value_loses_nothing() {
+            let (_lifecycle, scopes) = ScopeRegistry::for_test();
+            for missing in [false, true] {
+                let mut frame = Frame::<(), ()>::default();
+                for declaration in 0..16 {
+                    frame.insert(declaration, 0, scopes.authority(scopes.root()), Box::new(|(), _| None));
+                }
+                if missing {
+                    assert!(frame.take(16, 0, &scopes).is_none());
+                }
+                for declaration in (0..16).rev() {
+                    assert!(frame.take(declaration, 0, &scopes).is_some());
+                }
+                if !missing {
+                    assert!(frame.skipped.is_none(), "reversal allocated an index");
+                }
+                for declaration in 0..16 {
+                    assert!(frame.take(declaration, 0, &scopes).is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn changing_order_after_a_matching_prefix_keeps_each_value_with_its_registration() {
+            let (_lifecycle, scopes) = ScopeRegistry::for_test();
+            let scope = scopes.root();
+            let mut frame = Frame::<(), ()>::default();
+            let labels = [(7, 0), (8, 0), (8, 2), (9, 0), (10, 0)];
+            let values = labels.map(|_| Rc::new(()));
+            for ((declaration, ordinal), value) in labels.into_iter().zip(&values) {
+                let captured = Rc::clone(value);
+                frame.insert(
+                    declaration,
+                    ordinal,
+                    scopes.authority(scope),
+                    Box::new(move |(), _| {
+                        drop(captured);
+                        Some(())
+                    }),
+                );
+            }
+            for i in [0, 3, 2, 1] {
+                let (declaration, ordinal) = labels[i];
+                assert_eq!(Rc::strong_count(&values[i]), 2);
+                drop(frame.take(declaration, ordinal, &scopes).unwrap());
+                assert_eq!(Rc::strong_count(&values[i]), 1);
+                if i == 3 {
+                    assert!(frame.take(8, 1, &scopes).is_none());
+                    assert!(frame.take(7, 0, &scopes).is_none());
+                }
+            }
+            assert_eq!(Rc::strong_count(&values[4]), 2);
+            drop(frame);
+            assert!(values.iter().all(|value| Rc::strong_count(value) == 1));
+        }
 
         #[test]
         fn frame_takes_each_capture_once_and_returns_none_when_empty() {

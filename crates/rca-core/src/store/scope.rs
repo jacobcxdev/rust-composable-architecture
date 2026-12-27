@@ -1475,12 +1475,11 @@ impl ScopeRegistry {
         if desired.len() < 2 {
             return;
         }
-        let selected: HashSet<_> = desired.iter().copied().collect();
         let children = self
             .child_lists
             .get(&parent)
             .expect("selected children have a sibling ring");
-        let mut order = Vec::new();
+        let mut order = Vec::with_capacity(desired.len());
         let mut cursor = children.first;
         loop {
             order.push(cursor);
@@ -1491,18 +1490,29 @@ impl ScopeRegistry {
         }
         #[cfg(all(test, feature = "allocation-measurement"))]
         super::mount::collection_costs::record_ring(order.len());
-        let mut native = desired.iter();
-        let mut changed = false;
-        for token in &mut order {
-            if selected.contains(token) {
-                let replacement = *native.next().expect("selected native slot");
-                changed |= *token != replacement;
-                *token = replacement;
+        // The roster supplies distinct live children. When it fills the ring,
+        // there are no other siblings whose positions we need to preserve.
+        let order = if order.len() == desired.len() {
+            if order == desired {
+                return;
             }
-        }
-        if !changed {
-            return;
-        }
+            desired
+        } else {
+            let selected: HashSet<_> = desired.iter().copied().collect();
+            let mut native = desired.iter();
+            let mut changed = false;
+            for token in &mut order {
+                if selected.contains(token) {
+                    let replacement = *native.next().expect("selected native slot");
+                    changed |= *token != replacement;
+                    *token = replacement;
+                }
+            }
+            if !changed {
+                return;
+            }
+            &order
+        };
         // All allocation is complete. This loop runs no user code.
         for (index, token) in order.iter().enumerate() {
             let record = self.records.get_mut(token).expect("validated sibling");

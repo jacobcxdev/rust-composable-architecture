@@ -1,4 +1,4 @@
-//! Allocation-free conversion and polling of pending and buffered action receipts.
+//! Allocation-free receipt polling and reuse across caller handoffs.
 
 #![cfg(feature = "allocation-measurement")]
 
@@ -131,10 +131,113 @@ fn receipt_conversion_and_polling_need_no_extra_allocation() {
     );
 }
 
+/// Measures the whole edit and ordered read, including the runtime's turns.
+fn repeated_caller_edits_reuse_both_replies() {
+    if allocation_test::run_in_child("repeated_caller_edits_reuse_both_replies") {
+        return;
+    }
+
+    let runtime = support::ManualRuntime::new();
+    let rows: rca_core::KeyedState<usize, usize> = (0..16).map(|id| (id, 0)).collect();
+    let feature = rca_core::Reduce::new(
+        |rows: &mut rca_core::KeyedState<usize, usize>, value: &usize, _| {
+            *rows.get_mut(&7).unwrap() = *value;
+            Effect::none()
+        },
+    );
+    let store = Store::builder(rows, feature, runtime.runtime())
+        .build_for_caller()
+        .unwrap();
+    let mut actor = runtime.take_only_queued_task();
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+
+    // The two handoffs fall on different commands. Run the same closure twice
+    // so both reply slots are warm before measurement.
+    let mut edit = |start| {
+        let mut handoffs = [0, 0];
+        for value in start..start + 65 {
+            let mut send = std::pin::pin!(store.send(value));
+            let mut committed = send.as_mut().poll(&mut context);
+            if committed.is_pending() {
+                handoffs[0] += 1;
+                assert!(actor.as_mut().poll(&mut context).is_pending());
+                committed = send.poll(&mut context);
+            }
+            assert!(matches!(committed, Poll::Ready(Ok(task)) if task.is_finished()));
+            let mut read = std::pin::pin!(store.read(|rows| *rows.get(&7).unwrap()));
+            let mut result = read.as_mut().poll(&mut context);
+            if result.is_pending() {
+                handoffs[1] += 1;
+                assert!(actor.as_mut().poll(&mut context).is_pending());
+                result = read.poll(&mut context);
+            }
+            assert!(matches!(result, Poll::Ready(Ok(current)) if current == value));
+        }
+        assert_eq!(handoffs, [1, 1]);
+    };
+    edit(1);
+    let profiler = dhat::Profiler::builder().testing().build();
+    let before = dhat::HeapStats::get();
+    edit(66);
+    let after = dhat::HeapStats::get();
+    drop(profiler);
+    assert_eq!(after.total_blocks, before.total_blocks);
+    assert_eq!(after.total_bytes, before.total_bytes);
+}
+
+/// A zero-sized output can still force a large allocation for its optional slot.
+fn aligned_query_output_does_not_stay_in_the_cache() {
+    #[repr(align(4096))]
+    struct Aligned;
+
+    if allocation_test::run_in_child("aligned_query_output_does_not_stay_in_the_cache") {
+        return;
+    }
+
+    let runtime = support::ManualRuntime::new();
+    let store = Store::builder(0, Append, runtime.runtime())
+        .build_for_caller()
+        .unwrap();
+    let mut actor = runtime.take_only_queued_task();
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    for _ in 0..64 {
+        let mut read = std::pin::pin!(store.read(|_| ()));
+        assert!(matches!(
+            read.as_mut().poll(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    let profiler = dhat::Profiler::builder().testing().build();
+    let before = dhat::HeapStats::get();
+    let output = {
+        let mut read = std::pin::pin!(store.read(|_| Aligned));
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert!(actor.as_mut().poll(&mut context).is_pending());
+        read.poll(&mut context)
+    };
+    assert!(matches!(output, Poll::Ready(Ok(Aligned))));
+    let after = dhat::HeapStats::get();
+    drop(profiler);
+    assert!(after.curr_bytes < before.curr_bytes + align_of::<Aligned>());
+}
+
 /// Preserves the exact names of the isolated allocation cases.
-const CASES: &[(&str, fn())] = &[(
-    "receipt_conversion_and_polling_need_no_extra_allocation",
-    receipt_conversion_and_polling_need_no_extra_allocation,
-)];
+const CASES: &[(&str, fn())] = &[
+    (
+        "receipt_conversion_and_polling_need_no_extra_allocation",
+        receipt_conversion_and_polling_need_no_extra_allocation,
+    ),
+    (
+        "repeated_caller_edits_reuse_both_replies",
+        repeated_caller_edits_reuse_both_replies,
+    ),
+    (
+        "aligned_query_output_does_not_stay_in_the_cache",
+        aligned_query_output_does_not_stay_in_the_cache,
+    ),
+];
 
 include!("support/allocation_main.rs");

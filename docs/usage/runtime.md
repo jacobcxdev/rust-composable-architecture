@@ -150,8 +150,11 @@ A long callback delays other users of the same Store.
 If a callback panics, the Store stops and the panic unwinds on the task that ran the callback.
 The runtime still runs effects and drives timers. This option does not remove the `Send` bounds or guarantee a synchronous reply.
 
-See the [caller tests](../../crates/rca-core/tests/store_actor/caller.rs) for ordering and shutdown, and the
-[timer tests](../../crates/rca-core/tests/timers.rs) for cancellation while a caller holds the actor.
+When a caller yields, RCA can reuse empty reply storage for repeated sends and reads.
+It does not cache the previous result. A different query, a large value, or overlapping requests can still allocate.
+See the [caller tests](../../crates/rca-core/tests/store_actor/caller.rs) for ordering and shutdown,
+the [handoff tests](../../crates/rca-core/tests/store_actor/caller_handoff.rs) for abandoned requests,
+and the [timer tests](../../crates/rca-core/tests/timers.rs) for cancellation while a caller holds the actor.
 
 ## Effects
 

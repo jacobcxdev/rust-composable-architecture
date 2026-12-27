@@ -276,6 +276,14 @@ impl<S, A, C: Carriers<S, A>> Batch<S, A, C> {
     }
 }
 
+/// Caller stores can acknowledge through a borrowed or a queued slot.
+enum CallerReply<'a> {
+    /// A borrowed actor must check for host loss before stamping the revision.
+    Direct(&'a super::Lifecycle, &'a mut Option<ActionTask>),
+    /// The runtime owns this turn, so it follows ordinary mailbox commit rules.
+    Queued(&'a mut super::actor::caller::reply::Sender<ActionTask>),
+}
+
 /// Keeps the entered request's terminal owner through stamping and publication.
 enum Reply<A, R> {
     /// Structural installation has no action reply channel.
@@ -311,7 +319,7 @@ impl<A, R: CommitReply> Reply<A, R> {
     }
 
     /// Transfers the final receipt once, after the commit's owned work is registered.
-    fn complete(self, task: ActionTask, direct: Option<&mut Option<ActionTask>>) {
+    fn complete(self, task: ActionTask, caller: Option<CallerReply<'_>>) {
         match self {
             Self::Structural => {}
             Self::Action {
@@ -323,10 +331,12 @@ impl<A, R: CommitReply> Reply<A, R> {
                 if let Some(assertion_reply) = assertion_reply {
                     let _ = assertion_reply.try_send(Ok(task.clone()));
                 }
-                if let Some(slot) = direct {
-                    *slot = Some(task);
-                } else {
-                    let _ = reply.send(Ok(task));
+                match caller {
+                    Some(CallerReply::Direct(_, slot)) => *slot = Some(task),
+                    Some(CallerReply::Queued(sender)) => sender.send(task),
+                    None => {
+                        let _ = reply.send(Ok(task));
+                    }
                 }
             }
             Self::Send(reply) => reply.complete(task),
@@ -356,7 +366,21 @@ pub(super) fn commit_direct<S: Send + 'static, A: Send + 'static>(
     commit_inner(
         parts,
         Mutation::Action(command, None),
-        Some((lifecycle, reply)),
+        Some(CallerReply::Direct(lifecycle, reply)),
+    )
+}
+
+/// Uses a reusable reply for an ordinary, mailbox-ordered external action.
+pub(super) fn commit_queued<S: 'static, A: 'static, C: Execution<S, A>>(
+    parts: TransactionParts<'_, S, A, C>,
+    action: A,
+    mut reply: super::actor::caller::reply::Sender<ActionTask>,
+) -> Turn<C::Future> {
+    let command = ActionCommand::external(action, CommitSender::disconnected());
+    commit_inner(
+        parts,
+        Mutation::Action(command, None),
+        Some(CallerReply::Queued(&mut reply)),
     )
 }
 
@@ -367,38 +391,12 @@ fn run_reactions<S: 'static, A: 'static, C: Execution<S, A>>(
     captures: &mut super::reaction::Frame<S, Batch<S, A, C>>,
     initial_work: &mut Vec<Batch<S, A, C>>,
 ) {
-    // Freeze metadata before invoking any hook. Factories can construct owned
-    // work, but cannot discover another registration or poll it in this turn.
-    let mut initial_roster = Vec::new();
-    let mut root_initial = None;
-    // Only recipe-enabled rosters need the depth stack. The ordinary flat path
-    // keeps its existing single finite roster allocation and declaration order.
-    let mut parents = Vec::new();
-    for (index, mount) in parts.mounts.iter().enumerate() {
-        let scope = mount.reaction_entry().map(|(scope, _)| scope);
-        if scope == Some(parts.scopes.root()) {
-            root_initial = scope.map(|scope| (index, scope));
-            continue;
-        }
-        if parts.has_mount_recipes {
-            while let Some((_, entry)) = parents.pop_if(|(depth, _)| *depth >= mount.depth()) {
-                initial_roster.push(entry);
-            }
-        }
-        if let Some(scope) = scope {
-            let entry = (index, scope);
-            if parts.has_mount_recipes {
-                parents.push((mount.depth(), entry));
-            } else {
-                initial_roster.push(entry);
-            }
-        }
-    }
-    initial_roster.extend(parents.into_iter().rev().map(|(_, entry)| entry));
-    // The root is the actual enclosing scope, not a depth-zero sibling whose
-    // physical registration position could run it before a mounted subtree.
-    initial_roster.extend(root_initial);
-    for (index, scope) in initial_roster {
+    let initial_roster = super::reaction::freeze::<S, A, C>(
+        parts.mounts,
+        parts.scopes.root(),
+        parts.has_mount_recipes,
+    );
+    for (scope, runner) in initial_roster {
         // The frozen roster cannot change through dependency-only factories
         // while this turn owns State/scopes. Root closure can still happen in a
         // callback (or on another thread), and must prevent the next entry.
@@ -416,11 +414,7 @@ fn run_reactions<S: 'static, A: 'static, C: Execution<S, A>>(
                     *parts.commit_version,
                 )
             }));
-        parts.mounts[index]
-            .reaction_entry()
-            .expect("frozen reaction entry remains selected")
-            .1
-            .run(parts.state, scope, context, captures, initial_work);
+        runner.run(parts.state, scope, context, captures, initial_work);
     }
 }
 
@@ -432,7 +426,7 @@ fn run_reactions<S: 'static, A: 'static, C: Execution<S, A>>(
 fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     mut parts: TransactionParts<'_, S, A, C>,
     mutation: Mutation<'_, S, A, C>,
-    direct: Option<(&super::Lifecycle, &mut Option<ActionTask>)>,
+    caller: Option<CallerReply<'_>>,
 ) -> Turn<C::Future> {
     let installation = matches!(mutation, Mutation::Structural);
     #[cfg(feature = "test-util")]
@@ -458,8 +452,9 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     let mut operation_work = crate::effect::operation::OperationWork::default();
     let mut transitions = ScopeTransitionBatch::default();
     let mut output_work = Vec::new();
-    let has_reactions = parts.mounts.iter().any(|mount| mount.has_reactions());
-    let mut captures = super::reaction::Frame::default();
+    let has_reactions = !parts.mounts.is_empty()
+        && super::reaction::roster::<S, A, C>(parts.mounts).any(|(_, mount)| mount.has_reactions());
+    let mut captures = None;
     let (mut work, provenance, mut reply, cancellation): (Batch<S, A, C>, _, _, _) = match mutation
     {
         Mutation::Structural => (
@@ -518,7 +513,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                     parts.mounts,
                     parts.state,
                     parts.scopes,
-                    &mut captures,
+                    captures.get_or_insert_default(),
                 )
             {
                 let error =
@@ -571,7 +566,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                     parts.mounts,
                     parts.state,
                     parts.scopes,
-                    &mut captures,
+                    captures.get_or_insert_default(),
                 )
             {
                 let error =
@@ -624,7 +619,12 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 }),
             );
             let mut capture = |state: &S, scopes: &ScopeRegistry| {
-                super::reaction::capture::<S, A, C>(parts.mounts, state, scopes, &mut captures)
+                super::reaction::capture::<S, A, C>(
+                    parts.mounts,
+                    state,
+                    scopes,
+                    captures.get_or_insert_default(),
+                )
             };
             let before = has_reactions
                 .then_some(&mut capture as &mut super::reaction::BeforeMutation<'_, S>);
@@ -665,7 +665,12 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 }),
             );
             let mut capture = |state: &S, scopes: &ScopeRegistry| {
-                super::reaction::capture::<S, A, C>(parts.mounts, state, scopes, &mut captures)
+                super::reaction::capture::<S, A, C>(
+                    parts.mounts,
+                    state,
+                    scopes,
+                    captures.get_or_insert_default(),
+                )
             };
             let before = has_reactions
                 .then_some(&mut capture as &mut super::reaction::BeforeMutation<'_, S>);
@@ -691,7 +696,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                     parts.mounts,
                     parts.state,
                     parts.scopes,
-                    &mut captures,
+                    captures.get_or_insert_default(),
                 ) {
                     let error = TaskAccessError::new(
                         TaskAccessReason::StoreClosed,
@@ -770,7 +775,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
         run_reactions(
             &mut parts,
             &mut transitions,
-            &mut captures,
+            captures.get_or_insert_default(),
             &mut initial_work,
         );
     }
@@ -793,7 +798,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     let operations = provenance.operations();
     // The host can disappear during reduction. Once it revokes the turn,
     // neither a revision nor the work from this action can escape.
-    if let Some((lifecycle, _)) = &direct
+    if let Some(CallerReply::Direct(lifecycle, _)) = &caller
         && !lifecycle.claim_commit()
     {
         return Turn::rejected(TaskAccessError::new(
@@ -847,7 +852,11 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
         // Keep empty backing buffers' destruction at the original loop boundary,
         // including before queued launches if primary registration unwinds.
         let empty_secondary = (output_work, initial_work);
-        register(work);
+        // A bare empty root owns nothing. Do not pass the whole batch through
+        // registration on a state-only edit. Wrapped effects can still cancel.
+        if !matches!(work, Batch::Root(RootWork::Empty)) {
+            register(work);
+        }
         drop(empty_secondary);
     } else {
         for work in std::iter::once(work).chain(output_work).chain(initial_work) {
@@ -886,7 +895,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     drop(operation_work);
     #[cfg(feature = "test-util")]
     structural_terminal.record(Ok(()));
-    reply.complete(task, direct.map(|(_, reply)| reply));
+    reply.complete(task, caller);
     Turn {
         flow: true,
         installation,

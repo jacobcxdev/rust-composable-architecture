@@ -1083,6 +1083,11 @@ pub(crate) trait MountDeclaration<R, A, C: Carriers<R, A> = Shared> {
         false
     }
 
+    /// Selects changed hooks when all initial callbacks in this leaf interval have run.
+    fn leaf_reactions(&self) -> Option<reaction::LeafReactions> {
+        None
+    }
+
     /// Captures previous values while the pre-mutation registration remains live.
     fn capture_reactions(
         &self,

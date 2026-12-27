@@ -295,6 +295,73 @@ macro_rules! root_closing_cases {
             }
 
             #[test]
+            fn dropping_a_sibling_can_hide_a_retained_key() {
+                use $($api)::+::{EntryMount, MountChildren};
+                use rca_core::KeyedState;
+
+                struct Pages {
+                    rows: [KeyedState<u8, i32>; 2],
+                    selected: Arc<AtomicUsize>,
+                }
+                struct RemoveSibling;
+                impl Feature for RemoveSibling {
+                    type State = Pages;
+                    type Action = ();
+                    fn update(&mut self, pages: &mut Pages, (): &(), _: &mut FeatureContext<'_, Pages, ()>) {
+                        pages.rows[0].remove(&2);
+                    }
+                }
+
+                let driver = Driver::default();
+                let selected = Arc::new(AtomicUsize::new(0));
+                let pages = Pages {
+                    rows: [[(1, 10), (2, 20)].into_iter().collect(), KeyedState::new()],
+                    selected: Arc::clone(&selected),
+                };
+                let switch_page = Arc::clone(&selected);
+                let (send, sites) = std::sync::mpsc::channel();
+                let store = Store::builder(pages, RemoveSibling, Runtime::new(driver.clone()))
+                    .keyed_with_children(
+                        |pages| &pages.rows[pages.selected.load(Ordering::SeqCst)],
+                        |pages| &mut pages.rows[pages.selected.load(Ordering::SeqCst)],
+                        move |&key, _| {
+                            // Only dropping row 2 switches the selection to the empty page.
+                            let drops = if key == 2 {
+                                Arc::clone(&switch_page)
+                            } else {
+                                Arc::default()
+                            };
+                            let send = send.clone();
+                            let recipe = move |_: &i32, children: &mut MountChildren<'_, Pages, (), i32, ()>| {
+                                if key == 1 {
+                                    send.send(children.site().clone()).unwrap();
+                                }
+                            };
+                            (EntryMount::new(Child(drops)), recipe)
+                        },
+                    )
+                    .build()
+                    .unwrap();
+                driver.finish(store.ready()).unwrap();
+                let site = sites.try_recv().unwrap();
+                let original = driver.finish(store.acquire(&site)).unwrap().unwrap();
+
+                drop(driver.finish(store.send(())).unwrap());
+                assert_eq!(selected.load(Ordering::SeqCst), 1);
+                assert!(driver.finish(store.acquire(&site)).unwrap().is_none());
+
+                // Row 1 never left its page, but its previous lifetime must not resume.
+                selected.store(0, Ordering::SeqCst);
+                drop(driver.finish(store.send(())).unwrap());
+                let error = driver.finish(original.read(|value| *value)).unwrap_err();
+                assert_eq!(error.reason(), TaskAccessReason::ScopeEnded);
+                let new_site = sites.try_recv().unwrap();
+                let replacement = driver.finish(store.acquire(&new_site)).unwrap().unwrap();
+                assert_eq!(driver.finish(replacement.read(|value| *value)).unwrap(), 10);
+                driver.finish(store.shutdown()).unwrap();
+            }
+
+            #[test]
             fn mixed_reaction_roster_preserves_changed_child_capture() {
                 let driver = Driver::default();
                 let trace = Arc::new(Mutex::new(Vec::new()));

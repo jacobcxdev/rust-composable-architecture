@@ -9,6 +9,9 @@ use super::support::ManualRuntime;
 use futures_util::FutureExt as _;
 use rca_core::{CallerStore, Effect, Reduce, RuntimeFuture, Store};
 
+#[path = "caller_handoff.rs"]
+mod handoff;
+
 /// Records the wake that a real executor needs to resume the owner.
 #[derive(Default)]
 struct Notified(AtomicBool);

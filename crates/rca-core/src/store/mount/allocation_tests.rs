@@ -220,21 +220,16 @@ pub(super) fn exercise<S, C, F, T>(
     let (_, child_clone) = measure(|| child_authority.clone());
     drop((root_authority, child_authority));
 
-    // Container assay of the current freeze expression, NOT a production commit result.
-    // Keep the exact iterator shape: Vec::from/with_capacity would change growth policy.
-    let (roster, roster_storage) = measure(|| {
-        mounts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, mount)| mount.reaction_entry().map(|(scope, _)| (index, scope)))
-            .collect::<Vec<_>>()
-    });
+    // Measure the actor's freeze step separately from running the hook.
+    let (roster, roster_storage) =
+        measure(|| reaction::freeze::<S, (), C>(&mounts, scopes.root(), false));
+    let entry_size = size_of_val(&roster[0]);
     let roster_capacity = roster.capacity();
     let mut dependencies = DependencyValues::new();
     let mut frame = reaction::Frame::default();
     let mut work = Vec::<Batch<S, (), C>>::new();
     let mut reaction_cost = (0, 0);
-    for (index, scope) in roster {
+    for (scope, runner) in roster {
         let context = ReduceContext::new(
             &mut dependencies,
             MonotonicInstant::ZERO,
@@ -244,24 +239,15 @@ pub(super) fn exercise<S, C, F, T>(
         .in_scope(scope);
         // The live protocol owns the Initial hook, routed batch and work append.
         let ((), cost) = measure(|| {
-            mounts[index]
-                .reaction_entry()
-                .expect("frozen reaction entry remains selected")
-                .1
-                .run(&state, scope, context, &mut frame, &mut work);
+            runner.run(&state, scope, context, &mut frame, &mut work);
         });
         reaction_cost = cost;
     }
     assert_eq!(work.len(), 1);
     assert!(mounts[0].reaction_entry().is_none());
-    let (empty_roster, no_hook_roster) = measure(|| {
-        mounts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, mount)| mount.reaction_entry().map(|(scope, _)| (index, scope)))
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(empty_roster, [] as [(usize, ScopeToken); 0]);
+    let (empty_roster, no_hook_roster) =
+        measure(|| reaction::freeze::<S, (), C>(&mounts, scopes.root(), false));
+    assert!(empty_roster.is_empty());
     eprintln!(
         "{label} blocks/requested bytes: registry={scope_new:?}; lifecycle Arc={lifecycle_new:?}; bind={binding:?}; empty declaration/node Vec={empty_mounts:?}/{empty_nodes:?}; first declaration Vec slot={first_mount_slot:?}; reconcile cold/warm={reconcile:?}/{warm_reconcile:?}"
     );
@@ -278,7 +264,7 @@ pub(super) fn exercise<S, C, F, T>(
         size_of_val(&mounted),
         size_of::<Command<S, (), C>>(),
         size_of::<Batch<S, (), C>>(),
-        size_of::<(usize, ScopeToken)>()
+        entry_size
     );
     drop((work, mounts, mounted, ingress, receiver, lifecycle, scopes));
 }

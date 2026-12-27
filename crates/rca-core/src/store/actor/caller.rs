@@ -4,6 +4,8 @@
 //! runs with the slot locked. The queue lock orders a successful claim with
 //! admission. A command that arrives later waits for the borrower to return.
 
+pub(in crate::store) mod reply;
+
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -65,6 +67,11 @@ pub(crate) struct Handoff<S, A> {
     control: Arc<ControlWake>,
     /// Orders runtime loss against a caller's commit.
     lifecycle: Arc<Lifecycle>,
+    /// Recycles empty request storage across queued caller turns.
+    cache: reply::Cache,
+    /// Test gates intercept ordinary action commands on the runtime task.
+    #[cfg(feature = "test-util")]
+    gated: bool,
 }
 
 /// Closes the slot even if the runtime drops its future before the first poll.
@@ -170,9 +177,10 @@ impl<S: Send + 'static, A: Send + 'static> Handoff<S, A> {
     fn commit(&self, claim: (Owner<S, A>, usize), command: ActionCommand<A>) -> Option<ActionTask> {
         let mut reply = None;
         self.run(claim, |actor| {
+            let before = actor.timers.armed_generation();
             let parts = actor.transaction_parts();
             if self.lifecycle.is_closed() {
-                return;
+                return ((), false);
             }
             let turn = commit_direct(parts, command, &self.lifecycle, &mut reply);
             // A selector or a preceding spawn can dispose of the host after
@@ -183,20 +191,20 @@ impl<S: Send + 'static, A: Send + 'static> Handoff<S, A> {
                 }
                 actor.runtime.spawn(launch);
             }
+            ((), before != actor.timers.armed_generation())
         });
         reply
     }
 
+    /// A turn reports whether the runtime needs to replace its sleep.
     /// Never returns an actor to service after an unwind.
     fn run<T>(
         &self,
         (mut owner, turns): (Owner<S, A>, usize),
-        turn: impl FnOnce(&mut Actor<S, A>) -> T,
+        turn: impl FnOnce(&mut Actor<S, A>) -> (T, bool),
     ) -> T {
         let result = catch_unwind(AssertUnwindSafe(move || {
-            let before = owner.actor.timers.armed_generation();
-            let value = turn(&mut owner.actor);
-            let changed = before != owner.actor.timers.armed_generation();
+            let (value, changed) = turn(&mut owner.actor);
             (owner, value, changed)
         }));
         match result {
@@ -325,10 +333,13 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
             slot: Mutex::new(Slot::Unavailable),
             control: Arc::clone(&actor.control),
             lifecycle: Arc::clone(&store.lifecycle),
+            cache: reply::Cache::default(),
+            #[cfg(feature = "test-util")]
+            gated: actor.transaction_gate.is_some() || actor.assertion_gate.is_some(),
         });
         // A gate can suspend a transaction. All gated turns stay on the runtime.
         #[cfg(feature = "test-util")]
-        if actor.transaction_gate.is_some() || actor.assertion_gate.is_some() {
+        if shared.gated {
             runtime.spawn(Box::pin(actor.run()));
             return Self { store, shared };
         }
@@ -355,8 +366,8 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
 
     /// Commits an action and returns the task that tracks its effects.
     ///
-    /// The first poll tries to claim the idle actor. If the actor has other work,
-    /// [`Store::send`] admits the action in the usual order.
+    /// The first poll tries to claim the idle actor. If the actor has other work
+    /// or the caller must yield, the action joins the same queue as [`Store::send`].
     ///
     /// # Errors
     ///
@@ -368,7 +379,11 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
     /// on the calling task. Queued turns run on the runtime task.
     pub async fn send(&self, action: A) -> Result<ActionTask, StoreStopped> {
         let Some(claim) = self.shared.claim() else {
-            return self.store.send(action).await;
+            #[cfg(feature = "test-util")]
+            if self.shared.gated {
+                return self.store.send(action).await;
+            }
+            return self.queue_action(action).await;
         };
         // Commit precedes launch. A failure in the runtime after acknowledgement
         // stops the Store but cannot turn a successful commit into a rejection.
@@ -394,15 +409,21 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
         T: Send + 'static,
     {
         let Some(claim) = self.shared.claim() else {
+            if reply::fits::<S, A, F, T>() {
+                return self.queue_read(query).await;
+            }
             return self.store.read(query).await;
         };
         self.shared.run(claim, |actor| {
             let value = query(actor.state.as_ref().expect("live actor has state"));
-            self.store
+            let result = self
+                .store
                 .lifecycle
                 .claim_commit()
                 .then_some(value)
-                .ok_or_else(StoreStopped::new)
+                .ok_or_else(StoreStopped::new);
+            // A read only borrows the state. It cannot reschedule the actor's timers.
+            (result, false)
         })
     }
 }

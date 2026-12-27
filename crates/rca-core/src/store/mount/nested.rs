@@ -1,9 +1,8 @@
 //! Actor-owned finite descendant discovery over the existing declaration roster.
 //!
-//! The roster stores declarations in depth-first order. Each active iterator
-//! owns its unvisited prefix, so retirement can consume an old subtree before
-//! any successor recipe runs. New descendants enter explicit iterator frames
-//! instead of recursive calls. The flat path keeps its existing allocation.
+//! A frame keeps the visited prefix and unvisited suffix in one allocation.
+//! Retirement can consume an old subtree before any successor recipe runs.
+//! Only discovery needs a stack of frames. A stable roster stays in place.
 
 #[cfg(all(test, feature = "test-util"))]
 pub(super) mod fold_model;
@@ -20,11 +19,15 @@ use super::{
     attach_descriptor,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
-/// Borrows the unvisited descendant prefix of one depth-first iterator frame.
+/// A roster and the start of its unvisited suffix.
+type Suffix<'a, M> = (&'a mut VecDeque<Box<M>>, usize);
+
+/// Borrows the unvisited descendant prefix of one depth-first frame.
 pub(crate) struct Descendants<'a, R, A, C: Carriers<R, A>> {
     /// Remaining owned declarations; absent on the flat, recipe-free path.
-    remaining: Option<&'a mut std::vec::IntoIter<Box<C::Mount>>>,
+    remaining: Option<Suffix<'a, C::Mount>>,
     /// Parent depth that bounds the contiguous descendant prefix.
     depth: usize,
     /// Whether collection reconciliation changed this parent's child ordering.
@@ -44,34 +47,67 @@ impl<R, A, C: Carriers<R, A>> Descendants<'_, R, A, C> {
         }
     }
 
-    /// Borrows descendants up to, but not including, the next sibling or ancestor.
-    pub(super) fn inspect(&self) -> &[Box<C::Mount>] {
-        let Some(remaining) = &self.remaining else {
-            return &[];
+    /// Only a structural change or a liveness check needs the actual entries.
+    fn suffix(&mut self) -> &mut [Box<C::Mount>] {
+        let Some((remaining, start)) = &mut self.remaining else {
+            return &mut [];
         };
-        let slice = remaining.as_slice();
+        &mut remaining.make_contiguous()[*start..]
+    }
+
+    /// Checks fixed, direct leaves and indexes their hooks in the same pass.
+    pub(super) fn validate_leaves(
+        &mut self,
+        count: usize,
+        scopes: &ScopeRegistry,
+    ) -> Option<reaction::LeafReactions> {
+        use reaction::LeafReactions;
+
+        // Until the first gap, every leaf has a hook and needs no stored offset.
+        let mut offsets: Option<Vec<usize>> = None;
+        for (index, leaf) in self.suffix()[..count].iter().enumerate() {
+            #[cfg(all(test, feature = "allocation-measurement"))]
+            super::collection_costs::record_inspected(1);
+            if !scopes.is_current(leaf.installed_scope()?) {
+                return None;
+            }
+            match (&mut offsets, leaf.has_reactions()) {
+                (None, false) => offsets = Some((0..index).collect()),
+                (Some(entries), true) => entries.push(index),
+                _ => {}
+            }
+        }
+        Some(match offsets {
+            None => LeafReactions::All(count),
+            Some(entries) if entries.is_empty() => LeafReactions::None(count),
+            Some(entries) => LeafReactions::Sparse(count, entries.into()),
+        })
+    }
+
+    /// Counts descendants up to, but not including, the next sibling or ancestor.
+    fn count(&mut self) -> usize {
+        let depth = self.depth;
+        let slice = self.suffix();
         let end = slice
             .iter()
-            .take_while(|child| child.depth() > self.depth)
+            .take_while(|child| child.depth() > depth)
             .count();
         #[cfg(all(test, feature = "allocation-measurement"))]
         super::collection_costs::record_inspected(end);
-        &slice[..end]
+        end
     }
 
     /// Checks direct-child authority without first measuring the whole descendant prefix.
-    pub(super) fn has_inactive_direct_child(&self, scopes: &ScopeRegistry) -> bool {
-        let Some(remaining) = &self.remaining else {
-            return false;
-        };
-        for child in remaining.as_slice() {
+    pub(super) fn has_inactive_direct_child(&mut self, scopes: &ScopeRegistry) -> bool {
+        let parent = self.depth;
+        for child in self.suffix() {
             let depth = child.depth();
-            if depth <= self.depth {
+            if depth <= parent {
                 break;
             }
             #[cfg(all(test, feature = "allocation-measurement"))]
             super::collection_costs::record_inspected(1);
-            if depth == self.depth + 1
+            if depth == parent + 1
                 && child
                     .installed_scope()
                     .is_none_or(|token| !scopes.is_current(token))
@@ -87,31 +123,26 @@ impl<R, A, C: Carriers<R, A>> Descendants<'_, R, A, C> {
     /// Collection declarations always run inside a real iterator frame. The
     /// flat path cannot call this method because it contains no collections.
     pub(super) fn take(&mut self) -> Vec<Box<C::Mount>> {
-        let count = self.inspect().len();
+        let count = self.count();
         #[cfg(all(test, feature = "allocation-measurement"))]
         super::collection_costs::record_moved(count);
-        self.remaining
+        let (owners, start) = self
+            .remaining
             .as_mut()
-            .expect("collection reconciliation owns a DFS frame")
-            .by_ref()
-            .take(count)
-            .collect()
+            .expect("collection reconciliation owns a DFS frame");
+        owners.drain(*start..*start + count).collect()
     }
 
     /// Drops the already-invalidated subtree in reverse depth-first order.
     ///
     /// Each child drops before its ancestor. Siblings also drop in reverse
-    /// roster order. If a destructor panics, the owning iterator still owns
-    /// every unvisited declaration for unwinding cleanup.
+    /// roster order. Reverse the storage, not the iterator: if a destructor
+    /// panics, the drain drops its remaining elements in forward order.
     pub(super) fn retire(&mut self) {
-        // The parent scope and its entire subtree were invalidated before this
-        // callback. Consume only the old DFS subtree, child-first, before its
-        // parent. Reversing its owned prefix needs no allocation and leaves
-        // siblings in place, without a later pass over drained declarations.
-        let count = self.inspect().len();
-        if let Some(remaining) = &mut self.remaining {
-            remaining.as_mut_slice()[..count].reverse();
-            for child in remaining.by_ref().take(count) {
+        let count = self.count();
+        self.suffix()[..count].reverse();
+        if let Some((owners, start)) = &mut self.remaining {
+            for child in owners.drain(*start..*start + count) {
                 drop(child);
             }
         }
@@ -129,6 +160,44 @@ pub(crate) type RosterReconciler<R, A, C> = fn(
     #[cfg(feature = "diagnostics")] Option<crate::diagnostics::LifecycleCall<'_>>,
 );
 
+/// Flat rosters cannot discover children and need no traversal stack.
+fn reconcile_flat<R, A, C: Carriers<R, A>>(
+    mounts: &[Box<C::Mount>],
+    state: &R,
+    scopes: &mut ScopeRegistry,
+    transitions: &mut ScopeTransitionBatch,
+    mounted: &mut Vec<Box<C::Node>>,
+    #[cfg(feature = "diagnostics")] mut lifecycle: Option<crate::diagnostics::LifecycleCall<'_>>,
+) {
+    for owner in mounts {
+        if !scopes.installation_is_live() {
+            break;
+        }
+        owner.reconcile(
+            state,
+            scopes,
+            transitions,
+            mounted,
+            scopes.root(),
+            &mut Vec::new(),
+            &mut Descendants::empty(),
+            #[cfg(feature = "diagnostics")]
+            lifecycle
+                .as_mut()
+                .map(crate::diagnostics::LifecycleCall::reborrow),
+        );
+    }
+}
+
+/// Keeps the frame's allocation if the roster has not split at a discovery.
+fn append_frame<M>(next: &mut Vec<M>, frame: VecDeque<M>) {
+    if next.is_empty() {
+        *next = frame.into();
+    } else {
+        next.extend(frame);
+    }
+}
+
 /// Reconciles the finite roster, visiting newly declared descendants before later siblings.
 ///
 /// `has_recipes` comes from construction, not from the current child count. The
@@ -145,69 +214,69 @@ pub(in crate::store) fn reconcile_roster<R, A, C: Carriers<R, A>>(
     #[cfg(feature = "diagnostics")] mut lifecycle: Option<crate::diagnostics::LifecycleCall<'_>>,
 ) {
     if !has_recipes {
-        // Construction proves these declarations cannot discover descendants.
-        // Keep the ordinary flat roster and its backing allocation unchanged.
-        for owner in mounts.iter() {
-            if !scopes.installation_is_live() {
-                break;
-            }
-            owner.reconcile(
-                state,
-                scopes,
-                transitions,
-                mounted,
-                scopes.root(),
-                &mut Vec::new(),
-                &mut Descendants::empty(),
-                #[cfg(feature = "diagnostics")]
-                lifecycle
-                    .as_mut()
-                    .map(crate::diagnostics::LifecycleCall::reborrow),
-            );
-        }
-        return;
+        return reconcile_flat::<R, A, C>(
+            mounts,
+            state,
+            scopes,
+            transitions,
+            mounted,
+            #[cfg(feature = "diagnostics")]
+            lifecycle,
+        );
     }
-    let old = std::mem::take(mounts);
-    let has_collections = old.iter().any(|owner| owner.can_reorder());
-    let mut reordered_parents = None;
-    let mut next: Vec<Box<C::Mount>> = Vec::with_capacity(old.len());
-    let mut frames = vec![(old.into_iter(), None::<usize>)];
-    while let Some((frame, _)) = frames.last_mut() {
-        let Some(owner) = frame.next() else {
-            let (_, completed) = frames.pop().expect("current frame");
-            if scopes.installation_is_live()
-                && let Some(index) = completed
-            {
+    let has_collections = mounts.iter().any(|owner| owner.can_reorder());
+    let mut reordered = crate::id_map::ScopeMap::default();
+    let mut next: Vec<Box<C::Mount>> = Vec::new();
+    let mut frames: Vec<(_, usize)> = Vec::new();
+    let mut frame = VecDeque::from(std::mem::take(mounts));
+    let mut cursor = 0;
+    loop {
+        let Some(owner) = frame.get(cursor) else {
+            append_frame(&mut next, frame);
+            let Some((resume, index)) = frames.pop() else {
+                break;
+            };
+            if scopes.installation_is_live() {
                 next[index].finish_reconcile(&next[index + 1..]);
             }
+            frame = resume;
+            cursor = 0;
             continue;
         };
         let position = owner.position();
-        if position
-            .parent
-            .is_some_and(|parent| !scopes.is_current(parent))
-        {
+        let parent = position.parent.unwrap_or_else(|| scopes.root());
+        if !scopes.is_current(parent) {
+            next.extend(frame.drain(..cursor));
+            frame.pop_front();
+            cursor = 0;
             continue;
         }
         if !scopes.installation_is_live() {
             // Preserve remaining ownership for normal actor disposal, without
             // entering any more selectors, constructors or recipes.
-            next.push(owner);
-            for (frame, _) in frames.iter_mut().rev() {
-                next.extend(frame.by_ref());
+            append_frame(&mut next, frame);
+            for (frame, _) in frames.into_iter().rev() {
+                next.extend(frame);
             }
             break;
         }
         let depth = position.depth;
+        let previous_len = frame.len();
+        // Borrow the suffix independently of its owner. Swapping with the
+        // front only disturbs the visited prefix, never the owner's children.
+        let owner = frame
+            .swap_remove_front(cursor)
+            .expect("current declaration");
         let mut descendants = Descendants {
-            remaining: Some(frame),
+            remaining: Some((&mut frame, cursor)),
             depth,
-            reordered: false,
-            settled_leaves: 0,
+            ..Descendants::empty()
         };
         let mut discovered = Vec::new();
-        let previous = owner.installed_scope();
-        let parent = position.parent.unwrap_or_else(|| scopes.root());
+        // Once a parent needs relinking, stop comparing its children's tokens.
+        // Each child must still select its state after sibling callbacks.
+        let previous =
+            (has_collections && !reordered.contains_key(&parent)).then(|| owner.installed_scope());
         owner.reconcile(
             state,
             scopes,
@@ -221,28 +290,29 @@ pub(in crate::store) fn reconcile_roster<R, A, C: Carriers<R, A>>(
                 .as_mut()
                 .map(crate::diagnostics::LifecycleCall::reborrow),
         );
-        if descendants.reordered || (has_collections && previous != owner.installed_scope()) {
-            reordered_parents
-                .get_or_insert_with(std::collections::HashSet::new)
-                .insert(parent);
+        if descendants.reordered || previous.is_some_and(|old| old != owner.installed_scope()) {
+            reordered.entry(parent).or_default();
         }
         if discovered.is_empty() && scopes.installation_is_live() {
             owner.finish_reconcile(&[]);
         }
-        let index = next.len();
-        next.push(owner);
-        let settled_leaves = descendants.settled_leaves;
-        if settled_leaves != 0 {
-            next.extend(frame.by_ref().take(settled_leaves));
-        }
-        if !discovered.is_empty() {
-            frames.push((discovered.into_iter(), Some(index)));
+        let next_cursor = cursor + 1 + descendants.settled_leaves;
+        frame.push_front(owner);
+        frame.swap(0, cursor);
+        cursor = next_cursor;
+        // After a removal, drain the visited prefix too. Otherwise consecutive
+        // retiring siblings could shift the same prefix on every removal.
+        if !discovered.is_empty() || frame.len() != previous_len {
+            next.extend(frame.drain(..cursor));
+            cursor = 0;
+            if !discovered.is_empty() {
+                frames.push((frame, next.len() - 1));
+                frame = discovered.into();
+            }
         }
     }
-    if scopes.installation_is_live()
-        && let Some(parents) = reordered_parents
-    {
-        relink_reordered_children::<R, A, C>(&next, parents, scopes);
+    if scopes.installation_is_live() && !reordered.is_empty() {
+        relink_reordered_children::<R, A, C>(&next, reordered, scopes);
     }
     *mounts = next;
 }
@@ -250,13 +320,9 @@ pub(in crate::store) fn reconcile_roster<R, A, C: Carriers<R, A>>(
 /// Restores registry sibling order only for parents whose roster changed.
 fn relink_reordered_children<R, A, C: Carriers<R, A>>(
     mounts: &[Box<C::Mount>],
-    parents: std::collections::HashSet<ScopeToken>,
+    mut desired: crate::id_map::ScopeMap<Vec<ScopeToken>>,
     scopes: &mut ScopeRegistry,
 ) {
-    let mut desired: std::collections::HashMap<_, Vec<_>> = parents
-        .into_iter()
-        .map(|parent| (parent, Vec::new()))
-        .collect();
     for owner in mounts {
         if let Some(token) = owner.installed_scope()
             && let Some(parent) = scopes.parent(token)
@@ -285,6 +351,10 @@ impl<R, A, C: Carriers<R, A>, I: MountDeclaration<R, A, C>> MountDeclaration<R, 
 {
     fn can_reorder(&self) -> bool {
         self.inner.can_reorder()
+    }
+
+    fn leaf_reactions(&self) -> Option<reaction::LeafReactions> {
+        self.inner.leaf_reactions()
     }
 
     fn depth(&self) -> usize {
@@ -719,6 +789,15 @@ mod tests {
         scope: Option<ScopeToken>,
         /// Captures every depth and installed-token query.
         trace: Trace,
+        /// Interrupts retirement to check the remaining destruction order.
+        panic_on_drop: bool,
+    }
+
+    impl Drop for ScopeProbe {
+        fn drop(&mut self) {
+            self.trace.lock().push((self.index, "drop"));
+            assert!(!self.panic_on_drop, "interrupted retirement");
+        }
     }
 
     impl MountDeclaration<(), ()> for ScopeProbe {
@@ -742,14 +821,75 @@ mod tests {
             _: &mut Vec<Box<<Shared as Carriers<(), ()>>::Node>>,
             _: ScopeToken,
             _: &mut Vec<Box<<Shared as Carriers<(), ()>>::Mount>>,
-            _: &mut Descendants<'_, (), (), Shared>,
+            retire_descendants: &mut Descendants<'_, (), (), Shared>,
             #[cfg(feature = "diagnostics")] _: Option<crate::diagnostics::LifecycleCall<'_>>,
         ) {
-            panic!("scope inspection must not reconcile declarations");
+            assert_eq!(self.depth, 0, "retired declaration was revisited");
+            self.trace.lock().push((self.index, "visit"));
+            retire_descendants.retire();
         }
     }
 
-    /// Checks the real query against literal visits and leaves its owned iterator intact.
+    #[test]
+    fn consecutive_retirements_preserve_visited_and_unvisited_siblings() {
+        let trace = Trace::default();
+        let mut mounts = [0, 0, 1, 2, 0, 1, 2, 0, 1, 0].into_iter().enumerate().map(|(index, depth)| {
+            Box::new(ScopeProbe {
+                index,
+                depth,
+                scope: None,
+                trace: Arc::clone(&trace),
+                panic_on_drop: false,
+            }) as Box<dyn MountDeclaration<(), ()> + Send>
+        }).collect::<Vec<_>>();
+        let (_lifecycle, mut scopes) = ScopeRegistry::for_test();
+        for pass in 0..2 {
+            reconcile_roster::<(), (), Shared>(
+                &mut mounts,
+                true,
+                &(),
+                &mut scopes,
+                &mut ScopeTransitionBatch::default(),
+                &mut Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                None,
+            );
+            let events = std::mem::take(&mut *trace.lock());
+            let events_of = |name| events.iter().filter_map(move |&(id, event)| (event == name).then_some(id));
+            assert!(events_of("visit").eq([0, 1, 4, 7, 9]));
+            let drops = if pass == 0 { &[3, 2, 6, 5, 8][..] } else { &[] };
+            assert!(events_of("drop").eq(drops.iter().copied()));
+            assert_eq!(mounts.len(), 5);
+        }
+    }
+
+    #[test]
+    fn interrupted_retirement_still_drops_a_child_before_its_parent() {
+        let trace = Trace::default();
+        // A visited sibling, parent and child, panicking sibling, then an unrelated owner.
+        let mut frame = [2, 3, 4, 3, 2].into_iter().enumerate().map(|(index, depth)| {
+            Box::new(ScopeProbe {
+                index,
+                depth,
+                scope: None,
+                trace: Arc::clone(&trace),
+                panic_on_drop: index == 3,
+            }) as Box<dyn MountDeclaration<(), ()> + Send>
+        }).collect::<VecDeque<_>>();
+        let mut descendants = Descendants::<(), (), Shared> {
+            remaining: Some((&mut frame, 1)),
+            depth: 2,
+            reordered: false,
+            settled_leaves: 0,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| descendants.retire()));
+        assert!(result.is_err());
+        let drops = trace.lock().iter().filter_map(|(id, event)| (*event == "drop").then_some(*id)).collect::<Vec<_>>();
+        assert_eq!(drops, [3, 2, 1]);
+        assert_eq!(frame.len(), 2);
+    }
+
+    /// Checks the real query against literal visits and leaves its owned frame intact.
     fn check_direct_scopes(
         scopes: &ScopeRegistry,
         layout: &[(usize, Option<ScopeToken>)],
@@ -766,12 +906,13 @@ mod tests {
                     depth,
                     scope,
                     trace: Arc::clone(&trace),
+                    panic_on_drop: false,
                 }) as Box<dyn MountDeclaration<(), ()> + Send>
             })
             .collect();
-        let mut remaining = owners.into_iter();
-        let descendants = Descendants::<(), (), Shared> {
-            remaining: Some(&mut remaining),
+        let mut remaining = owners.into();
+        let mut descendants = Descendants::<(), (), Shared> {
+            remaining: Some((&mut remaining, 0)),
             depth: 2,
             reordered: false,
             settled_leaves: 0,

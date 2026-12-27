@@ -310,6 +310,7 @@ fn run(profile: Profile, count: usize, sibling_count: usize) {
             std::array::from_fn(|index| before[index] - before_mutation[index]);
         METADATA.with(|value| value.set([0; 3]));
         let mut transitions = ScopeTransitionBatch::default();
+        let storage = mounts.as_ptr();
         let ((), reconcile) = measure(|| {
             super::nested::reconcile_roster::<State, (), Shared>(
                 &mut mounts,
@@ -445,6 +446,14 @@ fn run(profile: Profile, count: usize, sibling_count: usize) {
             );
         }
         if matches!(phase, 1 | 3 | 5) {
+            assert_eq!(
+                mounts.as_ptr(),
+                storage,
+                "unchanged roster kept its storage"
+            );
+            if profile == Profile::NoChildren && sibling_count == 0 {
+                assert_eq!(reconcile, (0, 0), "retaining leaves needs no scratch space");
+            }
             assert_eq!(
                 metadata[1..],
                 [0, 0],

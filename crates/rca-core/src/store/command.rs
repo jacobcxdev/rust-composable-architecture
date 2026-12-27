@@ -340,6 +340,8 @@ pub(crate) enum Command<
     Snapshot(async_channel::Sender<crate::testing::ActorDiagnostics>),
     /// Closes admission, rejects queued commands and waits for actor teardown.
     Shutdown(TerminalReply<C::Terminal>),
+    /// An external caller yielded to the actor with a reusable reply slot.
+    CallerAction(Action, super::actor::caller::reply::Sender<ActionTask>),
 }
 
 /// Erases a shared embedder without requiring child action storage to be shared.

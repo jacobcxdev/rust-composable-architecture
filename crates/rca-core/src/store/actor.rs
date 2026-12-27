@@ -999,6 +999,12 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 turn.flow = true;
                 return turn;
             }
+            Command::CallerAction(action, reply) => {
+                let mut turn =
+                    super::transaction::commit_queued(self.transaction_parts(), action, reply);
+                turn.flow = true;
+                return turn;
+            }
             Command::Task {
                 request,
                 provenance,

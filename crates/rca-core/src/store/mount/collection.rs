@@ -26,6 +26,8 @@ struct Payload<M> {
     completed: Option<CollectionStamp>,
     /// Direct leaves that need no refresh while the completed roster is still live.
     settled_leaves: usize,
+    /// Sparse positions, valid only for the completed, revalidated roster.
+    hooks: Option<super::reaction::LeafReactions>,
     /// Last retirement stamp at which every direct entry in this completed roster was live.
     validated: Option<NonZeroU64>,
     /// Awaits successful descendant traversal before becoming the completed stamp.
@@ -62,6 +64,7 @@ impl<R, A, C: Carriers<R, A>, P: BorrowPath<R>, K, S, M> Collection<R, A, C, P, 
                 make,
                 completed: None,
                 settled_leaves: 0,
+                hooks: None,
                 validated: None,
                 pending: None,
             })),
@@ -147,6 +150,14 @@ where
         true
     }
 
+    fn leaf_reactions(&self) -> Option<super::reaction::LeafReactions> {
+        let payload = self.payload.borrow();
+        let payload = payload.as_ref()?;
+        // Counter exhaustion keeps the full traversal.
+        payload.validated?;
+        payload.hooks.clone()
+    }
+
     fn depth(&self) -> usize {
         self.depth
     }
@@ -183,14 +194,14 @@ where
         if let Some(stamp) = payload.pending.take() {
             // A nested declaration can change independently of the outer keys.
             // Only reuse a whole interval of direct, fully installed leaves.
-            payload.settled_leaves = if children
+            if children
                 .iter()
                 .all(|child| child.depth() == self.depth + 1 && child.settled())
             {
-                children.len()
+                payload.settled_leaves = children.len();
             } else {
-                0
-            };
+                payload.settled_leaves = 0;
+            }
             payload.completed = Some(stamp);
         }
     }
@@ -235,15 +246,28 @@ where
                     return;
                 }
                 let retired = scopes.retirement_stamp();
-                if (retired.is_some() && payload.validated == retired)
-                    || !retire_descendants.has_inactive_direct_child(scopes)
+                let reusable = if retired.is_some() && payload.validated == retired {
+                    true
+                } else if retired.is_some()
+                    && payload.hooks.is_none()
+                    && payload.settled_leaves != 0
                 {
+                    // The installation turn ran all initial callbacks. Only index
+                    // fixed leaves when we first reuse this exact roster.
+                    payload.hooks =
+                        retire_descendants.validate_leaves(payload.settled_leaves, scopes);
+                    payload.hooks.is_some()
+                } else {
+                    !retire_descendants.has_inactive_direct_child(scopes)
+                };
+                if reusable {
                     payload.validated = retired;
                     retire_descendants.settled_leaves = payload.settled_leaves;
                     return;
                 }
             }
             // Discard the old proof before changing ownership or running a constructor.
+            payload.hooks = None;
             payload.validated = None;
             payload.completed = None;
             payload.pending = None;

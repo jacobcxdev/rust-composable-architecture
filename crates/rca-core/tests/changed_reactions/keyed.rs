@@ -78,6 +78,115 @@ fn record(trace: &Trace, name: &'static str, key: u8, change: &ReactionChange<i3
     trace.lock().unwrap().push((name, key, previous, current));
 }
 
+/// Starts each row at its key so old and new values identify the source.
+fn numbered_rows() -> State {
+    (0..5)
+        .map(|key| {
+            (
+                key,
+                Row {
+                    child: Some(i32::from(key)),
+                    configuration: 0,
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn sparse_leaf_hooks_follow_the_current_order_and_only_pair_surviving_entries() {
+    let driver = Driver::default();
+    let trace = Trace::default();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let projections = Arc::clone(&selected);
+    let callbacks = Arc::clone(&trace);
+    let root = Arc::clone(&trace);
+    let store = RootMount::new(Root)
+        .on_change(
+            |rows| rows.values().map(|row| row.child.unwrap()).sum::<i32>(),
+            InitialPolicy::Skip,
+            move |change, _| {
+                record(&root, "root", 0, &change);
+                Task::run(|_| async {})
+            },
+        )
+        .builder(numbered_rows(), Runtime::new(driver.clone()))
+        .keyed(
+            |rows| rows,
+            |rows| rows,
+            move |&key, _| {
+                let calls = Arc::clone(&callbacks);
+                let selected = Arc::clone(&projections);
+                let entry = EntryMount::new(Parent);
+                match key {
+                    1 | 4 => entry.on_change(
+                        move |row| {
+                            selected.lock().unwrap().push(key);
+                            row.child.unwrap()
+                        },
+                        InitialPolicy::Run,
+                        move |change, _| {
+                            record(&calls, "change", key, &change);
+                            Task::run(|_| async {})
+                        },
+                    ),
+                    2 => entry.on_initial(
+                        |row| row.child.unwrap(),
+                        move |change, _| {
+                            record(&calls, "initial", key, &change);
+                            Task::run(|_| async {})
+                        },
+                    ),
+                    _ => entry,
+                }
+            },
+        )
+        .build()
+        .unwrap();
+    driver.finish(store.ready()).unwrap();
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            ("change", 1, None, 1),
+            ("initial", 2, None, 2),
+            ("change", 4, None, 4)
+        ]
+    );
+    let send = |action| {
+        trace.lock().unwrap().clear();
+        selected.lock().unwrap().clear();
+        let task = driver.finish(store.send(action)).unwrap();
+        driver.finish(task.finish());
+        std::mem::take(&mut *trace.lock().unwrap())
+    };
+    send(Action::Increment);
+    assert_eq!(send(Action::Reverse), []);
+    assert_eq!(*selected.lock().unwrap(), [1, 4, 4, 1]);
+    send(Action::Increment);
+    assert_eq!(
+        send(Action::Increment),
+        [
+            ("change", 4, Some(6), 7),
+            ("change", 1, Some(3), 4),
+            ("root", 0, Some(20), 25)
+        ]
+    );
+    assert_eq!(*selected.lock().unwrap(), [4, 1, 4, 1]);
+    assert_eq!(
+        send(Action::ReplaceOne),
+        [("change", 1, None, 9), ("root", 0, Some(25), 30)]
+    );
+    send(Action::Increment);
+    assert_eq!(
+        send(Action::Increment),
+        [
+            ("change", 4, Some(8), 9),
+            ("change", 1, Some(10), 11),
+            ("root", 0, Some(35), 40)
+        ]
+    );
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,

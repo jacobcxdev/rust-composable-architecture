@@ -33,6 +33,10 @@ If elapsed time varies more than the difference between versions, the run does n
   A selector reads the part of the state that the observer needs. For membership and order alone, use `store.observe_ordered_ids(|s| &s.children)`.
   An edit to a child value reuses the ID list. If a row needs its child's value, observe the row itself.
   See [observation](runtime.md#observation) and the [row example](../../examples/composition/src/main.rs).
+- **Check what each edit copies.** Renaming a document can copy its title twice: once into the action and once into the result of a read.
+  If the caller only needs to check the title, return a comparison from the read.
+  If the action, state, and reader all need to keep the same text, consider `Arc<str>`.
+  Cloning the handle shares the bytes. Creating new text still allocates, and sharing has a cost.
 - **Reuse a frequent cancellation ID.** If every edit replaces the same request, [create one key](runtime.md#reuse-a-cancellation-id) when you build the reducer.
   Reusing it saves a hash and an allocation per edit. An ordinary ID is simpler for one-off work.
 - **Return the action directly.** When writing a new future, build the reply inside it, as in the [search example](../../examples/search/src/main.rs).
