@@ -9,8 +9,6 @@
 //! Shared and Local execution use the same borrowed state machine. Carrier-specific
 //! callbacks and futures retain their original ownership and thread bounds.
 
-mod continuations;
-
 use super::actor::{
     Launches, Sequence, SequenceId, TimerContext, TimerKind, TimerPayload, WorkGroup,
 };
@@ -43,9 +41,9 @@ use crate::effect::registry::{
 use crate::effect::timer::TimerQueue;
 use crate::effect::{EffectSendFuture, OneShotDeadline, Program, RuntimeLeaf};
 use crate::feature::{ReduceDriver, RootWork, WorkItem};
+use crate::id_map::IdMap;
 use crate::store::mailbox;
 use crate::{DependencyValues, EffectSendError, MonotonicInstant, ReduceContext};
-pub(super) use continuations::Continuations;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -160,9 +158,10 @@ pub(crate) struct TransactionParts<
     pub(super) control: &'a Arc<ControlWake>,
     /// Monotone revision stamped before work registration and observation publication.
     pub(super) commit_version: &'a mut u64,
-    /// Pending delays or the indexes for overlapping and sequenced work.
-    pub(super) task_groups:
-        &'a mut Continuations<Action, C::Effects, DeferredQueue<State, Action, C>>,
+    /// Reverse task-to-group index consumed when terminal work is harvested.
+    pub(super) task_groups: &'a mut IdMap<Continuation<Action, C::Effects>>,
+    /// Deferred suffixes and their retained authority/work leases.
+    pub(super) sequences: &'a mut IdMap<Sequence<DeferredQueue<State, Action, C>>>,
     /// Never-reused identity source for deferred sequences.
     pub(super) next_sequence_id: &'a mut SequenceId,
     /// Actor-owned delayed payloads, ordered by deadline and insertion.
@@ -1338,45 +1337,24 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                     group,
                 );
             }
-            Program::ReplacingFuture {
-                future,
-                nanos,
-                identity,
-            } => {
-                let token = self.begin_cancellation(identity.in_scope(scope), scope, true);
-                let duration = std::time::Duration::from_nanos(u64::from(nanos));
-                let start = delivery.delay(duration, RuntimeLeaf::Future(future));
-                // A nested delay borrows all outer keys. Only a standalone
-                // delay can take ownership of the new generation's hold.
-                let nested = !generations.is_empty();
-                let keys = if nested {
-                    generations.push(token.clone());
-                    SequenceKeys::Borrowed(generations)
-                } else {
-                    SequenceKeys::Fresh(&token)
-                };
-                self.register_sequence(
-                    start,
-                    scope,
-                    lineage,
-                    keys,
-                    operations,
-                    inherited_generations,
-                    group,
-                    launches,
-                );
-                if nested {
-                    generations.pop();
-                    self.registry.release_generation(&token);
-                }
-            }
             Program::Cancellable {
                 effect,
                 identity,
                 cancel_in_flight,
             } => {
-                let token =
-                    self.begin_cancellation(identity.in_scope(scope), scope, cancel_in_flight);
+                let identity = identity.in_scope(scope);
+                let cancelled_tasks = if cancel_in_flight {
+                    self.request_cancellation(
+                        &identity,
+                        scope,
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::CancellationCause::Replacement,
+                    )
+                } else {
+                    CancelledTimers::Inline(None)
+                };
+                let token = self.registry.register_generation(identity);
+                self.remove_cancelled_timers(cancelled_tasks);
                 // A direct child needs only this key. A sequence can keep the
                 // new hold; a leaf records membership before we release it.
                 let mut register = |leaf: EffectLeaf<X, E>| {
@@ -1463,30 +1441,6 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
         }
     }
 
-    /// Replaces old work before registering the new key. Remove the cancelled
-    /// timers only once the registry recognises the new generation.
-    fn begin_cancellation(
-        &mut self,
-        identity: crate::effect::CancellationIdentity,
-        scope: ScopeToken,
-        cancel_in_flight: bool,
-    ) -> GenerationToken {
-        let cancelled_tasks = if cancel_in_flight {
-            self.request_cancellation(
-                &identity,
-                scope,
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::CancellationCause::Replacement,
-            )
-        } else {
-            CancelledTimers::Inline(None)
-        };
-        let token = self.registry.register_generation(identity);
-        self.remove_cancelled_timers(cancelled_tasks);
-
-        token
-    }
-
     /// Opens a named generation and retains registration through its owned work.
     ///
     /// Replacement cancels prior generations before publishing this generation.
@@ -1565,8 +1519,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
         if let Some(group) = group {
             if kind.is_wait() {
                 let sequence = self
-                    .task_groups
-                    .sequences()
+                    .sequences
                     .get_mut(&group.sequence)
                     .expect("a delay has a live sequence");
                 let previous = sequence.wait.replace(task);
@@ -1666,15 +1619,13 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
 {
     /// Drops retired suffixes and completes waits that no longer guard any work.
     fn prune_deferred_scopes(&mut self) {
-        let Continuations::Indexed { sequences, .. } = self.task_groups else {
-            return;
-        };
-        for sequence in sequences.values_mut() {
+        for sequence in self.sequences.values_mut() {
             sequence
                 .remaining
                 .prune_scopes(&|scope| self.scopes.is_current(scope));
         }
-        let orphaned_waits = sequences
+        let orphaned_waits = self
+            .sequences
             .values()
             .filter(|sequence| sequence.remaining.is_empty())
             .filter_map(|sequence| sequence.wait);
@@ -1777,7 +1728,10 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>, Stamp>
         task: crate::effect::registry::TerminalTask,
         launches: &mut Launches<C::Future>,
     ) -> Option<Arc<WorkGroup>> {
-        let mut slot = self.task_groups.entry(task.id)?;
+        let std::collections::hash_map::Entry::Occupied(mut slot) = self.task_groups.entry(task.id)
+        else {
+            return None;
+        };
 
         // Equality on cancellation keys can panic. Keep the work in the actor
         // until the registry no longer needs to call application code.
@@ -1821,15 +1775,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>, Stamp>
 
         match slot.remove() {
             Continuation::Group(group) => Some(group),
-            Continuation::Delay(delay) => {
-                drop(delay.leaf);
-                // Keep the capture only while the actor needs no table.
-                // Dropping the input first keeps its key and work alive on unwind.
-                if matches!(self.task_groups, Continuations::Single(_)) {
-                    self.registry.recycle_capture(delay.generations);
-                }
-                None
-            }
+            Continuation::Delay(_) => None,
         }
     }
 }
@@ -1934,7 +1880,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
             .checked_add(1)
             .expect("effect sequence ID space exhausted");
         let work = lineage.into_work();
-        self.task_groups.sequences().insert(
+        self.sequences.insert(
             sequence_id,
             Sequence {
                 remaining: effects,
@@ -1966,8 +1912,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
         loop {
             let (effect, scope, lineage, mut generations, operations, inherited_generations) = {
                 let sequence = self
-                    .task_groups
-                    .sequences()
+                    .sequences
                     .get_mut(&sequence_id)
                     .expect("active sequence must exist");
                 sequence.wait = None;
@@ -2023,8 +1968,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
             // Each segment pops the tokens it pushes. The registration owner
             // keeps the sequence alive until we return its original tokens.
             if !generations.is_empty() {
-                self.task_groups
-                    .sequences()
+                self.sequences
                     .get_mut(&sequence_id)
                     .expect("registration retains its sequence")
                     .generations = generations.into_boxed_slice();
@@ -2068,8 +2012,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
         launches: &mut Launches<C::Future>,
     ) {
         let mut sequence = self
-            .task_groups
-            .sequences()
+            .sequences
             .remove(&sequence_id)
             .expect("terminal sequence must exist");
         for token in &sequence.generations {

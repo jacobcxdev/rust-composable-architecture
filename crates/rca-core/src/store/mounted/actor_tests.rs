@@ -557,7 +557,7 @@ fn heterogeneous_child_timer_concat_and_task_use_actor_registration() {
         Some([1, 3, 4, 2].as_slice())
     );
     assert!(receipt.is_finished());
-    assert!(actor.task_groups.retained().next().is_none());
+    assert!(actor.sequences.is_empty());
     #[cfg(feature = "test-util")]
     assert_eq!(actor.registry.live_task_ids(), [] as [u64; 0]);
 }
@@ -623,7 +623,7 @@ fn nested_retirement_prunes_new_effect_but_keeps_mounted_sibling_work() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
     assert!(actor.scopes.is_current(scope));
-    assert!(actor.task_groups.retained().next().is_none());
+    assert!(actor.sequences.is_empty());
     assert!(actor.timers.is_empty());
     #[cfg(feature = "test-util")]
     assert_eq!(actor.registry.live_task_ids(), [] as [u64; 0]);
@@ -848,7 +848,7 @@ fn cancelling_child_receipt_before_first_poll_cleans_tasks_timers_and_sequences(
         Some([].as_slice())
     );
     assert!(actor.timers.is_empty());
-    assert!(actor.task_groups.retained().next().is_none());
+    assert!(actor.sequences.is_empty());
     #[cfg(feature = "test-util")]
     assert_eq!(actor.registry.live_task_ids(), [] as [u64; 0]);
     assert!(receipt.is_finished());

@@ -68,41 +68,10 @@ impl CancellationKey {
 
     /// Keeps the effect's own scope inside the ordinary cancellation wrapper.
     fn wrap<A, C: EffectLeaves<A>>(&self, effect: C::Effect, cancel_in_flight: bool) -> C::Effect {
-        self.0.clone().wrap::<A, C>(effect, cancel_in_flight)
-    }
-}
-
-impl UnscopedCancellationIdentity {
-    /// Avoids a box only if the future and its entire delay fit beside the key.
-    /// A child scope belongs to the inner effect. Never move it onto the wrapper.
-    pub(crate) fn wrap<A, C: EffectLeaves<A>>(
-        self,
-        effect: C::Effect,
-        cancel_in_flight: bool,
-    ) -> C::Effect {
-        let effect = if cancel_in_flight {
-            match effect.into_parts() {
-                (Program::Delayed(duration, super::RuntimeLeaf::Future(future)), None)
-                    if let Ok(nanos) = u32::try_from(duration.as_nanos()) =>
-                {
-                    return C::Effect::from_parts(
-                        Program::ReplacingFuture {
-                            future,
-                            nanos,
-                            identity: self,
-                        },
-                        None,
-                    );
-                }
-                (program, scope) => C::Effect::from_parts(program, scope),
-            }
-        } else {
-            effect
-        };
         C::Effect::from_parts(
             Program::Cancellable {
                 effect: Box::new(effect),
-                identity: self,
+                identity: self.0.clone(),
                 cancel_in_flight,
             },
             None,

@@ -1,10 +1,8 @@
 //! Private bounded command admission; the actor uses its existing control wake.
 //!
-//! The queue lock orders admission, dequeue and closure. Each transition
-//! publishes whether an open queue is empty before releasing the lock.
-//! Capacity notifications grant a retry, not a reserved slot or producer
-//! fairness. Accepted messages remain FIFO. All waker callbacks run after
-//! releasing the queue lock.
+//! The queue lock orders admission, dequeue and closure. Capacity notifications
+//! grant a retry, not a reserved slot or producer fairness. Accepted messages
+//! remain FIFO. All waker callbacks run after releasing the queue lock.
 //! Standard channel errors describe rejection without supplying queue storage.
 
 use std::collections::VecDeque;
@@ -18,23 +16,13 @@ use std::task::Poll;
 
 use event_listener::Event;
 #[cfg(all(test, loom))]
-use loom::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU8},
-};
+use loom::sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool};
 #[cfg(not(all(test, loom)))]
 use parking_lot::{Mutex, MutexGuard};
 #[cfg(not(all(test, loom)))]
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::AtomicBool;
 
 pub(super) use std::sync::mpsc::{RecvError, SendError, TryRecvError, TrySendError};
-
-/// Open and empty. Only this state allows the caller to borrow the next turn.
-const IDLE: u8 = 0;
-/// Open with at least one admitted command.
-const QUEUED: u8 = 1;
-/// Closed, whether or not the receiver has drained the remaining commands.
-const CLOSED: u8 = 2;
 
 /// Shared queue storage retained until both transport endpoints are dropped.
 struct Channel<T> {
@@ -42,8 +30,8 @@ struct Channel<T> {
     queue: Mutex<VecDeque<T>>,
     /// Logical bound, independent of any spare capacity reserved by `VecDeque`.
     capacity: usize,
-    /// Only the queue lock holder writes this state. Closure is permanent.
-    status: AtomicU8,
+    /// Monotonic admission state, written under the queue lock and observable without it.
+    closed: AtomicBool,
     /// Remains true after the first capacity waiter, including after cancellation.
     capacity_interest: AtomicBool,
     /// Wakes blocked producers after capacity is released or admission closes.
@@ -88,7 +76,7 @@ pub(super) fn bounded<T>(capacity: NonZeroUsize) -> (Sender<T>, Receiver<T>) {
     let channel = Arc::new(Channel {
         queue: Mutex::new(VecDeque::with_capacity(capacity.get())),
         capacity: capacity.get(),
-        status: AtomicU8::new(IDLE),
+        closed: AtomicBool::new(false),
         capacity_interest: AtomicBool::new(false),
         send_ops: Event::new(),
     });
@@ -109,7 +97,7 @@ impl<T> Sender<T> {
         make: fn(U) -> T,
     ) -> Result<(), TrySendError<U>> {
         let mut queue = self.0.lock();
-        if self.0.status.load(Ordering::Relaxed) == CLOSED {
+        if self.0.closed.load(Ordering::Relaxed) {
             return Err(TrySendError::Disconnected(input));
         }
         if queue.len() == self.0.capacity {
@@ -118,9 +106,6 @@ impl<T> Sender<T> {
         // Queue storage is preallocated. Only an admitted envelope is made;
         // Full/Closed leave the typed input untouched and do not call make.
         queue.push_back(make(input));
-        if queue.len() == 1 {
-            self.0.status.store(QUEUED, Ordering::Release);
-        }
         Ok(())
     }
 
@@ -208,10 +193,10 @@ impl<T> Receiver<T> {
     /// Reserves the next turn for the sole consumer if no earlier command exists.
     ///
     /// The consumer must retain exclusive access until it completes the turn.
-    /// The acquire pairs with publication under the queue lock. A sender
-    /// that publishes after this check queues behind the reserved turn.
+    /// Later senders can enqueue as soon as this check releases the queue lock.
     pub(super) fn is_idle(&self) -> bool {
-        self.0.status.load(Ordering::Acquire) == IDLE
+        let queue = self.0.lock();
+        queue.is_empty() && !self.0.closed.load(Ordering::Relaxed)
     }
 
     /// Removes the oldest payload and notifies capacity interest outside the lock.
@@ -219,22 +204,12 @@ impl<T> Receiver<T> {
     /// Queued values remain readable after closure. A panicking producer waker
     /// unwinds after removal; the removed payload is dropped, not put back.
     pub(super) fn try_recv(&self) -> Result<T, TryRecvError> {
-        if self.is_idle() {
-            return Err(TryRecvError::Empty);
-        }
-
         let result = {
             let mut queue = self.0.lock();
             match queue.pop_front() {
-                Some(value) => {
-                    if queue.is_empty() && self.0.status.load(Ordering::Relaxed) != CLOSED {
-                        self.0.status.store(IDLE, Ordering::Release);
-                    }
-                    Ok(value)
-                }
-                // This is the sole consumer. After the idle check, only
-                // closure can leave us without a command to take.
-                None => Err(TryRecvError::Disconnected),
+                Some(value) => Ok(value),
+                None if self.0.closed.load(Ordering::Relaxed) => Err(TryRecvError::Disconnected),
+                None => Err(TryRecvError::Empty),
             }
         };
         if result.is_ok() && self.0.capacity_interest.load(Ordering::Acquire) {
@@ -251,7 +226,7 @@ impl<T> Receiver<T> {
 
     /// Observes the published close transition without acquiring the queue lock.
     pub(super) fn is_closed(&self) -> bool {
-        self.0.status.load(Ordering::Acquire) == CLOSED
+        self.0.closed.load(Ordering::Acquire)
     }
 }
 
@@ -286,7 +261,7 @@ impl<T> Channel<T> {
 
         let was_closed = {
             let _queue = self.lock();
-            self.status.swap(CLOSED, Ordering::Release) == CLOSED
+            self.closed.swap(true, Ordering::Release)
         };
         if !was_closed {
             // Both notifications happen after unlocking. If the actor waker

@@ -309,10 +309,10 @@ pub(crate) fn retiring_delayed_suffixes_prunes_waits_with_constant_allocation_bu
             );
         }
         assert!(launches.into_iter().next().is_none());
-        assert_eq!(host.task_groups.retained().count(), width);
+        assert_eq!(host.sequences.len(), width);
         assert!(
-            host.task_groups
-                .retained()
+            host.sequences
+                .values()
                 .all(|sequence| sequence.wait.is_some())
         );
         assert_eq!(host.timers.len(), width);
@@ -343,7 +343,7 @@ pub(crate) fn retiring_delayed_suffixes_prunes_waits_with_constant_allocation_bu
         );
 
         assert!(host.collect().into_iter().next().is_none());
-        assert!(host.task_groups.retained().next().is_none());
+        assert!(host.sequences.is_empty());
         assert!(host.task_groups.is_empty());
         assert!(lineage.as_ref().is_none_or(|lineage| lineage.is_finished()));
         assert_eq!(host.state, 0, "retired suffixes must not reduce");

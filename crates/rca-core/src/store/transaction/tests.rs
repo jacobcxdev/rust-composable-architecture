@@ -967,7 +967,7 @@ fn delayed_work_keeps_its_parent_until_the_last_harvest() {
         assert!(!lineage.is_finished());
         assert!(host.collect().into_iter().next().is_none());
         assert!(lineage.is_finished());
-        assert!(host.task_groups.retained().next().is_none());
+        assert!(host.sequences.is_empty());
     }
 }
 
@@ -1056,10 +1056,7 @@ fn delayed_leaf_transfers_authority_only_after_wait_harvest() {
         let (turn, mut reply) = host.action(0);
         let task = reply.try_recv().unwrap().unwrap().unwrap();
         assert!(turn.launches.into_iter().next().is_none());
-        assert!(
-            host.task_groups.retained().next().is_none(),
-            "no general sequence needed"
-        );
+        assert!(host.sequences.is_empty(), "no general sequence needed");
         let timer = host.timers.pop_due(MonotonicInstant::MAX, 1).pop().unwrap();
         host.registry
             .complete_actor(timer.task, TaskStatus::Completed);
@@ -1119,7 +1116,7 @@ fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     lineage.finish_registration();
     let task = crate::ActionTask::live(lineage);
     assert!(launches.into_iter().next().is_none());
-    let wait = host.task_groups.retained().next().unwrap().wait.unwrap();
+    let wait = host.sequences.values().next().unwrap().wait.unwrap();
     assert!(host.registry.task_is_running(wait));
     host.parts().prune_deferred_scopes();
     assert_eq!(host.timers.len(), 1);
@@ -1136,7 +1133,7 @@ fn pruning_retired_suffix_completes_its_root_wait_once_before_harvest() {
     host.parts().prune_deferred_scopes();
     assert!(host.collect().into_iter().next().is_none());
     assert!(task.is_finished());
-    assert!(host.task_groups.retained().next().is_none());
+    assert!(host.sequences.is_empty());
     assert!(host.task_groups.is_empty());
     assert_eq!((host.state, host.version), (0, 0));
 }
@@ -2578,7 +2575,7 @@ fn mounted_effect_with_retired_inner_scope_rejects_while_mount_authority_stays_l
     assert!(host.collect().into_iter().next().is_none());
     assert!(task.is_finished());
     assert!(host.task_groups.is_empty());
-    assert!(host.task_groups.retained().next().is_none());
+    assert!(host.sequences.is_empty());
     #[cfg(feature = "test-util")]
     assert_eq!(host.registry.live_task_ids(), [] as [u64; 0]);
 }

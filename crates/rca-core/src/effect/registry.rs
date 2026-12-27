@@ -42,9 +42,8 @@ thread_local! {
 /// balance [`TaskRegistry::retain_generation`] and [`TaskRegistry::release_generation`].
 #[derive(Clone, Debug)]
 pub(crate) struct GenerationToken {
-    /// The reusable buffer clears this field before the work lease ends.
-    /// Every token visible to tasks or registry operations still has a key.
-    identity: Option<CancellationIdentity>,
+    /// User key and structural scope that select the cancellation entry.
+    identity: CancellationIdentity,
     /// Monotone identifier within the issuing registry.
     generation: u64,
     /// Shared revocation flag; pointer identity also rejects foreign tokens.
@@ -54,13 +53,6 @@ pub(crate) struct GenerationToken {
 }
 
 impl GenerationToken {
-    /// Only the actor's private spare buffer can lack a key.
-    fn identity(&self) -> &CancellationIdentity {
-        self.identity
-            .as_ref()
-            .expect("a registered token has a key")
-    }
-
     /// Checks registry revocation and cancellation requested through a named wait.
     pub(crate) fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
@@ -98,8 +90,8 @@ impl TaskGenerations {
 enum TaskMembership {
     /// Avoids allocating for empty and singleton generations.
     Inline(Option<TaskId>),
-    /// Keep capacity after spilling. Only actor-assigned task numbers enter this table.
-    Table(HashSet<TaskId, std::hash::BuildHasherDefault<crate::id_map::IdHasher>>),
+    /// Keeps allocated capacity when harvested tasks leave the table empty.
+    Table(HashSet<TaskId>),
 }
 
 impl TaskMembership {
@@ -112,8 +104,7 @@ impl TaskMembership {
             }
             Self::Inline(Some(existing)) if *existing == task => false,
             Self::Inline(Some(existing)) => {
-                let mut tasks =
-                    HashSet::with_capacity_and_hasher(2, std::hash::BuildHasherDefault::default());
+                let mut tasks = HashSet::with_capacity(2);
                 tasks.insert(*existing);
                 tasks.insert(task);
                 *self = Self::Table(tasks);
@@ -386,7 +377,6 @@ impl TaskCompletion {
     }
 
     /// Checks for cancellation within the last user poll, including scope removal.
-    #[inline]
     pub(crate) fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
     }
@@ -692,8 +682,6 @@ pub(crate) struct TaskRegistry {
     nodes: Assigned<TaskNode>,
     /// At most one reusable status cell. No ID, user data, or authority survives.
     spare: Option<Arc<TaskCompletion>>,
-    /// At most one exclusively owned, anonymous single-token buffer.
-    spare_capture: Option<ThinArc<(), GenerationToken>>,
     /// User cancellation keys map to concurrent ordinary or named generations.
     cancellations: CancellationKeys,
     /// Starts with no named cleanup and clears after the last named record retires.
@@ -715,7 +703,6 @@ impl TaskRegistry {
         Self {
             nodes: Assigned::default(),
             spare: None,
-            spare_capture: None,
             cancellations: CancellationKeys::default(),
             maintain_named_operations: None,
             next_id: 0,
@@ -759,18 +746,7 @@ impl TaskRegistry {
             .next_generation
             .checked_add(1)
             .expect("cancellation generation space exhausted");
-        let live = self
-            .spare_capture
-            .as_mut()
-            .and_then(|buffer| {
-                buffer.with_arc_mut(|storage| {
-                    // A token can outlive its snapshot. Check the flag separately.
-                    let token = &mut triomphe::Arc::get_mut(storage)?.slice_mut()[0];
-                    *Arc::get_mut(&mut token.live)? = AtomicBool::new(true);
-                    Some(Arc::clone(&token.live))
-                })
-            })
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        let live = Arc::new(AtomicBool::new(true));
         let entry = self.cancellations.get_or_insert_with(&identity, || {
             #[cfg(feature = "test-util")]
             let diagnostic_id = {
@@ -797,7 +773,7 @@ impl TaskRegistry {
             },
         );
         GenerationToken {
-            identity: Some(identity),
+            identity,
             generation,
             live,
             completion,
@@ -842,27 +818,6 @@ impl TaskRegistry {
             self.cancellations.get_or_insert_with(identity, || entry);
         }
         actor_tasks
-    }
-
-    /// Saves one revoked delay capture without retaining a user key or named work.
-    ///
-    /// A sender may still own the snapshot. Never change its contents, even if
-    /// every generation has already been revoked.
-    pub(crate) fn recycle_capture(&mut self, tokens: TaskGenerations) {
-        if self.spare_capture.is_none()
-            && let Some(mut buffer) = tokens.0
-            && let [token] = &buffer.slice
-            && token.completion.is_none()
-            && !token.live.load(Ordering::Acquire)
-            && let Some(key) = buffer.with_arc_mut(|storage| {
-                triomphe::Arc::get_mut(storage)?.slice_mut()[0]
-                    .identity
-                    .take()
-            })
-        {
-            drop(key);
-            self.spare_capture = Some(buffer);
-        }
     }
 
     /// Counts unfinished generations for an identity produced by a named declaration.
@@ -968,7 +923,7 @@ impl TaskRegistry {
 
     /// Looks up a key before checking its exact generation.
     fn generation_entry(&mut self, token: &GenerationToken) -> Option<&mut CancellationEntry> {
-        self.cancellations.get_mut(token.identity())
+        self.cancellations.get_mut(&token.identity)
     }
 
     /// Adds a compiler-frame hold only if this exact generation remains registered.
@@ -1017,18 +972,12 @@ impl TaskRegistry {
         generations: &[GenerationToken],
         ancestry: &OperationAncestry,
     ) -> PreparedTask {
-        let capture = if let [token] = generations
-            && let Some(mut buffer) = self.spare_capture.take()
-        {
-            buffer.with_arc_mut(|storage| {
-                let entries = triomphe::Arc::get_mut(storage).expect("exclusive spare capture");
-                entries.slice_mut()[0] = token.clone();
-            });
-            TaskGenerations(Some(buffer))
-        } else {
-            TaskGenerations::capture(generations)
-        };
-        self.prepare_captured(scope, lineage, capture, ancestry)
+        self.prepare_captured(
+            scope,
+            lineage,
+            TaskGenerations::capture(generations),
+            ancestry,
+        )
     }
 
     /// Reserves one task from an already captured immutable generation list.
@@ -1516,7 +1465,7 @@ impl TaskRegistry {
         token: &GenerationToken,
         update: impl FnOnce(&mut GenerationRecord) -> bool,
     ) {
-        self.cancellations.remove_if(token.identity(), |entry| {
+        self.cancellations.remove_if(&token.identity, |entry| {
             let Some(record) = entry
                 .active
                 .get_mut(&token.generation)
@@ -1651,78 +1600,15 @@ mod tests {
     /// Prevents singleton savings from enlarging generation buckets or task nodes.
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn task_membership_keeps_generation_records_and_nodes_compact() {
+    fn task_membership_preserves_standard_table_record_and_node_sizes() {
         assert_eq!(
             std::mem::size_of::<super::TaskMembership>(),
-            32
+            std::mem::size_of::<std::collections::HashSet<super::TaskId>>()
         );
         assert_eq!(std::mem::align_of::<super::TaskMembership>(), 8);
-        // The old randomised task set needed 48 bytes and its record needed 72.
-        assert_eq!(std::mem::size_of::<super::GenerationRecord>(), 56);
+        // Measured standard-table baseline before the singleton representation.
+        assert_eq!(std::mem::size_of::<super::GenerationRecord>(), 72);
         assert_eq!(std::mem::size_of::<super::TaskNode>(), 40);
-    }
-
-    /// One retained snapshot or token is enough to keep a revoked authority dead.
-    #[test]
-    fn a_retained_sender_or_token_never_gains_replacement_authority() {
-        for keep_snapshot in [false, true] {
-            let mut registry = TaskRegistry::new(ControlWake::new());
-            let scope = ScopeRegistry::for_test().1.root();
-            let key = UnscopedCancellationIdentity::new("load").in_scope(scope);
-            let old = registry.register_generation(key.clone());
-            let capture = TaskGenerations::capture(std::slice::from_ref(&old));
-            let sender = keep_snapshot.then(|| capture.clone());
-            let escaped = (!keep_snapshot).then(|| old.clone());
-            registry.release_generation(&old);
-            drop(old);
-            registry.recycle_capture(capture);
-
-            let replacement = registry.register_generation(key);
-            assert!(replacement.is_live());
-            let stale = escaped.as_ref().unwrap_or_else(|| &sender.as_ref().unwrap().as_slice()[0]);
-            assert!(!stale.is_live());
-            assert!(!Arc::ptr_eq(&stale.live, &replacement.live));
-
-            registry.release_generation(stale);
-            assert!(replacement.is_live());
-            registry.release_generation(&replacement);
-            assert!(!replacement.is_live());
-        }
-    }
-
-    /// The retired buffer releases the user's key and keeps only private storage.
-    #[test]
-    fn a_private_capture_reuses_storage_but_releases_the_previous_key() {
-        let control = ControlWake::new();
-        let mut registry = TaskRegistry::new(Arc::clone(&control));
-        let scope = ScopeRegistry::for_test().1.root();
-        let key = Arc::new("previous key");
-        let first = registry.register_generation(
-            UnscopedCancellationIdentity::new(Arc::clone(&key)).in_scope(scope),
-        );
-        let capture = TaskGenerations::capture(std::slice::from_ref(&first));
-        let original = capture.as_slice().as_ptr();
-        let flag = Arc::as_ptr(&first.live);
-        registry.release_generation(&first);
-        drop(first);
-        registry.recycle_capture(capture);
-        assert_eq!(Arc::strong_count(&key), 1);
-
-        let current = registry.register_generation(
-            UnscopedCancellationIdentity::new(42_u64).in_scope(scope),
-        );
-        assert!(current.is_live());
-        assert_eq!(Arc::as_ptr(&current.live), flag);
-        let lineage = LineageState::new(Arc::downgrade(&control));
-        let prepared = registry.prepare(scope, Arc::clone(&lineage), std::slice::from_ref(&current));
-        assert_eq!(prepared.generations.as_slice().as_ptr(), original);
-        let task = registry.register_actor(prepared);
-        lineage.finish_registration();
-        registry.release_generation(&current);
-        registry.complete_actor(task, TaskStatus::Completed);
-        assert_eq!(registry.process_control().terminal.len(), 1);
-        assert!(!current.is_live());
-        assert!(lineage.is_finished());
     }
 
     /// Keeps shared metadata compact without merging it with task authority.
@@ -1767,11 +1653,11 @@ mod tests {
         let (_lifecycle, scopes) = ScopeRegistry::for_test();
         let generations: Vec<_> = (0..3)
             .map(|id| super::GenerationToken {
-                identity: Some(UnscopedCancellationIdentity::new(Key {
+                identity: UnscopedCancellationIdentity::new(Key {
                     id,
                     drops: Arc::clone(&drops),
                 })
-                .in_scope(scopes.root())),
+                .in_scope(scopes.root()),
                 generation: id as u64,
                 live: Arc::new(AtomicBool::new(true)),
                 completion: None,

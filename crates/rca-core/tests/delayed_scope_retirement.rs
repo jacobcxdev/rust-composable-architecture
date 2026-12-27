@@ -155,7 +155,7 @@ fn zero_delay_commits_in_sequence_without_admitting_a_timer() {
     assert!(host.tasks.lock().unwrap().is_empty());
 }
 
-/// Promoting a pending delay to the sequence index must keep both owners distinct.
+/// A pending delay and an overlapping sequence must cancel independently.
 #[test]
 fn cancelling_a_delay_or_a_sequence_keeps_the_other_pending() {
     for first in [0, 1] {
