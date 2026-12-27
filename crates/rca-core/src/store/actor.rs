@@ -3154,19 +3154,20 @@ ordinary_test_items! {
             );
         }
 
-        /// The clock advances by one second per sample. When two waits overlap,
-        /// the second deadline must still join the first batch.
+        /// The clock advances by one second per sample. The second deadline
+        /// can join the first batch or remain as the only indexed wait.
         #[test]
         fn a_single_due_wait_needs_one_sample_but_a_batch_rechecks_time() {
             use std::time::Duration;
 
-            for count in [1_usize, 2] {
+            let cases = [(&[5_u64][..], None), (&[5, 6], None), (&[5, 8], Some(8))];
+            for (deadlines, remaining) in cases {
+                let count = deadlines.len();
                 let tasks = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let now_calls = Arc::new(AtomicUsize::new(0));
                 let now_seconds = Arc::new(AtomicUsize::new(0));
-                let effect = Effect::merge((0..count).map(|offset| {
-                    Effect::future(std::future::ready(None))
-                        .delay(Duration::from_secs(5 + offset as u64))
+                let effect = Effect::merge(deadlines.iter().map(|&seconds| {
+                    Effect::future(std::future::ready(None)).delay(Duration::from_secs(seconds))
                 }));
                 let (mut actor, _ingress) = launch_actor(
                     effect,
@@ -3194,8 +3195,18 @@ ordinary_test_items! {
                 );
                 let now = actor.due_time().expect("the first wait is due");
                 assert!(futures_executor::block_on(actor.process_due_timer_batch(now)));
-                assert!(actor.timers.is_empty());
                 assert_eq!(now_calls.load(Ordering::Relaxed), count);
+
+                if let Some(deadline) = remaining {
+                    assert_eq!(actor.timers.len(), 1);
+                    now_seconds.store(deadline, Ordering::Relaxed);
+                    now_calls.store(0, Ordering::Relaxed);
+                    let now = actor.due_time().expect("the remaining wait is due");
+                    assert!(futures_executor::block_on(actor.process_due_timer_batch(now)));
+                    assert_eq!(now_calls.load(Ordering::Relaxed), 1);
+                }
+                assert!(actor.timers.is_empty());
+                assert!(actor.due_timers.is_empty());
 
                 let turn = actor.process_control();
                 assert!(actor.launch(turn));
