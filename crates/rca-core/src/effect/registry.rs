@@ -2516,6 +2516,91 @@ mod tests {
         assert!(registry.cancellations.is_empty());
     }
 
+    /// Equal IDs share a lookup entry, but the second task owns its own key.
+    #[test]
+    fn shutdown_drops_an_equal_key_before_its_own_work_finishes() {
+        struct Key {
+            work: Arc<LineageState>,
+            dropped_while_pending: Arc<AtomicBool>,
+        }
+
+        impl PartialEq for Key {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+
+        impl Eq for Key {}
+
+        impl std::hash::Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                self.dropped_while_pending.store(!self.work.is_finished(), Ordering::Relaxed);
+            }
+        }
+
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let register = |registry: &mut TaskRegistry| {
+            let work = LineageState::new(Arc::downgrade(&control));
+            let dropped_while_pending = Arc::new(AtomicBool::new(false));
+            let key = Key {
+                work: Arc::clone(&work),
+                dropped_while_pending: Arc::clone(&dropped_while_pending),
+            };
+            let id = UnscopedCancellationIdentity::new(key).in_scope(scope);
+            let token = registry.register_generation(id);
+            let prepared = registry.prepare(scope, Arc::clone(&work), std::slice::from_ref(&token));
+            registry.register_actor(prepared);
+            registry.release_generation(&token);
+            work.finish_registration();
+            (work, dropped_while_pending)
+        };
+
+        let _first = register(&mut registry);
+        let (second, dropped_while_pending) = register(&mut registry);
+        assert!(!second.is_finished());
+        assert!(!dropped_while_pending.load(Ordering::Relaxed));
+
+        drop(registry);
+        assert!(second.is_finished());
+        assert!(dropped_while_pending.load(Ordering::Relaxed));
+    }
+
+    /// Cancelling with an equal ID keeps unfinished named work, not the original key.
+    #[test]
+    fn named_cancel_releases_the_previous_key_before_pruning() {
+        use crate::effect::operation::OperationDeclaration;
+
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let work = LineageState::new(Arc::downgrade(&control));
+        let key = Arc::new(7_u8);
+        let original = Arc::downgrade(&key);
+        let id = OperationDeclaration::identity(key).in_scope(scope);
+        let token = registry.register_named_generation(id, Arc::clone(&work));
+        registry.release_generation(&token);
+        drop(token);
+        assert!(original.upgrade().is_some());
+
+        let equal = OperationDeclaration::identity(Arc::new(7_u8)).in_scope(scope);
+        assert!(registry.cancel_identity(&equal).is_empty());
+        assert!(original.upgrade().is_none());
+        assert!(work.is_cancelled());
+        assert!(!work.is_finished());
+        assert_eq!(registry.operation_status(&equal).active_count(), 1);
+
+        work.finish_registration();
+        assert_eq!(registry.operation_status(&equal).active_count(), 0);
+    }
+
     // Repeated outer lookups invoke user equality even for one cancellation identity.
     #[test]
     fn generation_retirement_reuses_the_matched_identity_entry() {
