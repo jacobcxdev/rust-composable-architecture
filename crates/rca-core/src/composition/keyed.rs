@@ -1615,9 +1615,7 @@ where
     ) -> Effect<Self::Action> {
         let states = self.state.get(state);
         let before = states.structural_stamp().identity();
-        let defer = deferred::eligible::<Id>();
-        #[cfg(feature = "diagnostics")]
-        let defer = defer && !context.observes_lifetimes();
+        let defer = deferred::eligible::<Id>() && !context.observes_lifetimes();
         let (collection, route) =
             self.lifecycle
                 .reconcile_inner(states, context, defer, |snapshot| {

@@ -424,9 +424,11 @@ impl<'a> ReduceContext<'a> {
     }
 
     /// Returns whether an observer needs installation events for untouched entries.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn observes_lifetimes(&self) -> bool {
-        self.lifecycle.is_some()
+        #[cfg(feature = "diagnostics")]
+        return self.lifecycle.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        false
     }
 
     /// Enters an insertion which has not acquired effect or descendant authority.

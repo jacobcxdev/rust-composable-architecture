@@ -1211,7 +1211,9 @@ impl TaskRegistry {
             #[cfg(feature = "diagnostics")]
             &mut cancellation_applied,
         );
-        let cancel = |node: &TaskNode| {
+        let mut finished = None;
+        let single = self.nodes.len() == 1;
+        for (id, node) in self.nodes.iter() {
             if node.work.lineage().is_cancelled() {
                 match &node.authority {
                     TaskAuthority::Runtime => {
@@ -1232,24 +1234,20 @@ impl TaskRegistry {
                     }
                 }
             }
-        };
+            // With no siblings, cancellation has reached the whole roster.
+            // Inspect this task now instead of walking the table a second time.
+            if single && node.completion.status() != TaskStatus::Running {
+                finished = Some(*id);
+            }
+        }
 
-        #[cfg(feature = "diagnostics")]
-        let mut cancel = cancel;
-        let terminal = if self.nodes.len() == 1 {
-            // The last task can still be in the table after its siblings exit.
-            // Inspect it once, even when the table has retained spare capacity.
-            let (&id, node) = self.nodes.iter().next().expect("one registered task");
-            cancel(node);
+        let terminal = if single {
             let mut tasks = TerminalTasks::Inline(None);
-            if !node.completion.is_running() {
+            if let Some(id) = finished {
                 self.harvest_terminal(id, &mut tasks);
             }
             tasks
         } else {
-            for node in self.nodes.values() {
-                cancel(node);
-            }
             self.harvest_terminals()
         };
         ControlResult {
