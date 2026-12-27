@@ -2,8 +2,7 @@
 //!
 //! Structural tokens identify one installed incarnation and are never reused.
 //! Sibling rings preserve retirement order, while collision chains locate equal
-//! identities without treating a hash match as equality. The root has no record
-//! and also serves as the collision-chain terminator.
+//! identities without treating a hash match as equality. The root has no record.
 //!
 //! Captured authority retains metadata, not state or the lifecycle owner. Projected
 //! handles instead revalidate a user selector before each operation. Selectors,
@@ -24,7 +23,8 @@ use crate::effect::lineage::ControlWake;
 
 /// Supplies one identity lookup without allocating ownership on a warm hit.
 ///
-/// `Value` supplies the concrete type identity, so each value stores only its hash.
+/// Ordinary lookups retain the concrete value and its hash. Indexed lookups
+/// use the collection's insertion stamp instead of hashing an application key.
 pub(crate) enum ScopeIdentity<Value = ()> {
     /// Identifies an unkeyed site, distinct from a keyed value of type `()`.
     Unit,
@@ -35,13 +35,8 @@ pub(crate) enum ScopeIdentity<Value = ()> {
         /// Becomes erased shared ownership only when a new scope is installed.
         value: Value,
     },
-    /// Reuses an existing owner without cloning the concrete identity value.
-    Shared {
-        /// Uses the same value hash as the ordinary owned lookup representation.
-        value_hash: u64,
-        /// Transfers its existing allocation into an installed identity on a miss.
-        value: Arc<Value>,
-    },
+    /// Identifies one insertion by its collection lineage and full revision.
+    Indexed(crate::composition::EntryStamp),
 }
 
 /// Selects a collision chain, never establishes identity equality by itself.
@@ -54,9 +49,8 @@ impl<Value> ScopeIdentity<Value> {
     fn fingerprint(&self) -> IdentityFingerprint {
         match self {
             Self::Unit => IdentityFingerprint(0),
-            Self::Value { value_hash, .. } | Self::Shared { value_hash, .. } => {
-                IdentityFingerprint(*value_hash)
-            }
+            Self::Indexed(stamp) => IdentityFingerprint(stamp.revision()),
+            Self::Value { value_hash, .. } => IdentityFingerprint(*value_hash),
         }
     }
 }
@@ -86,16 +80,6 @@ where
     pub(crate) fn into_owned(self) -> OwnedScopeIdentity {
         OwnedScopeIdentity::from_identity(self)
     }
-
-    /// Hashes an existing shared value without cloning its contents.
-    pub(crate) fn shared(value: Arc<Value>) -> Self {
-        let mut hasher = DefaultHasher::new();
-        value.as_ref().hash(&mut hasher);
-        Self::Shared {
-            value_hash: hasher.finish(),
-            value,
-        }
-    }
 }
 
 /// Owns an installed identity without exposing or duplicating its concrete value.
@@ -105,9 +89,9 @@ pub(crate) enum OwnedScopeIdentity {
     Unit,
     /// Retains a keyed value until the last identity owner is dropped.
     Value {
-        /// Rejects unequal hashes before downcasting or invoking user equality.
+        /// Holds a user value's hash or an insertion's revision.
         value_hash: u64,
-        /// Preserves concrete type identity through checked downcasts.
+        /// Owns the concrete value or keeps the collection lineage alive.
         value: Arc<dyn Any + Send + Sync>,
     },
 }
@@ -128,10 +112,12 @@ impl OwnedScopeIdentity {
     {
         match identity {
             ScopeIdentity::Unit => matches!(self, Self::Unit),
+            ScopeIdentity::Indexed(stamp) => matches!(
+                self,
+                Self::Value { value_hash, value }
+                    if stamp.revision() == *value_hash && stamp.matches_lineage(value)
+            ),
             ScopeIdentity::Value { value_hash, value } => self.matches_borrowed(*value_hash, value),
-            ScopeIdentity::Shared { value_hash, value } => {
-                self.matches_borrowed(*value_hash, value.as_ref())
-            }
         }
     }
 
@@ -149,18 +135,23 @@ impl OwnedScopeIdentity {
         }
     }
 
-    /// Allocates only for an ordinary value, reusing an existing shared owner.
+    /// Allocates only for ordinary values. Insertions share their collection's lineage.
     fn from_identity<Value>(identity: ScopeIdentity<Value>) -> Self
     where
         Value: Eq + Hash + Send + Sync + 'static,
     {
         match identity {
             ScopeIdentity::Unit => Self::Unit,
+            // The private lineage type has no Eq or Hash implementation. It
+            // cannot be supplied as an ordinary value or match a user key.
+            ScopeIdentity::Indexed(stamp) => Self::Value {
+                value_hash: stamp.revision(),
+                value: stamp.into_lineage(),
+            },
             ScopeIdentity::Value { value_hash, value } => Self::Value {
                 value_hash,
                 value: Arc::new(value),
             },
-            ScopeIdentity::Shared { value_hash, value } => Self::Value { value_hash, value },
         }
     }
 }
@@ -210,6 +201,9 @@ impl core::fmt::Debug for ScopeToken {
 }
 
 impl ScopeToken {
+    /// The implicit root always precedes the first issued child token.
+    const ROOT: Self = Self(NonZeroU64::MIN);
+
     /// Exposes a Store-local diagnostic label, not transferable authority.
     pub(crate) const fn diagnostic_id(self) -> u64 {
         self.0.get() - 1
@@ -252,10 +246,76 @@ struct MountRecord {
     node: ScopeNodeId,
     /// Retains the user value for exact equality after fingerprint matches.
     identity: OwnedScopeIdentity,
-    /// Links the previous collision or the root sentinel.
-    previous_collision: ScopeToken,
-    /// Links the next collision or the root sentinel.
-    next_collision: ScopeToken,
+}
+
+/// Looks up live identities at one declaration. Most sites have no collisions.
+#[derive(Default)]
+struct SiteIndex {
+    /// Most recently installed scope for each fingerprint.
+    heads: HashMap<IdentityFingerprint, ScopeToken>,
+    /// Links only scopes with a colliding neighbour, in installation order.
+    collisions: Option<Box<crate::id_map::ScopeMap<Neighbours>>>,
+}
+
+/// Keeps removal constant-time even for keys with a constant hash.
+#[derive(Default)]
+struct Neighbours {
+    /// More recent scope with the same fingerprint.
+    newer: Option<ScopeToken>,
+    /// Older scope with the same fingerprint.
+    older: Option<ScopeToken>,
+}
+
+impl SiteIndex {
+    /// Prepends a new identity after the equality check has missed.
+    fn insert(&mut self, fingerprint: IdentityFingerprint, token: ScopeToken) {
+        if let Some(older) = self.heads.insert(fingerprint, token) {
+            let links = self.collisions.get_or_insert_default();
+            links.entry(older).or_default().newer = Some(token);
+            links.insert(
+                token,
+                Neighbours {
+                    newer: None,
+                    older: Some(older),
+                },
+            );
+        }
+    }
+
+    /// Unlinks one scope, releasing the table when the last collision ends.
+    fn remove(&mut self, fingerprint: IdentityFingerprint, token: ScopeToken) {
+        let neighbours = self
+            .collisions
+            .as_mut()
+            .and_then(|links| links.remove(&token))
+            .unwrap_or_default();
+        if neighbours.newer.is_none() {
+            if let Some(older) = neighbours.older {
+                self.heads.insert(fingerprint, older);
+            } else {
+                self.heads.remove(&fingerprint);
+            }
+        }
+        if let Some(links) = self.collisions.as_mut() {
+            if let Some(newer) = neighbours.newer {
+                let next = links.get_mut(&newer).expect("linked newer scope");
+                next.older = neighbours.older;
+                if next.newer.is_none() && next.older.is_none() {
+                    links.remove(&newer);
+                }
+            }
+            if let Some(older) = neighbours.older {
+                let next = links.get_mut(&older).expect("linked older scope");
+                next.newer = neighbours.newer;
+                if next.newer.is_none() && next.older.is_none() {
+                    links.remove(&older);
+                }
+            }
+            if links.is_empty() {
+                self.collisions = None;
+            }
+        }
+    }
 }
 
 /// Anchors a circular sibling ring in its current retirement order.
@@ -833,7 +893,7 @@ pub(crate) struct MountOutcome {
 /// Mutation stays on the Store actor. Neither tokens nor captured authority grant
 /// direct access to these tables, so user callbacks cannot re-enter their mutation.
 pub(crate) struct ScopeRegistry {
-    /// Permanent implicit root and collision-chain sentinel, never a removable record.
+    /// Permanent implicit root, never a removable record.
     root: ScopeToken,
     /// Distinguishes tokens and captures from numerically equal IDs in other Stores.
     authority: Arc<()>,
@@ -850,7 +910,7 @@ pub(crate) struct ScopeRegistry {
     /// Stores endpoints only for parents with at least one live child.
     child_lists: crate::id_map::ScopeMap<ChildList>,
     /// Locates collision-chain heads by parent, declaration site and fingerprint.
-    active_mounts: HashMap<MountSite, HashMap<IdentityFingerprint, ScopeToken>>,
+    active_mounts: HashMap<MountSite, SiteIndex>,
     /// Owns sparse reducer metadata until extraction or structural retirement.
     caches: crate::id_map::ScopeMap<Box<dyn Any + Send>>,
 }
@@ -864,8 +924,8 @@ pub(crate) struct ScopeAuthority {
     root_configuration: u64,
     /// Observes closure and readiness without prolonging the Store lifetime.
     lifecycle: Weak<super::lifecycle::Lifecycle>,
-    /// Shares immutable child-to-root tokens, direct parents and configuration revisions.
-    ancestry: Option<Arc<[(ScopeToken, ScopeToken, u64)]>>,
+    /// Child first. Each parent is the next token, ending at the implicit root.
+    ancestry: Option<Arc<[(ScopeToken, u64)]>>,
 }
 
 /// Identifies a retired child without granting live authority.
@@ -938,13 +998,13 @@ impl ScopeAuthority {
     /// Root authority has no direct parent and cannot produce an input gate.
     pub(super) fn input_gate(&self) -> InputGate {
         // Only acquired child contexts request gates; their ancestry is non-empty.
-        let (target, parent, _) = self
+        let ancestry = self
             .ancestry
             .as_ref()
-            .expect("input gates require acquired child authority")[0];
+            .expect("input gates require acquired child authority");
         InputGate {
-            target,
-            parent,
+            target: ancestry[0].0,
+            parent: ancestry.get(1).map_or(ScopeToken::ROOT, |entry| entry.0),
             authority: self.clone(),
         }
     }
@@ -1019,7 +1079,7 @@ impl ScopeRegistry {
 
     /// Creates an empty registry using the lifecycle's existing root identity.
     pub(crate) fn new(lifecycle: &Arc<super::lifecycle::Lifecycle>) -> Self {
-        let root = ScopeToken(NonZeroU64::MIN);
+        let root = ScopeToken::ROOT;
         Self {
             root,
             authority: lifecycle.root_identity(),
@@ -1145,14 +1205,14 @@ impl ScopeRegistry {
     /// slice directly; deeper captures collect the chain first. Clones share that
     /// immutable ancestry allocation.
     pub(crate) fn authority(&self, mut token: ScopeToken) -> ScopeAuthority {
-        let ancestry: Option<Arc<[(ScopeToken, ScopeToken, u64)]>> = if token == self.root {
+        let ancestry: Option<Arc<[(ScopeToken, u64)]>> = if token == self.root {
             None
         } else {
             let record = self
                 .records
                 .get(&token)
                 .expect("authority requires installed scope");
-            let first = (token, record.parent, record.configuration);
+            let first = (token, record.configuration);
             if record.parent == self.root {
                 Some(Arc::new([first]))
             } else {
@@ -1161,7 +1221,7 @@ impl ScopeRegistry {
                 token = record.parent;
                 while token != self.root {
                     let record = &self.records[&token];
-                    ancestry.push((token, record.parent, record.configuration));
+                    ancestry.push((token, record.configuration));
                     token = record.parent;
                 }
                 Some(ancestry.into())
@@ -1182,17 +1242,14 @@ impl ScopeRegistry {
     pub(crate) fn accepts(&self, authority: &ScopeAuthority) -> bool {
         Arc::ptr_eq(&self.authority, &authority.root)
             && self.root_configuration == authority.root_configuration
-            && authority
-                .ancestry
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .all(|(token, _, configuration)| {
+            && authority.ancestry.as_deref().is_none_or(|ancestry| {
+                ancestry.iter().all(|(token, configuration)| {
                     // Tokens are never reused; parent and node identity cannot change.
                     self.records
                         .get(token)
                         .is_some_and(|record| record.configuration == *configuration)
                 })
+            })
     }
 
     /// Lazily creates the Store-local namespace shared by its presentation values.
@@ -1300,14 +1357,9 @@ impl ScopeRegistry {
         );
         let site = MountSite { parent, node };
         let fingerprint = identity.fingerprint();
-        let collision_head = self
-            .active_mounts
-            .get(&site)
-            .and_then(|mounts| mounts.get(&fingerprint))
-            .copied()
-            .unwrap_or(self.root);
-        let mut candidate = collision_head;
-        while candidate != self.root {
+        let index = self.active_mounts.get(&site);
+        let mut cursor = index.and_then(|site| site.heads.get(&fingerprint)).copied();
+        while let Some(candidate) = cursor {
             let mount = &self
                 .records
                 .get(&candidate)
@@ -1320,7 +1372,10 @@ impl ScopeRegistry {
                     inserted: false,
                 };
             }
-            candidate = mount.next_collision;
+            cursor = index
+                .and_then(|site| site.collisions.as_ref())
+                .and_then(|links| links.get(&candidate))
+                .and_then(|link| link.older);
         }
 
         let encoded = NonZeroU64::MIN
@@ -1328,13 +1383,7 @@ impl ScopeRegistry {
             .expect("scope token ID space exhausted");
         let token = ScopeToken(encoded);
         self.next_token = encoded.get();
-        self.install_mount(
-            site,
-            fingerprint,
-            collision_head,
-            token,
-            identity.into_owned(),
-        )
+        self.install_mount(site, fingerprint, token, identity.into_owned())
     }
 
     /// Installs a fresh mount after typed identity lookup finds no match.
@@ -1343,7 +1392,6 @@ impl ScopeRegistry {
         &mut self,
         site: MountSite,
         fingerprint: IdentityFingerprint,
-        collision_head: ScopeToken,
         token: ScopeToken,
         identity: OwnedScopeIdentity,
     ) -> MountOutcome {
@@ -1359,19 +1407,10 @@ impl ScopeRegistry {
                 mount: MountRecord {
                     node: site.node.clone(),
                     identity,
-                    previous_collision: self.root,
-                    next_collision: collision_head,
                 },
             },
         );
         debug_assert!(previous.is_none(), "scope token must be unique");
-        if collision_head != self.root {
-            self.records
-                .get_mut(&collision_head)
-                .expect("collision-chain mount must have a scope record")
-                .mount
-                .previous_collision = token;
-        }
         self.active_mounts
             .entry(site)
             .or_default()
@@ -1413,7 +1452,13 @@ impl ScopeRegistry {
     /// Checks structural membership, independently of Store readiness and root closure.
     #[inline]
     pub(crate) fn is_current(&self, token: ScopeToken) -> bool {
-        token == self.root || self.records.contains_key(&token)
+        token == self.root || self.has_child_record(token)
+    }
+
+    /// Keeps the table probe out of root-only action and effect paths.
+    #[inline(never)]
+    fn has_child_record(&self, token: ScopeToken) -> bool {
+        self.records.contains_key(&token)
     }
 
     /// Reads a live child's immutable parent, returning none for root or retired tokens.
@@ -1616,41 +1661,17 @@ impl ScopeRegistry {
     /// Identity destruction precedes collision-link updates. A destructor panic
     /// propagates, and the enclosing Store must not resume registry operations.
     fn unlink_mount(&mut self, parent: ScopeToken, token: ScopeToken, mount: MountRecord) {
-        let MountRecord {
-            node,
-            identity,
-            previous_collision,
-            next_collision,
-        } = mount;
+        let MountRecord { node, identity } = mount;
         let fingerprint = identity.fingerprint();
         drop(identity);
         let site = MountSite { parent, node };
-        if previous_collision == self.root {
-            let fingerprints = self
-                .active_mounts
-                .get_mut(&site)
-                .expect("active mount site must exist");
-            if next_collision == self.root {
-                fingerprints.remove(&fingerprint);
-            } else {
-                fingerprints.insert(fingerprint, next_collision);
-            }
-            if fingerprints.is_empty() {
-                self.active_mounts.remove(&site);
-            }
-        } else {
-            self.records
-                .get_mut(&previous_collision)
-                .expect("previous collision must have a scope record")
-                .mount
-                .next_collision = next_collision;
-        }
-        if next_collision != self.root {
-            self.records
-                .get_mut(&next_collision)
-                .expect("next collision must have a scope record")
-                .mount
-                .previous_collision = previous_collision;
+        let index = self
+            .active_mounts
+            .get_mut(&site)
+            .expect("active mount site must exist");
+        index.remove(fingerprint, token);
+        if index.heads.is_empty() {
+            self.active_mounts.remove(&site);
         }
 
         debug_assert!(
@@ -1792,42 +1813,27 @@ mod tests {
         }
 
         let comparisons = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let identity = |value| Identity {
+            value,
+            comparisons: Arc::clone(&comparisons),
+        };
         for value in [1, 2] {
-            for shared_owner in [false, true] {
-                let original = Identity {
-                    value,
-                    comparisons: Arc::clone(&comparisons),
-                };
-                let owned = if shared_owner {
-                    ScopeIdentity::shared(Arc::new(original)).into_owned()
-                } else {
-                    ScopeIdentity::new(original).into_owned()
-                };
-                for shared_query in [false, true] {
-                    for (query, expected, calls) in [(value, true, 1), (3 - value, false, 0)] {
-                        let query = Identity {
-                            value: query,
-                            comparisons: Arc::clone(&comparisons),
-                        };
-                        let identity = if shared_query {
-                            ScopeIdentity::shared(Arc::new(query))
-                        } else {
-                            ScopeIdentity::new(query)
-                        };
-                        let OwnedScopeIdentity::Value { value_hash, .. } = &owned else {
-                            panic!("value identity required");
-                        };
-                        let other_hash = match &identity {
-                            ScopeIdentity::Value { value_hash, .. }
-                            | ScopeIdentity::Shared { value_hash, .. } => value_hash,
-                            ScopeIdentity::Unit => panic!("value identity required"),
-                        };
-                        assert_eq!(value_hash == other_hash, expected);
-                        comparisons.store(0, Ordering::Relaxed);
-                        assert_eq!(owned.matches(&identity), expected);
-                        assert_eq!(comparisons.load(Ordering::Relaxed), calls);
-                    }
-                }
+            let plain = ScopeIdentity::new(identity(value)).into_owned();
+            let shared = ScopeIdentity::new(Arc::new(identity(value))).into_owned();
+            for (query, expected, calls) in [(value, true, 1), (3 - value, false, 0)] {
+                let plain_query = ScopeIdentity::new(identity(query));
+                let shared_query = ScopeIdentity::new(Arc::new(identity(query)));
+                assert_eq!(plain.fingerprint() == plain_query.fingerprint(), expected);
+                assert_eq!(shared.fingerprint() == shared_query.fingerprint(), expected);
+                comparisons.store(0, Ordering::Relaxed);
+                assert!(!shared.matches(&plain_query));
+                assert!(!plain.matches(&shared_query));
+                assert_eq!(comparisons.load(Ordering::Relaxed), 0);
+                assert_eq!(plain.matches(&plain_query), expected);
+                assert_eq!(comparisons.load(Ordering::Relaxed), calls);
+                comparisons.store(0, Ordering::Relaxed);
+                assert_eq!(shared.matches(&shared_query), expected);
+                assert_eq!(comparisons.load(Ordering::Relaxed), calls);
             }
         }
     }
@@ -1849,18 +1855,20 @@ mod tests {
                 7_u8.hash(state);
             }
         }
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let query = ScopeIdentity::new(Identity(Arc::clone(&calls)));
-        for identity in [
-            ScopeIdentity::new(Identity(Arc::clone(&calls))),
-            ScopeIdentity::shared(Arc::new(Identity(Arc::clone(&calls)))),
-        ] {
+        /// Checks that lookup and erasure reuse the hashes from construction.
+        fn check<T: Eq + Hash + Send + Sync + 'static>(make: impl Fn() -> T) {
+            let query = ScopeIdentity::new(make());
+            let identity = ScopeIdentity::new(make());
             let fingerprint = identity.fingerprint();
             assert_eq!(identity.fingerprint(), fingerprint);
             let owned = identity.into_owned();
             assert!(owned.clone().matches(&query));
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        check(|| Identity(Arc::clone(&calls)));
+        check(|| Arc::new(Identity(Arc::clone(&calls))));
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
     }
 
     #[test]
@@ -1872,17 +1880,18 @@ mod tests {
         let value = Arc::new(Identity(7));
         let weak = Arc::downgrade(&value);
         let owned = ScopeIdentity::new(Identity(7)).into_owned();
-        let shared = ScopeIdentity::shared(Arc::clone(&value));
-        assert!(owned.matches(&shared));
+        let shared = ScopeIdentity::new(Arc::clone(&value));
+        assert!(owned.matches(&ScopeIdentity::new(Identity(7))));
+        assert!(!owned.matches(&shared));
         let shared = shared.into_owned();
         let clone = shared.clone();
-        assert!(clone.matches(&ScopeIdentity::new(Identity(7))));
+        assert!(clone.matches(&ScopeIdentity::new(Arc::new(Identity(7)))));
         drop(shared);
         drop(clone);
 
         let (_lifecycle, mut scopes) = ScopeRegistry::for_test();
         let node = ScopeNodeId::new();
-        let first = scopes.mount(scopes.root(), node.clone(), ScopeIdentity::shared(value));
+        let first = scopes.mount(scopes.root(), node.clone(), ScopeIdentity::new(value));
         let mut dependencies = DependencyValues::new();
         let mut transitions = ScopeTransitionBatch::default();
         let mut context = ReduceContext::new(
@@ -1891,7 +1900,7 @@ mod tests {
             &mut scopes,
             &mut transitions,
         );
-        let same = context.mount(node, ScopeIdentity::new(Identity(7)));
+        let same = context.mount(node, ScopeIdentity::new(Arc::new(Identity(7))));
         assert_eq!(same, first);
         drop(context);
 
@@ -1910,13 +1919,13 @@ mod tests {
     fn shared_identity_retains_the_original_value_until_last_owner_leaves() {
         let value = Arc::new(Collision(1));
         let weak = Arc::downgrade(&value);
-        let owned = ScopeIdentity::shared(Arc::clone(&value)).into_owned();
+        let owned = ScopeIdentity::new(Arc::clone(&value)).into_owned();
         drop(value);
         assert!(
             weak.upgrade().is_some(),
             "the original identity must remain owned"
         );
-        assert!(owned.matches(&ScopeIdentity::new(Collision(1))));
+        assert!(owned.matches(&ScopeIdentity::new(Arc::new(Collision(1)))));
         drop(owned);
         assert!(
             weak.upgrade().is_none(),
@@ -1925,75 +1934,77 @@ mod tests {
     }
 
     #[test]
-    fn shared_and_ordinary_identities_agree_after_hash_collisions() {
-        let sources = [
-            ScopeIdentity::new(Collision(1)),
-            ScopeIdentity::shared(Arc::new(Collision(1))),
-        ];
-        for source in sources {
-            let fingerprint = source.fingerprint();
-            let owned = source.into_owned();
-            for (identity, expected) in [
-                (ScopeIdentity::new(Collision(1)), true),
-                (ScopeIdentity::shared(Arc::new(Collision(1))), true),
-                (ScopeIdentity::new(Collision(2)), false),
-                (ScopeIdentity::shared(Arc::new(Collision(2))), false),
-            ] {
-                assert_eq!(fingerprint, identity.fingerprint());
-                assert_eq!(owned.matches(&identity), expected);
-                let other = identity.into_owned();
-                assert_eq!(other.matches(&ScopeIdentity::new(Collision(1))), expected);
-                assert_eq!(
-                    other.matches(&ScopeIdentity::shared(Arc::new(Collision(1)))),
-                    expected
-                );
-            }
+    fn colliding_values_match_only_with_the_same_type_and_value() {
+        let plain = ScopeIdentity::new(Collision(1)).into_owned();
+        let shared = ScopeIdentity::new(Arc::new(Collision(1))).into_owned();
+        for (value, expected) in [(1, true), (2, false)] {
+            let plain_query = ScopeIdentity::new(Collision(value));
+            let shared_query = ScopeIdentity::new(Arc::new(Collision(value)));
+            assert_eq!(plain.fingerprint(), plain_query.fingerprint());
+            assert_eq!(shared.fingerprint(), shared_query.fingerprint());
+            assert_eq!(plain.fingerprint(), shared.fingerprint());
+            assert_eq!(plain.matches(&plain_query), expected);
+            assert_eq!(shared.matches(&shared_query), expected);
+            assert!(!plain.matches(&shared_query));
+            assert!(!shared.matches(&plain_query));
         }
     }
 
     #[test]
-    fn shared_identities_preserve_concrete_type_and_unit_distinctions() {
-        for identity in [
-            ScopeIdentity::new(Collision(0)),
-            ScopeIdentity::shared(Arc::new(Collision(0))),
-        ] {
-            let owned = identity.into_owned();
-            for other in [
-                ScopeIdentity::new(0_u8),
-                ScopeIdentity::shared(Arc::new(0_u8)),
-            ] {
-                assert!(!owned.matches(&other));
-                let other = other.into_owned();
-                assert!(!other.matches(&ScopeIdentity::new(Collision(0))));
-                assert!(!other.matches(&ScopeIdentity::shared(Arc::new(Collision(0)))));
-            }
-        }
+    fn indexed_mounts_check_lineage_and_revision_before_reusing_a_scope() {
+        use crate::composition::KeyedState;
+
+        let rows = [(1, ()), (2, ())].into_iter().collect::<KeyedState<_, _>>();
+        let other = [(1, ())].into_iter().collect::<KeyedState<_, _>>();
+        let indexed = |rows: &KeyedState<i32, ()>, id| {
+            ScopeIdentity::<()>::Indexed(rows.entry_stamp(&id).unwrap().to_owned())
+        };
+        let first = indexed(&rows, 1);
+        let foreign = indexed(&other, 1);
+        assert_eq!(first.fingerprint(), foreign.fingerprint());
+        let revision = first.fingerprint().0;
+        // Force a value lookup into the same chain as both collection lineages.
+        let ordinary = || ScopeIdentity::Value { value_hash: revision, value: 1_u64 };
+        let owned = indexed(&rows, 1).into_owned();
+        assert!(owned.matches(&first));
+        assert!(!owned.matches(&indexed(&rows, 2)));
+        assert!(!owned.matches(&foreign));
+        assert!(!owned.matches(&ordinary()));
+        assert!(!ordinary().into_owned().matches(&first));
         let unit = ScopeIdentity::unit().into_owned();
-        let value = ScopeIdentity::shared(Arc::new(()));
-        assert!(!unit.matches(&value));
-        let value = value.into_owned();
-        assert!(!value.matches(&ScopeIdentity::unit()));
-        assert!(value.matches(&ScopeIdentity::new(())));
+        assert!(!unit.matches(&first));
+        assert!(!owned.matches(&ScopeIdentity::unit()));
+
+        let (_lifecycle, mut registry) = ScopeRegistry::for_test();
+        let root = registry.root();
+        let node = ScopeNodeId::new();
+        let original = registry.mount(root, node.clone(), first);
+        let middle = registry.mount(root, node.clone(), foreign);
+        let last = registry.mount(root, node.clone(), ordinary());
+        assert_ne!(original, middle);
+        assert_ne!(middle, last);
+        assert_ne!(original, last);
+        assert_eq!(registry.mount(root, node.clone(), indexed(&rows.clone(), 1)), original);
+        assert_eq!(registry.mount(root, node.clone(), indexed(&other, 1)), middle);
+        assert_eq!(registry.leave(middle), [middle]);
+        assert_eq!(registry.mount(root, node.clone(), ordinary()), last);
+        assert_eq!(registry.mount(root, node.clone(), indexed(&rows, 1)), original);
+        assert_ne!(registry.mount(root, node, indexed(&other, 1)), middle);
     }
 
     #[test]
     fn erased_arc_values_keep_their_concrete_type() {
-        for identity in [
-            ScopeIdentity::new(Arc::new(7_u8)),
-            ScopeIdentity::shared(Arc::new(Arc::new(7_u8))),
-        ] {
-            let owned = identity.into_owned();
-            assert!(owned.matches(&ScopeIdentity::new(Arc::new(7_u8))));
-            let shared = ScopeIdentity::shared(Arc::new(Arc::new(7_u8)));
-            assert!(owned.matches(&shared));
-            assert!(
-                shared
-                    .into_owned()
-                    .matches(&ScopeIdentity::new(Arc::new(7_u8)))
-            );
-            assert!(!owned.matches(&ScopeIdentity::new(7_u8)));
-            assert!(!owned.matches(&ScopeIdentity::shared(Arc::new(7_u8))));
-        }
+        let value = ScopeIdentity::new(Arc::new(7_u8));
+        let nested = ScopeIdentity::new(Arc::new(Arc::new(7_u8)));
+        let owned = ScopeIdentity::new(Arc::new(7_u8)).into_owned();
+        assert!(owned.matches(&value));
+        assert!(!owned.matches(&ScopeIdentity::new(7_u8)));
+        assert!(!owned.matches(&nested));
+        assert!(!nested.into_owned().matches(&value));
+        let shared_unit = ScopeIdentity::new(Arc::new(())).into_owned();
+        assert!(!shared_unit.matches(&ScopeIdentity::new(())));
+        assert!(!shared_unit.matches(&ScopeIdentity::unit()));
+        assert!(!ScopeIdentity::unit().into_owned().matches(&ScopeIdentity::new(Arc::new(()))));
     }
 
     #[test]
@@ -2006,30 +2017,26 @@ mod tests {
         let token = registry.mount(
             root,
             node.clone(),
-            ScopeIdentity::shared(Arc::clone(&value)),
-        );
-        assert_eq!(
-            registry.mount(root, node.clone(), ScopeIdentity::new(Collision(1))),
-            token
+            ScopeIdentity::new(Arc::clone(&value)),
         );
         assert_eq!(
             registry.mount(
                 root,
                 node.clone(),
-                ScopeIdentity::shared(Arc::new(Collision(1)))
+                ScopeIdentity::new(Arc::new(Collision(1)))
             ),
             token
         );
         let different = registry.mount(
             root,
             node.clone(),
-            ScopeIdentity::shared(Arc::new(Collision(2))),
+            ScopeIdentity::new(Arc::new(Collision(2))),
         );
         assert_ne!(different, token);
         assert_eq!(registry.leave(token), [token]);
         assert!(
             weak.upgrade().is_some(),
-            "caller still owns the original stamp"
+            "caller still owns the original value"
         );
         drop(value);
         assert!(weak.upgrade().is_none());
@@ -2264,7 +2271,7 @@ mod tests {
         let node = ScopeNodeId::new();
         // Force the same cached hash without relying on a particular hasher.
         let byte = || ScopeIdentity::Value { value_hash: 0, value: 7_u8 };
-        let word = || ScopeIdentity::Shared { value_hash: 0, value: Arc::new(7_u16) };
+        let word = || ScopeIdentity::Value { value_hash: 0, value: Arc::new(7_u16) };
 
         let unit = registry.mount(root, node.clone(), ScopeIdentity::unit());
         let first = registry.mount(root, node.clone(), byte());
@@ -2283,6 +2290,28 @@ mod tests {
         assert_eq!(registry.mount(root, node, byte()), replacement);
         assert_eq!(registry.leave(replacement), [replacement]);
         assert!(registry.active_mounts.is_empty());
+    }
+
+    #[test]
+    fn independent_collision_chains_release_links_after_their_last_collision() {
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let root = scopes.root();
+        let node = ScopeNodeId::new();
+        let mount = |scopes: &mut ScopeRegistry, value| {
+            scopes.mount(root, node.clone(), ScopeIdentity::Value {
+                value_hash: value % 2,
+                value,
+            })
+        };
+        let [a, b, c, d] = [0_u64, 1, 2, 3].map(|value| mount(&mut scopes, value));
+        assert_eq!(scopes.leave(a), [a]);
+        assert_eq!(mount(&mut scopes, 2), c);
+        assert_eq!(mount(&mut scopes, 1), b);
+        assert_eq!(mount(&mut scopes, 3), d);
+        assert_eq!(scopes.leave(d), [d]);
+        assert_eq!(mount(&mut scopes, 1), b);
+        assert_eq!(mount(&mut scopes, 2), c);
+        assert!(scopes.active_mounts.values().all(|site| site.collisions.is_none()));
     }
 
     #[test]
@@ -2640,7 +2669,7 @@ mod tests {
         let middle = registry.mount(parent, nodes[1].clone(), ScopeIdentity::unit());
         let key = Arc::new(7_u8);
         let weak_key = Arc::downgrade(&key);
-        let leaf = registry.mount(middle, nodes[2].clone(), ScopeIdentity::shared(key));
+        let leaf = registry.mount(middle, nodes[2].clone(), ScopeIdentity::new(key));
         let mut foreign_leaf = foreign.root();
         for node in &nodes {
             foreign_leaf = foreign.mount(foreign_leaf, node.clone(), ScopeIdentity::unit());
@@ -2649,6 +2678,11 @@ mod tests {
         let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         registry.put_scope_cache(leaf, Box::new(CacheDrop(Arc::clone(&drops))));
         let original = registry.authority(leaf);
+        for (child, expected_parent) in [(parent, registry.root()), (middle, parent), (leaf, middle)] {
+            let gate = registry.authority(child).input_gate();
+            assert_eq!(gate.target, child);
+            assert_eq!(gate.parent, expected_parent);
+        }
         let cloned = original.clone();
         assert!(registry.accepts(&original));
         assert!(registry.accepts(&cloned));
@@ -2677,7 +2711,7 @@ mod tests {
         let replacement_leaf = registry.mount(
             replacement_middle,
             nodes[2].clone(),
-            ScopeIdentity::shared(Arc::new(7_u8)),
+            ScopeIdentity::new(Arc::new(7_u8)),
         );
         assert_ne!(replacement_leaf, leaf);
         assert!(

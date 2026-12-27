@@ -24,6 +24,8 @@ struct Payload<M> {
     make: M,
     /// Identifies the structural roster whose descendant traversal finished.
     completed: Option<CollectionStamp>,
+    /// Direct leaves that need no refresh while the completed roster is still live.
+    settled_leaves: usize,
     /// Last retirement stamp at which every direct entry in this completed roster was live.
     validated: Option<NonZeroU64>,
     /// Awaits successful descendant traversal before becoming the completed stamp.
@@ -59,6 +61,7 @@ impl<R, A, C: Carriers<R, A>, P: BorrowPath<R>, K, S, M> Collection<R, A, C, P, 
             payload: RefCell::new(Some(Payload {
                 make,
                 completed: None,
+                settled_leaves: 0,
                 validated: None,
                 pending: None,
             })),
@@ -172,12 +175,22 @@ where
         );
     }
 
-    fn finish_reconcile(&self) {
+    fn finish_reconcile(&self, children: &[Box<C::Mount>]) {
         let mut payload = self.payload.borrow_mut();
         let payload = payload
             .as_mut()
             .expect("reconciliation restores collection payload");
         if let Some(stamp) = payload.pending.take() {
+            // A nested declaration can change independently of the outer keys.
+            // Only reuse a whole interval of direct, fully installed leaves.
+            payload.settled_leaves = if children
+                .iter()
+                .all(|child| child.depth() == self.depth + 1 && child.settled())
+            {
+                children.len()
+            } else {
+                0
+            };
             payload.completed = Some(stamp);
         }
     }
@@ -222,11 +235,11 @@ where
                     return;
                 }
                 let retired = scopes.retirement_stamp();
-                if retired.is_some() && payload.validated == retired {
-                    return;
-                }
-                if !retire_descendants.has_inactive_direct_child(scopes) {
+                if (retired.is_some() && payload.validated == retired)
+                    || !retire_descendants.has_inactive_direct_child(scopes)
+                {
                     payload.validated = retired;
+                    retire_descendants.settled_leaves = payload.settled_leaves;
                     return;
                 }
             }
@@ -355,9 +368,15 @@ pub(super) struct Entry<I> {
     pub(super) inner: I,
     /// Keeps the lineage allocation alive and prevents address-reuse identity matches.
     pub(super) stamp: EntryStamp,
+    /// No configuration selector depends on the current value.
+    fixed: bool,
 }
 
 impl<R, A, C: Carriers<R, A>, I: MountDeclaration<R, A, C>> MountDeclaration<R, A, C> for Entry<I> {
+    fn settled(&self) -> bool {
+        self.fixed && self.inner.settled()
+    }
+
     fn installed_scope(&self) -> Option<ScopeToken> {
         self.inner.installed_scope()
     }
@@ -428,12 +447,17 @@ impl<R, A, C: Carriers<R, A>, I: MountDeclaration<R, A, C>> MountDeclaration<R, 
 pub(super) fn bind_entry<R, A, C: Carriers<R, A>, I: MountDeclaration<R, A, C>>(
     inner: I,
     stamp: EntryStamp,
+    fixed: bool,
     parent: ScopeToken,
     depth: usize,
     binding: &Binding<R, A, C>,
 ) -> NestedOwner<Entry<I>> {
     let owner = NestedOwner {
-        inner: Entry { inner, stamp },
+        inner: Entry {
+            inner,
+            stamp,
+            fixed,
+        },
         parent,
         depth,
     };

@@ -545,7 +545,6 @@ where
                         stamp.matches(selected_stamp),
                         "active stack child must retain its insertion lifetime through the mutable projection"
                     );
-                    drop(stamp);
                     let effect = context.with_scope(token, |context| {
                         context.with_dismiss_target(target.clone(), |context| {
                             self.child.reduce(child, action, context)

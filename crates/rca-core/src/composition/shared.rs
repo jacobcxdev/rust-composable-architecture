@@ -333,7 +333,6 @@ where
                     stamp.matches(selected_stamp),
                     "active shared keyed child must retain its insertion lifetime through the split projection"
                 );
-                drop(stamp);
                 let effect = context.with_scope(token, |context| {
                     self.child.reduce(private, shared, child_action, context)
                 });

@@ -29,6 +29,8 @@ pub(crate) struct Descendants<'a, R, A, C: Carriers<R, A>> {
     depth: usize,
     /// Whether collection reconciliation changed this parent's child ordering.
     pub(super) reordered: bool,
+    /// Number of settled leaf entries whose parent just proved their identity and liveness.
+    pub(super) settled_leaves: usize,
 }
 
 impl<R, A, C: Carriers<R, A>> Descendants<'_, R, A, C> {
@@ -38,6 +40,7 @@ impl<R, A, C: Carriers<R, A>> Descendants<'_, R, A, C> {
             remaining: None,
             depth: 0,
             reordered: false,
+            settled_leaves: 0,
         }
     }
 
@@ -175,7 +178,7 @@ pub(in crate::store) fn reconcile_roster<R, A, C: Carriers<R, A>>(
             if scopes.installation_is_live()
                 && let Some(index) = completed
             {
-                next[index].finish_reconcile();
+                next[index].finish_reconcile(&next[index + 1..]);
             }
             continue;
         };
@@ -197,9 +200,10 @@ pub(in crate::store) fn reconcile_roster<R, A, C: Carriers<R, A>>(
         }
         let depth = position.depth;
         let mut descendants = Descendants {
-            remaining: Some(&mut frames.last_mut().expect("current frame").0),
+            remaining: Some(frame),
             depth,
             reordered: false,
+            settled_leaves: 0,
         };
         let mut discovered = Vec::new();
         let previous = owner.installed_scope();
@@ -223,10 +227,14 @@ pub(in crate::store) fn reconcile_roster<R, A, C: Carriers<R, A>>(
                 .insert(parent);
         }
         if discovered.is_empty() && scopes.installation_is_live() {
-            owner.finish_reconcile();
+            owner.finish_reconcile(&[]);
         }
         let index = next.len();
         next.push(owner);
+        let settled_leaves = descendants.settled_leaves;
+        if settled_leaves != 0 {
+            next.extend(frame.by_ref().take(settled_leaves));
+        }
         if !discovered.is_empty() {
             frames.push((discovered.into_iter(), Some(index)));
         }
@@ -295,8 +303,12 @@ impl<R, A, C: Carriers<R, A>, I: MountDeclaration<R, A, C>> MountDeclaration<R, 
         self.inner.installed_scope()
     }
 
-    fn finish_reconcile(&self) {
-        self.inner.finish_reconcile();
+    fn finish_reconcile(&self, children: &[Box<C::Mount>]) {
+        self.inner.finish_reconcile(children);
+    }
+
+    fn settled(&self) -> bool {
+        self.inner.settled()
     }
 
     fn registration_identity(&self) -> Option<usize> {
@@ -402,8 +414,12 @@ where
         self.inner.installed_scope()
     }
 
-    fn finish_reconcile(&self) {
-        self.inner.finish_reconcile();
+    fn finish_reconcile(&self, children: &[Box<C::Mount>]) {
+        self.inner.finish_reconcile(children);
+    }
+
+    fn settled(&self) -> bool {
+        self.observed.get().is_some() && self.observed.get() == self.inner.installed_scope()
     }
 
     fn registration_identity(&self) -> Option<usize> {
@@ -758,6 +774,7 @@ mod tests {
             remaining: Some(&mut remaining),
             depth: 2,
             reordered: false,
+            settled_leaves: 0,
         };
         assert_eq!(descendants.has_inactive_direct_child(scopes), inactive);
         assert_eq!(&*trace.lock(), expected);

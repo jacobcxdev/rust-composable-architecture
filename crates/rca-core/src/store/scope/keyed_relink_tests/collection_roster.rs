@@ -11,6 +11,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Supplies an optional descendant beneath each retained keyed child.
+#[derive(Clone)]
 struct Row {
     detail: Option<usize>,
 }
@@ -323,7 +324,11 @@ fn two_collections_optional_and_unselected_slots_follow_one_actual_parent_projec
                 .1
         );
     }
-    // Unchanged pass must preserve the complete mixed ring.
+    // A value-only edit on a clone retains the same installed leaf.
+    let group = state.as_mut().unwrap();
+    let mut replacement = group.second.clone();
+    replacement.get_mut(&4).unwrap().detail = None;
+    group.second = replacement;
     crate::store::mount::nested::reconcile_roster::<_, (), Shared>(
         &mut mounts,
         true,
@@ -368,7 +373,30 @@ fn two_collections_optional_and_unselected_slots_follow_one_actual_parent_projec
     assert!(!scopes.accepts(&old_authority));
     assert_eq!(ring(&scopes, remounted).len(), 1);
 
+    // The second collection is a settled leaf range. Identical keys in
+    // independently constructed state must still retire the old authority.
+    let authority = scopes.authority(b4);
+    state.as_mut().unwrap().second = [(4, row())].into_iter().collect();
+    crate::store::mount::nested::reconcile_roster::<_, (), Shared>(
+        &mut mounts,
+        true,
+        &state,
+        &mut scopes,
+        &mut ScopeTransitionBatch::default(),
+        &mut nodes,
+        #[cfg(feature = "diagnostics")]
+        None,
+    );
+    assert!(!scopes.accepts(&authority));
+    assert!(scopes.is_current(remounted));
+    assert!(scopes.is_current(optional));
+    let replacement = mounts.last().unwrap().installed_scope().unwrap();
+    assert_ne!(replacement, b4);
+    assert!(scopes.is_current(replacement));
     let siblings = ring(&scopes, parent);
+    assert_eq!(siblings.len(), 8);
+    assert_eq!(siblings.last(), Some(&replacement));
+
     let mut expected = Vec::new();
     for sibling in siblings {
         expected.extend(ring(&scopes, sibling));

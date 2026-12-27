@@ -1066,7 +1066,12 @@ pub(crate) trait MountDeclaration<R, A, C: Carriers<R, A> = Shared> {
     }
 
     /// Completes reconciliation after discovered descendants have been visited.
-    fn finish_reconcile(&self) {}
+    fn finish_reconcile(&self, _: &[Box<C::Mount>]) {}
+
+    /// Whether a keyed parent can rely on this installation without rerunning a recipe.
+    fn settled(&self) -> bool {
+        self.installed_scope().is_some()
+    }
 
     /// Identifies a reaction registration within the owned transaction roster.
     fn registration_identity(&self) -> Option<usize> {
