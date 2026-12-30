@@ -185,6 +185,7 @@ fn sparse_leaf_hooks_follow_the_current_order_and_only_pair_surviving_entries() 
             ("root", 0, Some(35), 40)
         ]
     );
+    driver.finish(store.shutdown()).unwrap();
 }
 
 #[test]
