@@ -263,7 +263,9 @@ impl<T> Channel<T> {
         impl Drop for NotifySenders<'_> {
             fn drop(&mut self) {
                 if let Some(event) = self.0 {
-                    event.notify(usize::MAX);
+                    super::command::notify_on_shutdown(std::thread::panicking(), || {
+                        event.notify(usize::MAX);
+                    });
                 }
             }
         }

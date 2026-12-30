@@ -4,6 +4,8 @@
 
 #[path = "store_actor/caller.rs"]
 mod caller;
+#[path = "store_actor/shutdown_wake.rs"]
+mod shutdown_wake;
 mod support;
 
 /// Reuses bounded capture and exact child selection; no actor-specific process runner.

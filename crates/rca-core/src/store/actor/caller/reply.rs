@@ -75,7 +75,11 @@ impl<T> Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        self.finish(Err(()));
+        if self.0.is_some() {
+            crate::store::command::notify_on_shutdown(std::thread::panicking(), || {
+                self.finish(Err(()));
+            });
+        }
     }
 }
 
