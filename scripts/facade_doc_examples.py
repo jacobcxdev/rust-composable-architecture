@@ -70,7 +70,8 @@ def runtime_example(body):
             raise ValueError("only a completely hidden, trailing fixture main can be replaced")
     else:
         example = body
-    for name, result in (("route_actions", ""), ("take_product", ".unwrap()"), ("count_once", ".unwrap()")):
+    for name, result in (("route_actions", ""), ("take_product", ".unwrap()"),
+                         ("count_once", ".unwrap()"), ("count_on_caller", ".unwrap()")):
         if f"async fn {name}(runtime: Runtime)" in example:
             if private_host and f"{name}(host.runtime())" not in main:
                 raise ValueError("private host does not run the documented function")

@@ -380,26 +380,30 @@ where
     ///
     /// ```
     /// # use rca_core as rca;
-    /// use rca::{Effect, Reduce, Store};
+    /// use rca::{Effect, Reduce, Runtime, Store};
     ///
+    /// async fn count_on_caller(runtime: Runtime) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let counter = Reduce::new(|count: &mut u64, by: &u64, _| {
+    ///         *count += by;
+    ///         Effect::none()
+    ///     });
+    ///     let store = Store::builder(0, counter, runtime).build_for_caller()?;
+    ///     store.send(2).await?.finish().await;
+    ///     assert_eq!(store.read(|count| *count).await?, 2);
+    ///     store.handle().shutdown().await?;
+    ///     Ok(())
+    /// }
     /// # fn main() {
-    /// # mod support {
-    /// #     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
-    /// # }
-    /// # let host = support::ManualRuntime::new();
-    /// # let runtime = host.runtime();
-    /// let counter = Reduce::new(|count: &mut u64, by: &u64, _| {
-    ///     *count += by;
-    ///     Effect::none()
-    /// });
-    /// let store = Store::builder(0, counter, runtime).build_for_caller().unwrap();
-    /// # host.start_all();
-    /// # futures_executor::block_on(async {
-    /// store.send(2).await.unwrap().finish().await;
-    /// assert_eq!(store.read(|count| *count).await.unwrap(), 2);
-    /// store.handle().shutdown().await.unwrap();
-    /// # });
-    /// # for result in host.join_all() { result.unwrap(); }
+    /// #     mod support {
+    /// #         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
+    /// #     }
+    /// #     let host = support::ManualRuntime::new();
+    /// #     let mut work = std::pin::pin!(count_on_caller(host.runtime()));
+    /// #     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    /// #     assert!(std::future::Future::poll(work.as_mut(), &mut cx).is_pending());
+    /// #     host.start_all();
+    /// #     futures_executor::block_on(work).unwrap();
+    /// #     for result in host.join_all() { result.unwrap(); }
     /// # }
     /// ```
     ///
