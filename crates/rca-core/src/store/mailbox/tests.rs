@@ -565,9 +565,7 @@ fn failed_reentrant_wake_cannot_hide_the_next_free_slot() {
     struct FailOnce(Arc<AtomicUsize>);
     impl Wake for FailOnce {
         fn wake(self: WakerArc<Self>) {
-            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                panic!("wake failed");
-            }
+            assert!(self.0.fetch_add(1, Ordering::SeqCst) != 0, "wake failed");
         }
     }
 
