@@ -5,6 +5,7 @@
 
 use futures_channel::oneshot;
 
+use super::command::Reply;
 use super::scope::SelectedChild;
 
 /// Runs one admitted query without exposing its result type to the actor.
@@ -53,7 +54,7 @@ struct TypedRead<F, Output> {
     /// Consumed only by execution. Command disposal drops its captures uncalled.
     query: F,
     /// Transfers one result, or closes without a result on command disposal.
-    reply: oneshot::Sender<Output>,
+    reply: Reply<Output>,
 }
 
 impl<State, F, Output> ReadCommand<State> for TypedRead<F, Output>
@@ -98,7 +99,13 @@ where
 /// Pairs query ownership with one result slot before carrier-specific erasure.
 fn prepare_read<F, Output>(query: F) -> (TypedRead<F, Output>, oneshot::Receiver<Output>) {
     let (reply, receive) = oneshot::channel();
-    (TypedRead { query, reply }, receive)
+    (
+        TypedRead {
+            query,
+            reply: Reply::new(reply),
+        },
+        receive,
+    )
 }
 
 #[cfg(test)]

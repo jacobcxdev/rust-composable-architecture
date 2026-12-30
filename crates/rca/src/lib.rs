@@ -10,6 +10,9 @@
 //! Every reducer implements [`Feature`] automatically. Both forms support mounted children.
 //! A direct `Feature` implementation can also declare typed [`Task`] values.
 //! The caller supplies the runtime. RCA installs no executor or UI framework.
+//! Start with [`Store::new`]. For frequent short actions and reads, compare it
+//! with [`StoreBuilder::build_for_caller`]. A [`CallerStore`] can run callbacks
+//! on a caller or effect task and still needs a running host.
 //!
 //! Start with the [task guides][guides] or run the counter in the
 //! [example applications][examples]. If you use a local checkout, open
@@ -121,9 +124,9 @@ pub use rca_core::diagnostics;
 #[doc(inline)]
 pub use rca_core::{
     ActionEmbedding, ActionPath, ActionReceipt, ActionReceiptFuture, ActionTask,
-    AggregateActionPath, AggregateCase, AggregateStatePath, ApplicationIds, CaseStatePath,
-    CivilData, Clock, ClockCapabilities, ClockDriver, ClockTimer, CloneActionPath, Combine,
-    ComposedActionEmbedding, ComposedActionPath, ComputedPath, DEFAULT_MAILBOX_CAPACITY,
+    AggregateActionPath, AggregateCase, AggregateStatePath, ApplicationIds, CallerStore,
+    CaseStatePath, CivilData, Clock, ClockCapabilities, ClockDriver, ClockTimer, CloneActionPath,
+    Combine, ComposedActionEmbedding, ComposedActionPath, ComputedPath, DEFAULT_MAILBOX_CAPACITY,
     DependencyDefaultPolicy, DependencyDefaults, DependencyKey, DependencyMockMismatch,
     DependencyPreparationError, DependencyReducer, DependencyRegistrationError, DependencyValues,
     Dismiss, DuplicateId, Effect, EffectError, EffectSendError, EffectSender, ExternalObservation,
@@ -150,6 +153,8 @@ pub use rca_core::{
 #[cfg(feature = "macros")]
 extern crate self as rca;
 
+#[doc(inline)]
+pub use rca_core::CancellationKey;
 #[doc(inline)]
 pub use rca_core::Snapshot;
 #[doc(inline)]

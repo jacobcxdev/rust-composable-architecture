@@ -33,7 +33,8 @@ rca-test = { path = "../../crates/rca-test", optional = true }
 rca-tokio = { path = "../../crates/rca-tokio" }
 futures-executor = "=0.3.34"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
-tokio = { version = "=1.53.3", features = ["rt", "time"] }
+# Each product pins its own Tokio in Cargo.lock, shared with rca-tokio.
+tokio = { version = "1", features = ["rt", "time"] }
 dhat = { version = "=0.3.3", optional = true }
 serde_json = { version = "=1.0.157", optional = true }
 

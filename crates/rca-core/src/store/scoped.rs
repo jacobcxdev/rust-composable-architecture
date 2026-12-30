@@ -37,8 +37,8 @@ use super::observation::{
 };
 use super::read::new_checked_read;
 use super::scope::{
-    HandleRegistrationCommand, HandleScope, HandleSelector, HandleSignal, IdentifiedHandleSelector,
-    ScopeIdentity, TypedHandleSelector,
+    EntryHandleSelector, HandleRegistrationCommand, HandleScope, HandleSelector, HandleSignal,
+    IdentifiedHandleSelector, ScopeIdentity, TypedHandleSelector,
 };
 use super::{RegistrationGuard, Store};
 
@@ -154,7 +154,9 @@ trait ScopedDriver<State, Action>: Send + Sync {
 ///
 /// Child reads and observation selectors run on the root actor.
 /// If one panics, the root actor unwinds and closes the Store for every scope.
-/// The panic propagates on the actor task. A request awaiting its reply can instead receive [`ScopedStoreEnded`].
+/// The panic propagates on the task running the turn. With a [`crate::CallerStore`],
+/// a later selection can run on a caller or effect task.
+/// A request awaiting its reply can instead receive [`ScopedStoreEnded`].
 pub struct ScopedStore<State, Action> {
     /// Shares the captured route without requiring child values to be `Sync`.
     driver: Arc<dyn ScopedDriver<State, Action>>,
@@ -689,10 +691,8 @@ where
 {
     let get = state_path.into_get();
     let projection_id = id.clone();
-    let projection = Box::new(TypedHandleSelector::new(move |state: &ParentState| {
-        get(state)
-            .get_with_stamp(&projection_id)
-            .map(|(child, stamp)| (ScopeIdentity::new(stamp.to_owned()), child))
+    let projection = Box::new(EntryHandleSelector::new(move |state: &ParentState| {
+        get(state).get_with_stamp(&projection_id)
     }));
     let embed = action_path.into_embedder();
     let action_id = id;
@@ -729,10 +729,8 @@ where
 {
     let get = state_path.into_get();
     let projection_id = id.clone();
-    let projection = Box::new(TypedHandleSelector::new(move |state: &ParentState| {
-        get(state)
-            .get_with_stamp(&projection_id)
-            .map(|(child, stamp)| (ScopeIdentity::new(stamp.to_owned()), child))
+    let projection = Box::new(EntryHandleSelector::new(move |state: &ParentState| {
+        get(state).get_with_stamp(&projection_id)
     }));
     let embed = action_path.into_embedder();
     let embed = Arc::new(ScopedActionEmbed::<ChildAction, _>::new(move |action| {

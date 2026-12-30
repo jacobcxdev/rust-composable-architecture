@@ -2,6 +2,10 @@
 //!
 //! Panic children mark success only after their lifecycle assertions have passed.
 
+#[path = "store_actor/caller.rs"]
+mod caller;
+#[path = "store_actor/shutdown_wake.rs"]
+mod shutdown_wake;
 mod support;
 
 /// Reuses bounded capture and exact child selection; no actor-specific process runner.
@@ -52,6 +56,33 @@ impl std::task::Wake for WakeFlag {
 /// Gives admission and shutdown scenarios a visible, effect-free state change.
 struct ByteCounter;
 
+/// Replacing the waiting sender's waker lets the actor free the slot
+/// after the listener was checked but before the next admission attempt.
+struct AdvanceOnDrop {
+    /// The manual driver keeps exclusive access to this task during the poll.
+    actor: Arc<std::sync::Mutex<rca_core::RuntimeFuture>>,
+    /// Records whether the next admission woke the waiting actor.
+    waker: std::task::Waker,
+}
+
+impl std::task::Wake for AdvanceOnDrop {
+    fn wake(self: Arc<Self>) {
+        panic!("the sender woke before its waker was replaced");
+    }
+}
+
+impl Drop for AdvanceOnDrop {
+    fn drop(&mut self) {
+        let mut actor = self.actor.lock().unwrap();
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(&self.waker))
+                .is_pending()
+        );
+    }
+}
+
 // Catches listener retirement unwinding after admission but before the actor wake.
 #[test]
 fn admitted_send_wakes_actor_before_panicking_waiter_cleanup() {
@@ -80,7 +111,7 @@ fn admitted_send_wakes_actor_before_panicking_waiter_cleanup() {
         .mailbox_capacity(1)
         .build()
         .expect("valid bounded store");
-    let mut actor = runtime.take_only_queued_task();
+    let actor = Arc::new(std::sync::Mutex::new(runtime.take_only_queued_task()));
     let first = store.try_send(1).expect("initial command fits");
     let mut second = Box::pin(store.send(2));
     let mut third = Box::pin(store.send(4));
@@ -89,25 +120,31 @@ fn admitted_send_wakes_actor_before_panicking_waiter_cleanup() {
     let panic_count = Arc::new(AtomicUsize::new(0));
     let neighbour_waker = Waker::from(Arc::new(PanicWake(Arc::clone(&panic_count))));
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(second.as_mut().poll(&mut cx).is_pending());
+    let changed = Waker::from(Arc::new(AdvanceOnDrop {
+        actor: Arc::clone(&actor),
+        waker: actor_waker.clone(),
+    }));
+    assert!(
+        second
+            .as_mut()
+            .poll(&mut Context::from_waker(&changed))
+            .is_pending()
+    );
+    drop(changed);
     assert!(
         third
             .as_mut()
             .poll(&mut Context::from_waker(&neighbour_waker))
             .is_pending()
     );
-    assert!(
-        actor
-            .as_mut()
-            .poll(&mut Context::from_waker(&actor_waker))
-            .is_pending()
-    );
-    assert_eq!(committed.load(Ordering::SeqCst), 1);
+    assert_eq!(committed.load(Ordering::SeqCst), 0);
     assert_eq!(panic_count.load(Ordering::SeqCst), 0);
     actor_wake.0.store(false, Ordering::Release);
 
     let panic = catch_unwind(AssertUnwindSafe(|| second.as_mut().poll(&mut cx)))
         .expect_err("retiring the notified listener wakes its panicking neighbour");
+    let mut actor = Arc::try_unwrap(actor).ok().unwrap().into_inner().unwrap();
+    assert_eq!(committed.load(Ordering::SeqCst), 1);
     assert_eq!(
         panic.downcast_ref::<&str>(),
         Some(&"neighbouring sender wake panic")

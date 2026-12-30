@@ -310,7 +310,11 @@ pub(crate) fn retiring_delayed_suffixes_prunes_waits_with_constant_allocation_bu
         }
         assert!(launches.into_iter().next().is_none());
         assert_eq!(host.sequences.len(), width);
-        assert_eq!(host.sequence_waits.len(), width);
+        assert!(
+            host.sequences
+                .values()
+                .all(|sequence| sequence.wait.is_some())
+        );
         assert_eq!(host.timers.len(), width);
         if let Some(lineage) = &lineage {
             lineage.finish_registration();
@@ -339,7 +343,6 @@ pub(crate) fn retiring_delayed_suffixes_prunes_waits_with_constant_allocation_bu
         );
 
         assert!(host.collect().into_iter().next().is_none());
-        assert!(host.sequence_waits.is_empty());
         assert!(host.sequences.is_empty());
         assert!(host.task_groups.is_empty());
         assert!(lineage.as_ref().is_none_or(|lineage| lineage.is_finished()));

@@ -175,11 +175,12 @@ impl ActionTask {
         }
     }
 
-    /// Waits for all causal work to finish.
+    /// Waits for the work RCA tracks for this action and its descendants.
     ///
     /// This includes work that ends because of cancellation. It does not mean
-    /// that every effect completed successfully. Dropping this wait does not
-    /// cancel work. Use [`Self::finish_cancelling_on_drop`] for that policy.
+    /// that every effect succeeded or that a host finished cleanup after shutdown.
+    /// Dropping this wait does not cancel work. Use [`Self::finish_cancelling_on_drop`]
+    /// for that policy.
     pub async fn finish(&self) {
         if let ActionTaskInner::Live(lineage) = &self.inner {
             lineage.finish().await;

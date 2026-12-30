@@ -593,7 +593,7 @@ where
                 crate::store::mounted::path::KeyedPath::new(read, write, key),
             );
             let identity_path = path.clone();
-            let identity_stamp = stamp.clone();
+            let fixed = configuration.is_none();
             let mut feature = Some(feature);
             let descriptor = Descriptor {
                 path,
@@ -607,7 +607,9 @@ where
                         return None;
                     }
                     Some(MountIdentity {
-                        key: identity_stamp.clone(),
+                        // The collection retains this declaration only for the
+                        // same insertion. Each new entry gets its own scope node.
+                        key: (),
                         replacement: 0,
                         configuration,
                     })
@@ -623,12 +625,12 @@ where
             Some(if let Some(recipe) = recipe {
                 let (inner, _) = attach_recipe(descriptor, recipe, depth);
                 Box::new(super::super::collection::bind_entry(
-                    inner, stamp, parent, depth, binding,
+                    inner, stamp, fixed, parent, depth, binding,
                 ))
             } else {
                 let (inner, _) = attach_descriptor(descriptor);
                 Box::new(super::super::collection::bind_entry(
-                    inner, stamp, parent, depth, binding,
+                    inner, stamp, fixed, parent, depth, binding,
                 ))
             })
         },

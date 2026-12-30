@@ -7,6 +7,9 @@ For owner-thread tests, import `rca_test::local::TestStore` from `rca-test` with
 Exercise the same reducer or feature as the application. Supply a controlled client with `TestStore::builder(...).with_dependency::<Key>(client)`.
 For a client that waits for the test to supply a response, add `rca-test` as a dev-dependency. It exports `controlled_future` for one response and `controlled_stream` for several.
 For deadlines, use the test clock. Use `with_clock_dependency` for a client that needs the same clock.
+For a 300 ms delay, call `store.advance(Duration::from_millis(299)).await?` first.
+Check `assert!(store.pending_boundary().is_none());` before advancing the final millisecond and receiving the action.
+This checks for an early transaction, not whether the client started. Check the client separately if that matters.
 
 1. Send the external input. Use `send_with` to describe the expected state change.
 2. Release the pending client result or advance virtual time. A sleep does not establish that work started.
@@ -32,6 +35,16 @@ store.finish().await?;
 ```
 
 The complete example, including the reducer, is in `crates/rca-test/tests/test_store.rs` in the matching revision.
+
+## Test the scheduling decision
+
+Use `TestStore` for the feature's behaviour. To check where work runs, exercise the real Store with a controlled runtime.
+For `CallerStore`, drive the host until idle. Then try a send or a read.
+Repeat with an earlier write admitted through `handle().try_send(...)`. The next read must see that write.
+Keep driving the runtime. Do not depend on a direct turn. A gate that can suspend a transaction keeps turns on the actor task.
+See `crates/rca-core/tests/store_actor/caller.rs` in the matching revision.
+
+## Reject stale replies
 
 To test an old reply already in the mailbox, use a real `Store` with a `DeterministicRuntime`:
 

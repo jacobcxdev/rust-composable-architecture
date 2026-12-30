@@ -109,10 +109,7 @@ where
         State: LifecycleStatePath<ParentState, ChildState>,
     {
         let before = self.state.get(state).is_some();
-        let token = before.then(|| {
-            let node = ReduceContext::node(&mut self.slot);
-            context.mount(node, ScopeIdentity::unit())
-        });
+        let token = before.then(|| context.mount_unit(&mut self.slot));
 
         let child_effect = self.reduce_child(state, action, token, context, combinator, |_| {});
         let parent_effect = parent.reduce(state, action, context);
@@ -1113,8 +1110,7 @@ fn reconcile_presence(
     match (token, after) {
         (Some(token), false) => context.leave(token),
         (None, true) => {
-            let node = ReduceContext::node(slot);
-            let _ = context.mount(node, ScopeIdentity::unit());
+            let _ = context.mount_unit(slot);
         }
         (Some(_), true) | (None, false) => {}
     }

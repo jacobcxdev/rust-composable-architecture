@@ -42,6 +42,47 @@ fn child(
     .unwrap()
 }
 
+/// Retiring a projection can drop the only owner of another projection.
+/// Neither capture should need a new message to leave the Store.
+#[test]
+fn dropping_a_selector_can_retire_another_handle() {
+    let runtime = support::ManualRuntime::new();
+    let store = Store::new(
+        17_u64,
+        Reduce::new(|_: &mut u64, (): &(), _| Effect::none()),
+        runtime.runtime(),
+    );
+    let mut actor = runtime.take_only_queued_task();
+    let path = || StatePath::new(|id: &u64| id, |id: &mut u64| id);
+    let action = || ActionPath::new(|a: &()| Some(a), |a| a);
+
+    let capture = Arc::new(());
+    let retained = Arc::downgrade(&capture);
+    let first = drive(
+        &mut actor,
+        store.scope_identified(path(), action(), move |id: &u64| {
+            std::hint::black_box(&capture);
+            id
+        }),
+    )
+    .unwrap();
+    let second = drive(
+        &mut actor,
+        store.scope_identified(path(), action(), move |id: &u64| {
+            std::hint::black_box(&first);
+            id
+        }),
+    )
+    .unwrap();
+
+    assert!(retained.upgrade().is_some());
+    drop(second);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    assert!(retained.upgrade().is_none());
+    assert!(!store.is_closed());
+}
+
 // Ordered IDs ignore child values but cannot outlive the captured child.
 #[test]
 fn scoped_ordered_ids_publish_reorders_and_close_on_removal() {

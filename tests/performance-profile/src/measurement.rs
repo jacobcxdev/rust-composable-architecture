@@ -233,7 +233,7 @@ pub(crate) enum ExecutorCache {
 impl ExecutorCache {
     fn name(self) -> &'static str {
         match self {
-            Self::Native => "tokio-1.53.3::runtime::park::CURRENT_PARKER",
+            Self::Native => "tokio::runtime::park::CURRENT_PARKER",
             Self::Deterministic => "futures-executor-0.3.34::CURRENT_THREAD_NOTIFY",
         }
     }
@@ -282,18 +282,25 @@ impl ExecutorCache {
                     .iter()
                     .all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
         }
-        let (initializer, owner) = match self {
+        // The two compiler layouts name the same typed Arc constructor.
+        let (initializer, owners) = match self {
             Self::Native => (
                 "tokio::runtime::park::CURRENT_PARKER::__rust_std_internal_init_fn",
-                "<alloc::sync::Arc<tokio::runtime::park::Inner>>::new",
+                [
+                    "<alloc::sync::Arc<tokio::runtime::park::Inner>>::new",
+                    "<alloc::rcs::arc::Arc<tokio::runtime::park::Inner>>::new",
+                ],
             ),
             Self::Deterministic => (
                 "futures_executor::local_pool::CURRENT_THREAD_NOTIFY::__rust_std_internal_init_fn",
-                "<alloc::sync::Arc<futures_executor::local_pool::ThreadNotify>>::new",
+                [
+                    "<alloc::sync::Arc<futures_executor::local_pool::ThreadNotify>>::new",
+                    "<alloc::rcs::arc::Arc<futures_executor::local_pool::ThreadNotify>>::new",
+                ],
             ),
         };
         let has = |name| frames.iter().any(|frame| has_symbol(frame, name));
-        if has(initializer) && has(owner) {
+        if has(initializer) && owners.into_iter().any(has) {
             return true;
         }
         // Optimised MSVC stacks inline ParkThread::new and Arc::new into this
@@ -773,11 +780,25 @@ pub(crate) mod tests {
                 ],
             ),
         ] {
-            let profile = live_profile(&frames, 1, cache.bytes());
-            assert_eq!(
-                verify_live_stacks(&profile, Some(cache), 1, cache.bytes()),
-                Ok(())
-            );
+            for owner in [
+                frames[1].to_owned(),
+                frames[1].replace("alloc::sync::", "alloc::rcs::arc::"),
+            ] {
+                let profile = live_profile(&[frames[0], &owner], 1, cache.bytes());
+                assert_eq!(
+                    verify_live_stacks(&profile, Some(cache), 1, cache.bytes()),
+                    Ok(())
+                );
+                for wrong in [
+                    owner.replace("Arc<", "Arc<other::"),
+                    owner.replace("::new ", "::new_uninit "),
+                ] {
+                    let rejected = live_profile(&[frames[0], &wrong], 1, cache.bytes());
+                    assert!(verify_live_stacks(&rejected, Some(cache), 1, cache.bytes()).is_err());
+                }
+                let incomplete = live_profile(&[&owner], 1, cache.bytes());
+                assert!(verify_live_stacks(&incomplete, Some(cache), 1, cache.bytes()).is_err());
+            }
         }
     }
 

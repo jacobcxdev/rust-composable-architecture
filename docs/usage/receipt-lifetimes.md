@@ -7,12 +7,16 @@ If Stores and actions are new to you, start with the [basic model](authoring.md#
 
 ## From admission to completion
 
-1. **Admission:** the Store accepts the action into its input queue. The queue has limited space.
+1. **Admission:** an ordinary Store accepts the action into its input queue. The queue has limited space.
 2. **Commit:** the Store processes the action, registers its follow-up work, and publishes the selected state values.
 3. **Tracked completion:** the work RCA tracks for the action ends. This includes its effects and tasks, and the work they start through RCA. Together these form the action's **lineage**.
 
+An idle [`CallerStore`](runtime.md#let-a-caller-run-a-short-turn) can process a send without using the queue.
+Its `send` still waits for commit and returns an `ActionTask`. It does not promise an immediate reply.
+
 RCA also calls the third step **causal completion**. Failure and cancellation both end work.
-Completion alone does not say that the work succeeded. To know whether a write succeeded, use the [document's save receipt](persistence.md#save-and-close-a-document).
+Completion alone does not say that the work succeeded or that the host finished cleanup.
+To know whether a write succeeded, use the [document's save receipt](persistence.md#save-and-close-a-document).
 
 | If you need to know… | Use | On success |
 | --- | --- | --- |
@@ -84,10 +88,11 @@ Named operations have separate wait guards. They do not detect arbitrary cycles 
 The Store periodically yields so the runtime has an opportunity to run another task.
 This is not a deadline. The Store cannot interrupt a reducer or a future that blocks the runtime.
 
-Without active timers, the Store counts consecutive commands that are ready to run.
+Without active timers, an ordinary Store counts consecutive commands that are ready to run.
 An empty queue or a turn spent on control requests does not by itself reset the count.
 Only a wait for control work that returns `Pending` resets this count.
 Commands with active timers and timers that are due use separate bounded batches.
+With a [`CallerStore`](runtime.md#let-a-caller-run-a-short-turn), the runtime can offer a fresh set of direct turns when the actor becomes idle.
 
 The [scheduling tests](../../crates/rca-test/tests/actor_cooperative_budget.rs) show that another ready task can run before the Store exhausts its backlog.
 The [receipt-cycle tests](../../crates/rca-core/tests/receipt_cycles.rs) exercise the same behaviour without the test assertion gate.

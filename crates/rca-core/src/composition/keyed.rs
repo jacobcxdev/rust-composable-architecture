@@ -20,14 +20,18 @@ use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
 
 use super::missing_child::{MissingChildPolicy, missing_child};
 
-use crate::effect::Program;
+use crate::effect::{Program, leaves};
 use crate::store::scope::{ScopeIdentity, ScopeNodeId, ScopeSlot, ScopeToken};
 use crate::{Effect, KeyedActionPath, KeyedStatePath, ReduceContext, Reducer};
 
 mod codec;
+mod deferred;
+#[cfg(test)]
+ordinary_test_items! { mod retirement_tests; }
 mod operations;
 #[doc(inline)]
 pub use codec::KeyedDecodeError;
+use deferred::{DeferredEntries, Route, Tracking};
 #[doc(inline)]
 pub use operations::{
     KeyedMergeDecision, KeyedMutationError, KeyedPositionError, KeyedReserveError,
@@ -61,7 +65,7 @@ impl Lineage {
 }
 
 /// Retains the collection identity used by a completed reconciliation.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CollectionStamp {
     /// Keeps an allocated lineage alive; never-used empty collections need none.
     lineage: Option<Arc<Lineage>>,
@@ -79,6 +83,15 @@ pub(crate) struct BorrowedCollectionStamp<'a> {
 }
 
 impl BorrowedCollectionStamp<'_> {
+    /// Identifies the structure across one reducer call. The Store snapshot
+    /// pins the old lineage until reconciliation. Never dereference this address.
+    fn identity(self) -> (*const Lineage, u64) {
+        (
+            self.lineage.map_or(std::ptr::null(), Arc::as_ptr),
+            self.revision,
+        )
+    }
+
     /// Retains the lineage when publishing a completed reconciliation cache.
     pub(crate) fn to_owned(self) -> CollectionStamp {
         CollectionStamp {
@@ -100,10 +113,59 @@ impl CollectionStamp {
     }
 }
 
+/// Records the last structural change without retaining a history or an owned key.
+/// Clones share a revision counter, so consecutive numbers do not prove descent.
+#[derive(Clone, Copy)]
+struct Structure {
+    /// Identifies membership and order for observers.
+    revision: u64,
+    /// Allows a matching runtime snapshot to skip unchanged children.
+    edit: Edit,
+}
+
+/// Describes the transition from one exact revision within this lineage.
+#[derive(Clone, Copy)]
+enum Edit {
+    /// Initial state, bulk change, or an operation without a shortcut.
+    Scan,
+    /// One new insertion at the end.
+    Append(u64),
+    /// An append directly after a removal, possibly under a different ID.
+    AppendAfterRemoval {
+        /// The caller may already have observed the removal.
+        from: u64,
+        /// Otherwise its snapshot must match the structure before removal.
+        before_removal: u64,
+        /// Identifies the exact child that left, independent of its old position.
+        insertion: u64,
+    },
+    /// Same children in a different order.
+    Reorder(u64),
+    /// One removed insertion. Snapshot order may differ after a move.
+    Remove {
+        /// Structural revision immediately before the removal.
+        from: u64,
+        /// Former public position, used only as a hint.
+        index: usize,
+        /// Exact lifetime to retire, even if another entry now has the same ID.
+        insertion: u64,
+    },
+}
+
+impl Structure {
+    /// Requires a complete check on the next structural miss.
+    const fn scan(revision: u64) -> Self {
+        Self {
+            revision,
+            edit: Edit::Scan,
+        }
+    }
+}
+
 /// Publishes partial removal even when a predicate or removed payload panics.
 struct StructuralRevisionGuard<'a> {
     /// Receives the revision after the retain operation starts removing entries.
-    target: &'a mut u64,
+    target: &'a mut Structure,
     /// Reserves a unique revision before any mutation can begin.
     candidate: u64,
     /// Records actual removals, so no-op retention preserves the previous stamp.
@@ -113,7 +175,7 @@ struct StructuralRevisionGuard<'a> {
 impl Drop for StructuralRevisionGuard<'_> {
     fn drop(&mut self) {
         if self.changed {
-            *self.target = self.candidate;
+            *self.target = Structure::scan(self.candidate);
         }
     }
 }
@@ -301,7 +363,7 @@ pub struct KeyedState<Id, State> {
     /// Is allocated on first insertion and retained after clearing for clone uniqueness.
     lineage: Option<Arc<Lineage>>,
     /// Invalidates reconciliation after membership or order changes.
-    structural_revision: u64,
+    structure: Structure,
     /// Preserves public order while keeping each insertion's private revision.
     entries: IndexMap<Id, Entry<State>>,
 }
@@ -318,7 +380,7 @@ impl<Id, State> KeyedState<Id, State> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             lineage: None,
-            structural_revision: 0,
+            structure: Structure::scan(0),
             entries: IndexMap::with_capacity(capacity),
         }
     }
@@ -359,9 +421,19 @@ impl<Id, State> KeyedState<Id, State> {
         if from == to {
             return;
         }
-        let revision = self.lineage().allocate_revision();
+        self.record_reorder(self.structure.revision);
         self.entries.move_index(from, to);
-        self.structural_revision = revision;
+    }
+
+    /// Changes observation order without retiring any insertion. A snapshot
+    /// can skip reconciliation only if it saw the exact previous revision.
+    /// Keep the original revision across swaps in one operation, including
+    /// when a user callback later fails and leaves a partial permutation.
+    fn record_reorder(&mut self, from: u64) {
+        self.structure = Structure {
+            revision: self.lineage().allocate_revision(),
+            edit: Edit::Reorder(from),
+        };
     }
 
     /// Retains states selected by `keep` in their existing order.
@@ -378,7 +450,7 @@ impl<Id, State> KeyedState<Id, State> {
         }
         let candidate = self.lineage().allocate_revision();
         let mut guard = StructuralRevisionGuard {
-            target: &mut self.structural_revision,
+            target: &mut self.structure,
             candidate,
             changed: false,
         };
@@ -403,7 +475,7 @@ impl<Id, State> KeyedState<Id, State> {
         if self.entries.is_empty() {
             return;
         }
-        self.structural_revision = self.lineage().allocate_revision();
+        self.structure = Structure::scan(self.lineage().allocate_revision());
         self.entries.clear();
     }
 
@@ -487,7 +559,7 @@ impl<Id, State> KeyedState<Id, State> {
     pub(crate) fn structural_stamp(&self) -> BorrowedCollectionStamp<'_> {
         BorrowedCollectionStamp {
             lineage: self.lineage.as_ref(),
-            revision: self.structural_revision,
+            revision: self.structure.revision,
         }
     }
 
@@ -553,7 +625,18 @@ where
                 let lineage = self.lineage.get_or_insert_with(|| Arc::new(Lineage::new()));
                 let revision = lineage.allocate_revision();
                 entry.insert_hashed_nocheck(hash, id, Entry { revision, state });
-                self.structural_revision = revision;
+                let previous = self.structure.revision;
+                let edit = match self.structure.edit {
+                    Edit::Remove {
+                        from, insertion, ..
+                    } => Edit::AppendAfterRemoval {
+                        from: previous,
+                        before_removal: from,
+                        insertion,
+                    },
+                    _ => Edit::Append(previous),
+                };
+                self.structure = Structure { revision, edit };
                 Ok(())
             }
         }
@@ -572,7 +655,14 @@ where
             .entries
             .shift_remove_index(index)
             .expect("resolved KeyedState index exists");
-        self.structural_revision = revision;
+        self.structure = Structure {
+            revision,
+            edit: Edit::Remove {
+                from: self.structure.revision,
+                index,
+                insertion: entry.revision,
+            },
+        };
         drop(removed_id);
         Some(entry.state)
     }
@@ -590,7 +680,14 @@ where
             .entries
             .swap_remove_index(index)
             .expect("resolved KeyedState index exists");
-        self.structural_revision = revision;
+        self.structure = Structure {
+            revision,
+            edit: Edit::Remove {
+                from: self.structure.revision,
+                index,
+                insertion: entry.revision,
+            },
+        };
         drop(removed_id);
         Some(entry.state)
     }
@@ -647,7 +744,7 @@ where
     fn clone(&self) -> Self {
         Self {
             lineage: self.lineage.clone(),
-            structural_revision: self.structural_revision,
+            structure: self.structure,
             entries: self.entries.clone(),
         }
     }
@@ -913,6 +1010,19 @@ pub(crate) struct BorrowedEntryStamp<'a> {
 }
 
 impl BorrowedEntryStamp<'_> {
+    /// Checks both the revision and the retained owner, even across equal collections.
+    pub(crate) fn identifies(
+        self,
+        revision: u64,
+        owner: &Arc<dyn core::any::Any + Send + Sync>,
+    ) -> bool {
+        self.revision == revision
+            && owner
+                .as_ref()
+                .downcast_ref::<Lineage>()
+                .is_some_and(|other| core::ptr::eq(other, self.lineage.as_ref()))
+    }
+
     /// Retains an insertion identity when a handle or cache must outlive the borrow.
     pub(crate) fn to_owned(self) -> EntryStamp {
         EntryStamp {
@@ -938,6 +1048,16 @@ impl Hash for BorrowedEntryStamp<'_> {
 }
 
 impl EntryStamp {
+    /// Supplies the registry index within this collection's lineage.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Lets the scope outlive a lost snapshot without allocating another stamp.
+    pub(crate) fn into_lineage(self) -> Arc<dyn core::any::Any + Send + Sync> {
+        self.lineage
+    }
+
     /// Borrows this retained identity without adding another lineage owner.
     pub(crate) fn as_borrowed(&self) -> BorrowedEntryStamp<'_> {
         BorrowedEntryStamp {
@@ -969,8 +1089,8 @@ impl Hash for EntryStamp {
 
 /// Links one cached identifier to its current Store-local lifetime.
 struct ActiveEntry {
-    /// Shares insertion identity ownership with the mounted scope record.
-    stamp: Arc<EntryStamp>,
+    /// Identifies this insertion within the snapshot's common lineage.
+    revision: u64,
     /// Selects the lifetime used for cancellation and descendant scope parenting.
     token: ScopeToken,
     /// Marks membership during the current full scan without a temporary key set.
@@ -978,19 +1098,23 @@ struct ActiveEntry {
 }
 
 impl ActiveEntry {
-    /// Mounts a lifetime and shares its insertion stamp with the registry.
+    /// Mounts or reserves a lifetime without a separate owner for the stamp.
     ///
     /// Cold insertion calls this before cloning its cached identifier.
     fn new(
         stamp: BorrowedEntryStamp<'_>,
         epoch: u64,
-        node: &ScopeNodeId,
+        node: Option<&ScopeNodeId>,
         context: &mut ReduceContext<'_>,
     ) -> Self {
-        let stamp = Arc::new(stamp.to_owned());
-        let token = context.mount(node.clone(), ScopeIdentity::shared(Arc::clone(&stamp)));
+        let token = match node {
+            Some(node) => {
+                context.mount(node.clone(), ScopeIdentity::<()>::Indexed(stamp.to_owned()))
+            }
+            None => context.scopes_mut().reserve_token(),
+        };
         Self {
-            stamp,
+            revision: stamp.revision,
             token,
             seen_epoch: epoch,
         }
@@ -1000,16 +1124,15 @@ impl ActiveEntry {
     fn refresh(
         &mut self,
         stamp: BorrowedEntryStamp<'_>,
+        same_lineage: bool,
         epoch: u64,
-        node: &ScopeNodeId,
+        node: Option<&ScopeNodeId>,
         context: &mut ReduceContext<'_>,
     ) {
         self.seen_epoch = epoch;
-        if !self.stamp.matches(stamp) {
-            context.leave(self.token);
-            let replacement = Self::new(stamp, epoch, node, context);
-            self.token = replacement.token;
-            self.stamp = replacement.stamp;
+        if !same_lineage || self.revision != stamp.revision {
+            context.leave_entry(self.token);
+            *self = Self::new(stamp, epoch, node, context);
         }
     }
 }
@@ -1029,32 +1152,62 @@ pub(super) struct KeyedLifecycle<Id> {
 
 /// Owns one Store-and-parent-specific reconciliation result.
 pub(super) struct KeyedSnapshot<Id> {
-    /// Enables the warm path only after the complete scan has succeeded.
-    last_reconciled: Option<CollectionStamp>,
+    /// Identifies the collection shared by all entries in this completed snapshot.
+    stamp: CollectionStamp,
     /// Retains mapped identifiers for delayed child-effect output and current scopes.
     entries: IndexMap<Arc<Id>, ActiveEntry>,
     /// Marks entries seen by each full scan; checked exhaustion prevents false retention.
     epoch: u64,
+    /// Tracks whether the collection stores idle rows separately.
+    tracking: Tracking<Id>,
 }
 
 impl<Id> Default for KeyedSnapshot<Id> {
     fn default() -> Self {
         Self {
-            last_reconciled: None,
+            stamp: CollectionStamp::default(),
             entries: IndexMap::new(),
             epoch: 0,
+            tracking: Tracking::Installed,
         }
     }
 }
 
+/// One synchronous projection check, never stored in a handle or effect.
+///
+/// The snapshot retains the lineage while the
+/// mutable projection runs. The projection can replace state but has no access
+/// to the registry. Only compare the address; never dereference it.
+pub(super) struct Projection {
+    /// Identifies the allocation held by the snapshot.
+    lineage: *const Lineage,
+    /// Identifies the insertion within that allocation.
+    revision: u64,
+}
+
+impl Projection {
+    /// Consumes the check before child reduction can change the registry.
+    pub(super) fn matches(self, selected: BorrowedEntryStamp<'_>) -> bool {
+        self.lineage == Arc::as_ptr(selected.lineage) && self.revision == selected.revision
+    }
+}
+
 impl<Id: Eq + Hash> KeyedSnapshot<Id> {
-    /// Retains the route and insertion identity until the mutable selection is checked.
-    pub(super) fn active(&self, id: &Id) -> Option<(Arc<Id>, ScopeToken, Arc<EntryStamp>)> {
+    /// Retains the route and checks its insertion during mutable selection.
+    pub(super) fn active(&self, id: &Id) -> Option<(Arc<Id>, ScopeToken, Projection)> {
         self.entries.get_full(id).map(|(_, active_id, active)| {
+            let lineage = self
+                .stamp
+                .lineage
+                .as_ref()
+                .expect("a completed snapshot with live entries has a lineage");
             (
                 Arc::clone(active_id),
                 active.token,
-                Arc::clone(&active.stamp),
+                Projection {
+                    lineage: Arc::as_ptr(lineage),
+                    revision: active.revision,
+                },
             )
         })
     }
@@ -1113,39 +1266,67 @@ impl<Id: Eq + Hash + Clone + Send + Sync + 'static> KeyedLifecycle<Id> {
         context: &mut ReduceContext<'_>,
         inspect: impl FnOnce(&KeyedSnapshot<Id>) -> Output,
     ) -> (ScopeToken, Output) {
-        let structural_node = ReduceContext::node(&mut self.structural_slot);
-        let structural_token = context.mount(structural_node, ScopeIdentity::unit());
+        self.reconcile_inner(states, context, false, inspect)
+    }
+
+    /// Reconciles ordinary keyed reducers, and eager stack or shared declarations.
+    fn reconcile_inner<ChildState, Output>(
+        &mut self,
+        states: &KeyedState<Id, ChildState>,
+        context: &mut ReduceContext<'_>,
+        defer: bool,
+        inspect: impl FnOnce(&KeyedSnapshot<Id>) -> Output,
+    ) -> (ScopeToken, Output) {
+        let structural_token = context.mount_unit(&mut self.structural_slot);
         let structural_stamp = states.structural_stamp();
         if let Some(snapshot) = context
             .scope_cache::<KeyedSnapshot<Id>>(structural_token)
-            .filter(|snapshot| {
-                snapshot
-                    .last_reconciled
-                    .as_ref()
-                    .is_some_and(|stamp| stamp.matches(structural_stamp))
-            })
+            .filter(|snapshot| snapshot.stamp.matches(structural_stamp))
         {
             return (structural_token, inspect(snapshot));
         }
         let mut snapshot = context
             .take_scope_cache::<KeyedSnapshot<Id>>(structural_token)
             .unwrap_or_default();
-        snapshot.last_reconciled = None;
+        let previous = std::mem::take(&mut snapshot.stamp);
 
         snapshot.epoch = snapshot
             .epoch
             .checked_add(1)
             .unwrap_or_else(|| panic!("ForEach reconciliation epoch overflow"));
-        let entry_node = ReduceContext::node(&mut self.entry_slot);
-        self.record_full_reconciliation();
-        reconcile_keyed_entries(
-            states,
-            context,
-            &mut snapshot,
-            structural_token,
-            &entry_node,
-        );
-        snapshot.last_reconciled = Some(structural_stamp.to_owned());
+        let entry_node = (matches!(snapshot.tracking, Tracking::Installed)
+            && !(snapshot.epoch == 1 && defer))
+            .then(|| ReduceContext::node(&mut self.entry_slot));
+        if snapshot.epoch == 1 && defer {
+            self.record_full_reconciliation();
+            snapshot.tracking =
+                Tracking::Packed(DeferredEntries::new(states, context.scopes_mut()));
+        } else if !snapshot.reconcile_deferred(states, context, structural_token, &previous)
+            && !reconcile_one_edit(
+                states,
+                context,
+                &mut snapshot,
+                &previous,
+                structural_token,
+                entry_node.as_ref(),
+            )
+        {
+            self.record_full_reconciliation();
+            let same_lineage = previous
+                .lineage
+                .as_ref()
+                .zip(structural_stamp.lineage)
+                .is_some_and(|(old, new)| Arc::ptr_eq(old, new));
+            reconcile_keyed_entries(
+                states,
+                same_lineage,
+                context,
+                &mut snapshot,
+                structural_token,
+                entry_node.as_ref(),
+            );
+        }
+        snapshot.stamp = structural_stamp.to_owned();
         // A routing callback may panic after reconciliation has completed.
         // Restore the completed snapshot before propagating that same panic.
         let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inspect(&snapshot)));
@@ -1158,6 +1339,112 @@ impl<Id: Eq + Hash + Clone + Send + Sync + 'static> KeyedLifecycle<Id> {
     }
 }
 
+/// Checks whether the last change starts at the snapshot's exact revision.
+/// Any uncertainty leaves the snapshot untouched for a complete scan.
+fn reconcile_one_edit<Id: Eq + Hash + Clone + Send + Sync + 'static, ChildState>(
+    states: &KeyedState<Id, ChildState>,
+    context: &mut ReduceContext<'_>,
+    snapshot: &mut KeyedSnapshot<Id>,
+    previous: &CollectionStamp,
+    structural_token: ScopeToken,
+    node: Option<&ScopeNodeId>,
+) -> bool {
+    let follows = |from| {
+        previous.matches(BorrowedCollectionStamp {
+            lineage: states.lineage.as_ref(),
+            revision: from,
+        })
+    };
+    match states.structure.edit {
+        Edit::Append(from) | Edit::AppendAfterRemoval { from, .. } if follows(from) => {
+            if let Some((id, stamp)) = states.entry_stamps().next_back() {
+                context.with_scope(structural_token, |context| {
+                    reconcile_entry(id, stamp, true, context, snapshot, node);
+                });
+                return true;
+            }
+        }
+        Edit::AppendAfterRemoval {
+            before_removal,
+            insertion,
+            ..
+        } if follows(before_removal) => {
+            // A matching ID alone cannot authorise reuse. Retire the old
+            // lifetime before mounting the replacement, just as a full scan does.
+            if let Some((id, stamp)) = states.entry_stamps().next_back()
+                && let Some(active) = snapshot.entries.get_mut(id)
+                && active.revision == insertion
+            {
+                context.with_scope(structural_token, |context| {
+                    active.refresh(stamp, true, snapshot.epoch, node, context);
+                });
+                return true;
+            }
+        }
+        // The cache is keyed by ID. It does not define public order.
+        Edit::Reorder(from) if follows(from) => return true,
+        Edit::Remove {
+            from,
+            index,
+            insertion,
+        } if follows(from) => {
+            // A move or swap can leave the cache in a different order.
+            if let Some((_, active)) = snapshot.entries.get_index(index)
+                && active.revision == insertion
+            {
+                context.leave_entry(active.token);
+                snapshot.entries.shift_remove_index(index);
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Uses the same key lookup and registration order as a complete scan.
+fn reconcile_entry<Id: Eq + Hash + Clone + Send + Sync + 'static>(
+    id: &Id,
+    stamp: BorrowedEntryStamp<'_>,
+    same_lineage: bool,
+    context: &mut ReduceContext<'_>,
+    snapshot: &mut KeyedSnapshot<Id>,
+    entry_node: Option<&ScopeNodeId>,
+) {
+    let epoch = snapshot.epoch;
+    if snapshot.entries.len() <= 1 {
+        // IndexMap skips hashing for empty and singleton lookups.
+        if let Some(active) = snapshot.entries.get_mut(id) {
+            active.refresh(stamp, same_lineage, epoch, entry_node, context);
+        } else {
+            let active = ActiveEntry::new(stamp, epoch, entry_node, context);
+            let previous = snapshot.entries.insert(Arc::new(id.clone()), active);
+            debug_assert!(
+                previous.is_none(),
+                "missing active ID checked before insertion"
+            );
+        }
+    } else {
+        // Larger lookups already hash; retain that hash for a cold insertion.
+        let hash = snapshot.entries.hasher().hash_one(id);
+        match snapshot
+            .entries
+            .raw_entry_mut_v1()
+            .from_key_hashed_nocheck(hash, id)
+        {
+            RawEntryMut::Occupied(entry) => {
+                entry
+                    .into_mut()
+                    .refresh(stamp, same_lineage, epoch, entry_node, context);
+            }
+            RawEntryMut::Vacant(entry) => {
+                let active = ActiveEntry::new(stamp, epoch, entry_node, context);
+                entry.insert_hashed_nocheck(hash, Arc::new(id.clone()), active);
+            }
+        }
+    }
+}
+
 /// Rebuilds changed entries without specialising their scan for routing callbacks.
 ///
 /// Keep this structural-miss path shared. The caller retains snapshot and node
@@ -1165,49 +1452,28 @@ impl<Id: Eq + Hash + Clone + Send + Sync + 'static> KeyedLifecycle<Id> {
 #[inline(never)]
 fn reconcile_keyed_entries<Id: Eq + Hash + Clone + Send + Sync + 'static, ChildState>(
     states: &KeyedState<Id, ChildState>,
+    same_lineage: bool,
     context: &mut ReduceContext<'_>,
     snapshot: &mut KeyedSnapshot<Id>,
     structural_token: ScopeToken,
-    entry_node: &ScopeNodeId,
+    entry_node: Option<&ScopeNodeId>,
 ) {
     let epoch = snapshot.epoch;
+    if snapshot.entries.capacity() == 0 && states.len() > 3 {
+        // The first IndexMap allocation already fits three rows. For larger
+        // cold scans, size the dense rows once, without hash table slack.
+        // After a clear, keep normal growth for successively larger refills.
+        snapshot.entries.reserve_exact(states.len());
+    }
     context.with_scope(structural_token, |context| {
         for (id, stamp) in states.entry_stamps() {
-            if snapshot.entries.len() <= 1 {
-                // IndexMap skips hashing for empty and singleton lookups.
-                if let Some(active) = snapshot.entries.get_mut(id) {
-                    active.refresh(stamp, epoch, entry_node, context);
-                } else {
-                    let active = ActiveEntry::new(stamp, epoch, entry_node, context);
-                    let previous = snapshot.entries.insert(Arc::new(id.clone()), active);
-                    debug_assert!(
-                        previous.is_none(),
-                        "missing active ID checked before insertion"
-                    );
-                }
-            } else {
-                // Larger lookups already hash; retain that hash for a cold insertion.
-                let hash = snapshot.entries.hasher().hash_one(id);
-                match snapshot
-                    .entries
-                    .raw_entry_mut_v1()
-                    .from_key_hashed_nocheck(hash, id)
-                {
-                    RawEntryMut::Occupied(entry) => {
-                        entry.into_mut().refresh(stamp, epoch, entry_node, context);
-                    }
-                    RawEntryMut::Vacant(entry) => {
-                        let active = ActiveEntry::new(stamp, epoch, entry_node, context);
-                        entry.insert_hashed_nocheck(hash, Arc::new(id.clone()), active);
-                    }
-                }
-            }
+            reconcile_entry(id, stamp, same_lineage, context, snapshot, entry_node);
         }
     });
     snapshot.entries.retain(|_, active| {
         let retain = active.seen_epoch == epoch;
         if !retain {
-            context.leave(active.token);
+            context.leave_entry(active.token);
         }
         retain
     });
@@ -1347,22 +1613,39 @@ where
         action: &Self::Action,
         context: &mut ReduceContext<'_>,
     ) -> Effect<Self::Action> {
-        let (_, route) =
+        let states = self.state.get(state);
+        let before = states.structural_stamp().identity();
+        let defer = deferred::eligible::<Id>();
+        #[cfg(feature = "diagnostics")]
+        let defer = defer && !context.observes_lifetimes();
+        let (collection, route) =
             self.lifecycle
-                .reconcile_with(self.state.get(state), context, |snapshot| {
+                .reconcile_inner(states, context, defer, |snapshot| {
                     self.action
                         .extract(action)
-                        .map(|(id, child_action)| (id, child_action, snapshot.active(id)))
+                        .map(|(id, child_action)| (id, child_action, snapshot.route(states, id)))
                 });
         let child_effect = match route {
             Some((id, child_action, active)) => {
-                self.reduce_child(state, id, child_action, active, context)
+                self.reduce_child(state, id, child_action, collection, active, context)
             }
             None => Effect::none(),
         };
         let parent_effect = self.parent.reduce(state, action, context);
-        self.lifecycle.reconcile(self.state.get(state), context);
-        Effect::merge([child_effect, parent_effect])
+        let states = self.state.get(state);
+        if before != states.structural_stamp().identity() {
+            self.lifecycle
+                .reconcile_inner(states, context, defer, |_| ());
+        }
+        // Both lifetime checks precede the merge. Keep the child's scope
+        // inside the wrapper even when only one effect remains.
+        let effects = match (&child_effect.program, &parent_effect.program) {
+            (Program::None, Program::None) => Vec::new(),
+            (Program::None, _) => vec![parent_effect],
+            (_, Program::None) => vec![child_effect],
+            _ => vec![child_effect, parent_effect],
+        };
+        leaves::finish_merge::<ParentAction, leaves::SharedEffects>(effects)
     }
 }
 
@@ -1404,10 +1687,11 @@ where
         state: &mut ParentState,
         id: &Id,
         child_action: &ChildAction,
-        active: Option<(Arc<Id>, ScopeToken, Arc<EntryStamp>)>,
+        collection: ScopeToken,
+        active: Option<(Route<Id>, Projection)>,
         context: &mut ReduceContext<'_>,
     ) -> Effect<ParentAction> {
-        let Some((active_id, token, stamp)) = active else {
+        let Some((route, stamp)) = active else {
             missing_child::<ParentState, ParentAction, ChildState, ChildAction>(
                 self.missing_child_policy,
                 context,
@@ -1416,19 +1700,60 @@ where
             );
             return Effect::none();
         };
-        let (child_state, selected_stamp) = self
-            .state
-            .get_mut(state)
-            .get_mut_with_stamp(id)
+        let states = self.state.get_mut(state);
+        // A projection may select an independently reordered clone. A position
+        // only saves the hash lookup when the key at that position still agrees.
+        let selected = if let Route::Deferred(index) = route
+            && states
+                .entries
+                .get_index(index)
+                .is_some_and(|(key, _)| key == id)
+        {
+            let entry = states.entries.get_index_mut(index).unwrap().1;
+            Some((
+                &mut entry.state,
+                BorrowedEntryStamp {
+                    lineage: states.lineage.as_ref().unwrap(),
+                    revision: entry.revision,
+                },
+            ))
+        } else {
+            states.get_mut_with_stamp(id)
+        };
+        let (child_state, selected_stamp) = selected
             .expect("active keyed child must remain borrowable through the mutable projection");
         assert!(
             stamp.matches(selected_stamp),
             "active keyed child must retain its insertion lifetime through the mutable projection"
         );
-        drop(stamp);
-        let effect = context.with_scope(token, |context| {
-            self.child.reduce(child_state, child_action, context)
-        });
+        let reduce =
+            |context: &mut ReduceContext<'_>| self.child.reduce(child_state, child_action, context);
+        let (effect, active_id, token) = match route {
+            Route::Active(active_id, token) => {
+                (context.with_scope(token, reduce), active_id, token)
+            }
+            Route::Deferred(index) => {
+                let revision = selected_stamp.revision;
+                let (effect, resolved) = context.with_keyed_entry(
+                    collection,
+                    revision,
+                    index,
+                    deferred::resolve::<Id>,
+                    reduce,
+                );
+                if matches!(&effect.program, Program::None) {
+                    return Effect::none();
+                }
+                let token = resolved.unwrap_or_else(|| {
+                    deferred::resolve::<Id>(context.scopes_mut(), collection, revision, index)
+                });
+                let id = id.clone();
+                let embed = self.action.clone_embedder();
+                return effect
+                    .in_scope(token)
+                    .map(move |action| embed(KeyedAction::new(id.clone(), action)));
+            }
+        };
         if matches!(&effect.program, Program::None) {
             Effect::none()
         } else {
@@ -1658,11 +1983,18 @@ mod allocation_tests {
             let cold_before = dhat::HeapStats::get();
             let _ = reducer.reduce(&mut state, &Action::Parent, &mut context);
             let cold_after = dhat::HeapStats::get();
+            let live = cold_after.curr_bytes - cold_before.curr_bytes;
             eprintln!(
-                "keyed_reconcile/cold/{size}: blocks={} bytes={}",
+                "keyed_reconcile/cold/{size}: blocks={} bytes={} live={live}",
                 cold_after.total_blocks - cold_before.total_blocks,
                 cold_after.total_bytes - cold_before.total_bytes,
             );
+            if size >= 1_000 {
+                // Include every auxiliary table. Even without counting a single
+                // scope, one full active record per idle child would fail.
+                assert!(live < state.rows.len() * size_of::<super::ActiveEntry>());
+                assert!(cold_after.total_blocks - cold_before.total_blocks < size);
+            }
 
             for (path, action) in [
                 ("unrelated", Action::Parent),
@@ -2084,13 +2416,7 @@ mod tests {
             &mut transitions,
         );
         let structural = lifecycle.reconcile(&states, &mut context);
-        let stamps = context
-            .scope_cache::<KeyedSnapshot<HashProbe>>(structural)
-            .unwrap()
-            .entries
-            .values()
-            .map(|entry| Arc::downgrade(&entry.stamp))
-            .collect::<Vec<_>>();
+        let lineage = Arc::downgrade(states.lineage());
         states.insert(key(3), ());
         calls.lock().unwrap().clear();
         panic_on_hash.store(true, Ordering::Relaxed);
@@ -2105,15 +2431,51 @@ mod tests {
                 .scope_cache::<KeyedSnapshot<HashProbe>>(structural)
                 .is_none()
         );
-        assert!(stamps.iter().all(|stamp| stamp.upgrade().is_some()));
-        drop(context);
+        drop(states);
+        assert_eq!(lineage.strong_count(), 3, "each live child owns its identity");
         assert_eq!(scopes.leave(structural).len(), 4);
-        assert!(stamps.iter().all(|stamp| stamp.upgrade().is_none()));
+        assert!(lineage.upgrade().is_none());
+    }
+
+    #[test]
+    fn equal_revisions_from_different_collections_recover_only_their_own_scopes() {
+        let collections = std::array::from_fn::<_, 3, _>(|_| {
+            [(1_u8, ())].into_iter().collect::<KeyedState<_, _>>()
+        });
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut scopes,
+            &mut transitions,
+        );
+        // A panic during a scan can discard the cache while leaving live mounts.
+        // Rebuild with the same ID and revision in three independent lineages.
+        let mut recover = |states: &KeyedState<u8, ()>| {
+            let (scope, token) = lifecycle.reconcile_with(states, &mut context, |snapshot| {
+                snapshot.active(&1).unwrap().1
+            });
+            drop(context.take_scope_cache::<KeyedSnapshot<u8>>(scope));
+            token
+        };
+        let [first, second, third] = collections.each_ref().map(&mut recover);
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        assert_ne!(second, third);
+        assert_eq!(collections.each_ref().map(recover), [first, second, third]);
+        assert_eq!(scopes.leave(second).len(), 1);
+        assert!(scopes.is_current(first) && scopes.is_current(third));
+        assert_eq!(scopes.leave(third).len(), 1);
+        assert!(scopes.is_current(first));
+        assert_eq!(scopes.leave(first).len(), 1);
     }
 
     #[test]
     fn singleton_and_larger_reconciliation_retire_replaced_lifetimes() {
-        for size in [1, 3] {
+        for size in [1_u8, 3] {
             let mut states = (0..size).map(|id| (id, ())).collect::<KeyedState<_, _>>();
             let mut lifecycle = KeyedLifecycle::new();
             let mut dependencies = DependencyValues::new();
@@ -2125,19 +2487,71 @@ mod tests {
                 &mut scopes,
                 &mut transitions,
             );
-            let (_, old) = lifecycle.reconcile_with(&states, &mut context, |snapshot| {
-                snapshot.active(&0).unwrap().1
-            });
+            let tokens = |snapshot: &KeyedSnapshot<u8>| {
+                [0, 1, 2].map(|id| snapshot.active(&id).map(|entry| entry.1))
+            };
+            let (_, [old, second, third]) = lifecycle.reconcile_with(&states, &mut context, tokens);
             assert_eq!(states.remove(&0), Some(()));
             states.insert(0, ());
-            let (_, current) = lifecycle.reconcile_with(&states, &mut context, |snapshot| {
-                snapshot.active(&0).unwrap().1
-            });
+            let (_, [current, a, b]) = lifecycle.reconcile_with(&states, &mut context, tokens);
+            assert_eq!([a, b], [second, third]);
             assert_ne!(old, current);
-            drop(context);
-            assert!(!scopes.is_current(old));
-            assert!(scopes.is_current(current));
+
+            if size > 1 {
+                // Key 0 moves to the middle but remains first in the cache.
+                states.move_index(2, 1);
+                lifecycle.reconcile(&states, &mut context);
+            }
+            assert_eq!(states.swap_remove(&0), Some(()));
+            states.insert(0, ());
+            let (_, [latest, a, b]) = lifecycle.reconcile_with(&states, &mut context, tokens);
+            assert_eq!([a, b], [second, third]);
+            assert_eq!(lifecycle.full_reconciliations(), 1);
+            assert!(!scopes.is_current(old.unwrap()));
+            assert!(!scopes.is_current(current.unwrap()));
+            assert!(scopes.is_current(latest.unwrap()));
         }
+    }
+
+    #[test]
+    fn a_new_id_or_another_branch_cannot_take_the_replaced_scope() {
+        let mut rows = KeyedState::from_iter([(1_u8, ()), (2, ())]);
+        let mut branch = rows.clone();
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut scopes,
+            &mut transitions,
+        );
+        let tokens = |snapshot: &KeyedSnapshot<u8>| {
+            [1, 2, 3].map(|id| snapshot.active(&id).map(|entry| entry.1))
+        };
+        let (_, [first, second, _]) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+
+        rows.remove(&1).unwrap();
+        rows.insert(3, ());
+        let (_, [missing, unchanged, third]) =
+            lifecycle.reconcile_with(&rows, &mut context, tokens);
+        assert_eq!(missing, None);
+        assert_eq!(unchanged, second);
+        assert_eq!(lifecycle.full_reconciliations(), 2);
+
+        // Same lineage and insertion for ID 2, but a different set of siblings.
+        branch.swap_remove(&2).unwrap();
+        branch.insert(2, ());
+        let (_, [restored, replacement, missing]) =
+            lifecycle.reconcile_with(&branch, &mut context, tokens);
+        assert_eq!(missing, None);
+        assert_eq!(lifecycle.full_reconciliations(), 3);
+        for retired in [first, second, third] {
+            assert!(!scopes.is_current(retired.unwrap()));
+        }
+        assert!(scopes.is_current(restored.unwrap()));
+        assert!(scopes.is_current(replacement.unwrap()));
     }
 
     #[test]
@@ -2240,7 +2654,6 @@ mod tests {
             &mut context_transitions,
         );
         lifecycle.reconcile(&states, &mut context);
-        drop(context);
         drop(context_transitions);
         drop(states);
         assert!(weak.upgrade().is_some());
@@ -2813,6 +3226,14 @@ mod tests {
     }
 
     #[test]
+    fn projection_follows_the_insertion_when_a_clone_has_a_different_order() {
+        let original: KeyedState<_, _> = [(7, 10), (4, 30)].into_iter().collect();
+        let mut moved = original.clone();
+        moved.move_index(0, 1);
+        assert_projection_lifetime(original, moved, true);
+    }
+
+    #[test]
     fn projection_accepts_same_insertion_with_state_only_change() {
         let original: KeyedState<_, _> = [(7, 10)].into_iter().collect();
         let mut replacement = original.clone();
@@ -2821,7 +3242,175 @@ mod tests {
     }
 
     #[test]
-    fn for_each_scans_once_per_observed_structure() {
+    fn reorders_keep_tokens_but_cannot_hide_an_unobserved_replacement() {
+        let mut rows = KeyedState::from_iter([(1_u8, ()), (2, ()), (3, ())]);
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies, MonotonicInstant::ZERO, &mut scopes, &mut transitions,
+        );
+        let tokens = |snapshot: &KeyedSnapshot<u8>| {
+            [1, 2, 3].map(|id| snapshot.active(&id).unwrap().1)
+        };
+        let (_, original) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+
+        rows.reverse();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        rows.try_swap_indices(0, 1).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        rows.try_sort_by(|a, (), b, ()| Ok::<_, ()>(a.cmp(b))).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        rows.try_partition(|id, ()| Ok::<_, ()>(*id != 1)).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        let mut words = [0, 0].into_iter();
+        rows.shuffle_with(|| words.next().unwrap());
+        assert_eq!(lifecycle.reconcile_with(&rows, &mut context, tokens).1, original);
+        assert_eq!(lifecycle.full_reconciliations(), 1);
+
+        rows.remove(&2).unwrap();
+        rows.insert(2, ());
+        rows.reverse();
+        let (_, [first, replacement, last]) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+        assert_eq!(lifecycle.full_reconciliations(), 2);
+        assert_eq!([first, last], [original[0], original[2]]);
+        assert_ne!(replacement, original[1]);
+        assert!(!scopes.is_current(original[1]));
+        assert!(scopes.is_current(replacement));
+    }
+
+    #[test]
+    fn a_removal_after_a_move_retires_the_insertion_not_the_position() {
+        let mut states = KeyedState::from_iter([(1_u8, ()), (2, ()), (3, ())]);
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies, MonotonicInstant::ZERO, &mut scopes, &mut transitions,
+        );
+        let tokens = |snapshot: &KeyedSnapshot<u8>| {
+            [1, 2, 3].map(|id| snapshot.active(&id).map(|entry| entry.1))
+        };
+        let (_, [first, second, third]) =
+            lifecycle.reconcile_with(&states, &mut context, tokens);
+        states.move_index(1, 0);
+        assert_eq!(lifecycle.reconcile_with(&states, &mut context, tokens).1,
+            [first, second, third]);
+        assert_eq!(lifecycle.full_reconciliations(), 1);
+
+        states.remove(&2).unwrap();
+        assert_eq!(lifecycle.reconcile_with(&states, &mut context, tokens).1,
+            [first, None, third]);
+        assert_eq!(lifecycle.full_reconciliations(), 2);
+        assert!(scopes.is_current(first.unwrap()));
+        assert!(!scopes.is_current(second.unwrap()));
+        assert!(scopes.is_current(third.unwrap()));
+    }
+
+    #[test]
+    fn removing_a_swapped_in_child_does_not_retire_its_neighbour() {
+        let mut rows = KeyedState::from_iter([(1_u8, ()), (2, ()), (3, ())]);
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut scopes,
+            &mut transitions,
+        );
+        let tokens = |snapshot: &KeyedSnapshot<u8>| {
+            [1, 2, 3].map(|id| snapshot.active(&id).map(|entry| entry.1))
+        };
+        let (_, [first, second, third]) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+        rows.swap_remove(&1).unwrap();
+        lifecycle.reconcile(&rows, &mut context);
+        rows.remove(&3).unwrap();
+        lifecycle.reconcile(&rows, &mut context);
+        rows.insert(3, ());
+        let (_, [absent, kept, new]) = lifecycle.reconcile_with(&rows, &mut context, tokens);
+
+        assert!(absent.is_none());
+        assert_eq!(kept, second);
+        assert_ne!(new, third);
+        assert!(!scopes.is_current(first.unwrap()));
+        assert!(scopes.is_current(second.unwrap()));
+        assert!(!scopes.is_current(third.unwrap()));
+        assert!(scopes.is_current(new.unwrap()));
+    }
+
+    #[test]
+    fn consecutive_revision_numbers_on_sibling_branches_do_not_imply_descent() {
+        let mut left = KeyedState::from_iter([(1_u8, ())]);
+        let mut right = left.clone();
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies, MonotonicInstant::ZERO, &mut scopes, &mut transitions,
+        );
+        let tokens = |snapshot: &KeyedSnapshot<u8>| {
+            [1, 2, 3].map(|id| snapshot.active(&id).map(|entry| entry.1))
+        };
+        lifecycle.reconcile(&left, &mut context);
+        left.insert(2, ());
+        let (_, [first, second, _]) = lifecycle.reconcile_with(&left, &mut context, tokens);
+        right.insert(3, ());
+        let (_, [kept, stale, third]) = lifecycle.reconcile_with(&right, &mut context, tokens);
+
+        assert_eq!(kept, first);
+        assert!(stale.is_none());
+        assert_eq!(lifecycle.full_reconciliations(), 2);
+        assert!(scopes.is_current(first.unwrap()));
+        assert!(!scopes.is_current(second.unwrap()));
+        assert!(scopes.is_current(third.unwrap()));
+    }
+
+    #[test]
+    fn missing_child_policy_still_applies_after_bulk_removal() {
+        let mut reducer = for_each(
+            ReconciliationParent,
+            KeyedStatePath::new(
+                |state: &ReconciliationState| &state.rows,
+                |state: &mut ReconciliationState| &mut state.rows,
+            ),
+            KeyedActionPath::new(
+                |action: &ReconciliationAction| match action {
+                    ReconciliationAction::Child(action) => Some(action),
+                    _ => None,
+                },
+                ReconciliationAction::Child,
+            ),
+            ReconciliationChild,
+        )
+        .missing_child_policy(crate::MissingChildPolicy::FailFast);
+        let mut state = ReconciliationState {
+            rows: (0..32).map(|id| (id, 0)).collect(),
+        };
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies, MonotonicInstant::ZERO, &mut scopes, &mut transitions,
+        );
+        let _ = reducer.reduce(&mut state, &ReconciliationAction::Unrelated, &mut context);
+        state.rows.clear();
+        let missing = ReconciliationAction::Child(KeyedAction::new(9, ()));
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            let _ = reducer.reduce(&mut state, &missing, &mut context);
+        }))
+        .expect_err("a removed key must trigger the fail-fast policy");
+        assert!(payload.downcast_ref::<String>().is_some_and(|message| {
+            message.starts_with("ForEach received keyed child action")
+        }));
+    }
+
+    #[test]
+    fn for_each_scans_only_when_an_exact_predecessor_is_missing() {
         let mut reducer = for_each(
             ReconciliationParent,
             KeyedStatePath::new(
@@ -2865,33 +3454,33 @@ mod tests {
         assert_eq!(state.rows.get(&1), Some(&11));
 
         let _ = reducer.reduce(&mut state, &ReconciliationAction::Insert, &mut context);
-        assert_eq!(reducer.full_reconciliations(), 2);
+        assert_eq!(reducer.full_reconciliations(), 1);
 
         let _ = reducer.reduce(&mut state, &ReconciliationAction::Remove, &mut context);
-        assert_eq!(reducer.full_reconciliations(), 3);
+        assert_eq!(reducer.full_reconciliations(), 1);
 
         let _ = reducer.reduce(&mut state, &ReconciliationAction::Move, &mut context);
-        assert_eq!(reducer.full_reconciliations(), 4);
+        assert_eq!(reducer.full_reconciliations(), 1);
 
         let _ = reducer.reduce(
             &mut state,
             &ReconciliationAction::AssignExactClone,
             &mut context,
         );
-        assert_eq!(reducer.full_reconciliations(), 4);
+        assert_eq!(reducer.full_reconciliations(), 1);
 
         let _ = reducer.reduce(
             &mut state,
             &ReconciliationAction::AssignDivergentClone,
             &mut context,
         );
-        assert_eq!(reducer.full_reconciliations(), 5);
+        assert_eq!(reducer.full_reconciliations(), 1);
 
         let structural_node = ReduceContext::node(&mut reducer.lifecycle.structural_slot);
         let structural_token = context.mount(structural_node, ScopeIdentity::unit());
         context.leave(structural_token);
         let _ = reducer.reduce(&mut state, &ReconciliationAction::Unrelated, &mut context);
-        assert_eq!(reducer.full_reconciliations(), 6);
+        assert_eq!(reducer.full_reconciliations(), 2);
     }
 
     #[test]
@@ -2928,19 +3517,17 @@ mod tests {
             &mut context_transitions,
         );
 
-        let _ = reducer.reduce(&mut state, &ReconciliationAction::Unrelated, &mut context);
-        let structural_node = ReduceContext::node(&mut reducer.lifecycle.structural_slot);
-        let structural_token = context.mount(structural_node, ScopeIdentity::unit());
+        // Exercise the fully installed representation: each record must keep
+        // its lineage alive after unwinding drops the collection's snapshot.
+        let (structural_token, ()) =
+            reducer.lifecycle.reconcile_with(&state.rows, &mut context, |_| ());
         let mut snapshot = context
             .take_scope_cache::<KeyedSnapshot<u8>>(structural_token)
             .expect("ordinary reduction creates the snapshot");
+        let lineage = Arc::downgrade(state.rows.lineage());
         let retained = [1, 2].map(|id| {
             let (_, owned_id, active) = snapshot.entries.get_full(&id).unwrap();
-            (
-                active.token,
-                Arc::downgrade(owned_id),
-                Arc::downgrade(&active.stamp),
-            )
+            (active.token, Arc::downgrade(owned_id))
         });
 
         // Seed a valid boundary snapshot: a completed scan gives every live entry
@@ -2954,14 +3541,14 @@ mod tests {
 
         let _ = reducer.reduce(&mut state, &ReconciliationAction::Move, &mut context);
         assert_eq!(state.rows.get_index(0), Some((&2, &20)));
-        assert_eq!(reducer.full_reconciliations(), 2);
+        assert_eq!(reducer.full_reconciliations(), 1);
         let snapshot = context
             .scope_cache::<KeyedSnapshot<u8>>(structural_token)
             .unwrap();
         assert_eq!(snapshot.epoch, u64::MAX);
-        for (id, (token, _, _)) in [1, 2].into_iter().zip(&retained) {
+        for (id, (token, _)) in [1, 2].into_iter().zip(&retained) {
             let active = snapshot.entries.get(&id).unwrap();
-            assert_eq!(active.seen_epoch, u64::MAX);
+            assert_eq!(active.seen_epoch, seeded_epoch, "a move does not visit retained children");
             assert_eq!(active.token, *token, "reordering retains child lifetimes");
         }
 
@@ -2972,7 +3559,7 @@ mod tests {
             &mut context,
         );
         assert_eq!(state.rows.get(&1), Some(&11));
-        assert_eq!(reducer.full_reconciliations(), 2);
+        assert_eq!(reducer.full_reconciliations(), 1);
 
         let panic = catch_unwind(AssertUnwindSafe(|| {
             let _ = reducer.reduce(&mut state, &ReconciliationAction::Insert, &mut context);
@@ -2994,19 +3581,19 @@ mod tests {
                 .is_none(),
             "the failed scan must not leave a reusable snapshot",
         );
-        for (_, owned_id, stamp) in &retained {
+        drop(state);
+        assert_eq!(lineage.strong_count(), 2, "both scopes still own their identities");
+        for (_, owned_id) in &retained {
             assert!(
                 owned_id.upgrade().is_none(),
                 "snapshot IDs must be released"
             );
-            assert!(stamp.upgrade().is_some(), "live scopes own the entry stamp");
         }
-        drop(context);
         let transitions_empty = context_transitions.is_empty();
         drop(context_transitions);
         assert!(transitions_empty, "overflow does not retire live scopes");
         assert!(scopes.is_current(structural_token));
-        for (token, _, _) in &retained {
+        for (token, _) in &retained {
             assert!(scopes.is_current(*token));
         }
 
@@ -3014,13 +3601,10 @@ mod tests {
         let departed = scopes.leave(structural_token);
         assert_eq!(departed.len(), 3, "the new row never acquired a scope");
         assert!(departed.contains(&structural_token));
-        for (token, _, stamp) in retained {
+        assert!(lineage.upgrade().is_none(), "retirement releases the lineage");
+        for (token, _) in retained {
             assert!(departed.contains(&token));
             assert!(!scopes.is_current(token));
-            assert!(
-                stamp.upgrade().is_none(),
-                "retirement releases the identity"
-            );
         }
         assert!(!scopes.is_current(structural_token));
     }
@@ -3198,6 +3782,16 @@ mod tests {
 
     #[test]
     fn failed_scan_clears_stamp_before_exact_clone_restore() {
+        check_failed_reconciliation(true);
+    }
+
+    #[test]
+    fn failed_append_clears_stamp_before_exact_clone_restore() {
+        check_failed_reconciliation(false);
+    }
+
+    /// A failed append and a failed full scan both invalidate the cached stamp.
+    fn check_failed_reconciliation(replace_first: bool) {
         let mut reducer = for_each(
             UnwindReconciliationParent,
             KeyedStatePath::new(
@@ -3245,8 +3839,10 @@ mod tests {
             .token;
         let exact_clone = state.rows.clone();
 
-        assert_eq!(state.rows.remove(&PanicCloneId::stable(1)), Some(10));
-        state.rows.insert(PanicCloneId::stable(1), 11);
+        if replace_first {
+            assert_eq!(state.rows.remove(&PanicCloneId::stable(1)), Some(10));
+            state.rows.insert(PanicCloneId::stable(1), 11);
+        }
         let panic_on_clone = Arc::new(AtomicBool::new(false));
         state
             .rows
@@ -3261,7 +3857,8 @@ mod tests {
             );
         }));
         assert!(panic.is_err());
-        assert_eq!(reducer.full_reconciliations(), 2);
+        let scans = if replace_first { 2 } else { 1 };
+        assert_eq!(reducer.full_reconciliations(), scans);
 
         state.rows = exact_clone;
         let _ = reducer.reduce(
@@ -3270,29 +3867,22 @@ mod tests {
             &mut context,
         );
 
-        assert_eq!(reducer.full_reconciliations(), 3);
+        assert_eq!(reducer.full_reconciliations(), scans + 1);
         let snapshot = context
             .scope_cache::<KeyedSnapshot<PanicCloneId>>(structural_token)
             .expect("structural cache restored after reduction");
         assert_eq!(snapshot.entries.len(), state.rows.len());
         for (id, stamp) in state.rows.entry_stamps() {
-            assert!(
-                snapshot
-                    .entries
-                    .get(id)
-                    .expect("restored entry is active")
-                    .stamp
-                    .matches(stamp)
-            );
+            let (_, _, active) = snapshot.active(id).expect("restored entry is active");
+            assert!(active.matches(stamp));
         }
         let restored_token = snapshot
             .entries
             .get(&PanicCloneId::stable(1))
             .expect("restored first entry is active")
             .token;
-        drop(context);
         drop(context_transitions);
-        assert!(!scopes.is_current(original_token));
+        assert_eq!(scopes.is_current(original_token), !replace_first);
         assert!(scopes.is_current(restored_token));
     }
 

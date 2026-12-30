@@ -33,11 +33,15 @@ The long-name package re-exports `rca`. Both facades have no default features. I
   With several child routes, prefer `StatePaths` and `ActionPaths`. Without macros, use explicit traits and paths.
 - For work that must stay on one thread, use `local`. Keep the owner thread free to drive the Store.
   If a synchronous callback must return a committed result, use an independently driven Store or another boundary that permits progress. Mailbox admission is not commit.
+- Start with `Store::new`. If short actions and reads spend most of their time waiting for the runtime, compare `Store::builder(state, feature, runtime).build_for_caller()?` when available.
+  Keep the runtime running. A busy Store queues work. A caller turn does not guarantee a synchronous reply.
+  Reducers and selectors can run on the caller, an effect task, or the runtime's actor task.
+  Keep the ordinary Store if callbacks rely on the actor task's local values.
 
 ## Bundled guides
 
-- [Child work and completion](references/child-work.md): route an action, replace a child, cancel a task, or wait for the right acknowledgement.
-- [Deterministic tests](references/testing.md): drive an effect, advance virtual time, test move-only state, or control an external client.
+- [Child work and completion](references/child-work.md): route an action, replace a child, reuse a cancellation ID, or wait for the right acknowledgement.
+- [Deterministic tests](references/testing.md): drive an effect, check caller turns, advance virtual time, test move-only state, or control an external client.
 - [Save and close a document](references/documents.md): save the last edit before shutdown and check what a fresh document restores.
 - [Use SQLite](references/sqlite.md): choose a one-time read, follow a live query, or replace a search filter.
 

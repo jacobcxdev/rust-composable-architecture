@@ -8,9 +8,7 @@
 
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Weak;
-
-use futures_util::future::AbortHandle;
+use std::sync::{Arc, Weak};
 
 use super::carriers::{Carriers, EffectLeaf, Execution};
 use super::command::{Command, CommitReceiver, Provenance};
@@ -19,7 +17,7 @@ use super::scope::{ScopeAuthority, ScopeToken};
 use super::task_context::{ReadCall, ReadInput, UpdateCall};
 use super::transaction::{EffectAdmission, admit_effect_action};
 use crate::effect::leaves::{EffectLeaves, EffectValue};
-use crate::effect::registry::{PreparedTask, TaskRegistry};
+use crate::effect::registry::{PreparedTask, TaskCompletion, TaskRegistry};
 use crate::effect::{
     EffectSendFuture, OneShotDeadline, Program, RuntimeLeaf, UnscopedCancellationIdentity,
 };
@@ -127,7 +125,8 @@ impl<A> EffectSender<A> {
 impl<A> EffectLeaves<A> for LocalEffects {
     type Effect = Effect<A>;
     type Run = Box<dyn FnOnce(EffectSender<A>) -> LocalFuture>;
-    type FallibleRun = Box<dyn FnOnce(EffectSender<A>, Provenance, AbortHandle) -> LocalFuture>;
+    type FallibleRun =
+        Box<dyn FnOnce(EffectSender<A>, Provenance, Arc<TaskCompletion>) -> LocalFuture>;
     type Future = Pin<Box<dyn Future<Output = Option<A>>>>;
     type Interval = Box<dyn FnMut() -> A>;
 }
@@ -242,6 +241,8 @@ impl<A: 'static> Effect<A> {
 
     /// Associates this effect with one typed cancellation identity.
     ///
+    /// For repeated use of the same ID, see [`Self::cancellable_with`].
+    ///
     /// Independently created equal keys of the same Rust type match within the
     /// current reducer scope. Other types and reducer scopes remain distinct.
     ///
@@ -292,6 +293,8 @@ impl<A: 'static> Effect<A> {
     /// The Store adds `duration` to the runtime clock sample for the turn that
     /// registers the timer, not to the time the caller receives a commit reply.
     /// Delivery happens in a later actor turn and can be late.
+    /// If the deadline reaches [`crate::MonotonicInstant::MAX`], the timer stays
+    /// pending until cancellation or shutdown.
     pub fn send_after(duration: std::time::Duration, action: A) -> Self {
         Self {
             program: Program::ScheduledSend {
@@ -338,21 +341,14 @@ impl<A: 'static> Effect<A> {
     /// both phases; an inner boundary cannot rescue an already cancelled wait.
     #[must_use]
     pub fn delay(self, duration: std::time::Duration) -> Self {
-        if duration.is_zero() || matches!(self.program, Program::None) {
-            return self;
-        }
-        let scope = self.scope;
-        let wait = Self {
-            program: Program::Wait(duration),
-            scope: None,
-        };
-        Self {
-            program: Program::Concatenate([wait, self].into()),
-            scope,
-        }
+        crate::effect::leaves::delay::<A, LocalEffects>(self, duration)
     }
 
     /// Generates fixed-rate actions until cancelled.
+    ///
+    /// The first action is due after one period. Late ticks catch up from the
+    /// previous deadline, not from the time the actor processed the last tick.
+    /// A deadline of [`crate::MonotonicInstant::MAX`] stays pending.
     ///
     /// # Panics
     ///
@@ -928,6 +924,7 @@ impl<S: 'static, A: 'static> Execution<S, A> for Local {
         leaf: EffectLeaf<A, LocalEffects>,
         ingress: Weak<CommandIngress<Command<S, A, Self>>>,
         provenance: Provenance,
+        _: Option<&Weak<super::actor::caller::Handoff<S, A>>>,
     ) -> Self::Future {
         let sender =
             move |authority| move |action| send_effect_action(&ingress, &authority, action);
@@ -949,7 +946,7 @@ impl<S: 'static, A: 'static> Execution<S, A> for Local {
                 // Sending and failure routing each retain the same authority.
                 let sender = EffectSender::new(sender(provenance.clone()));
                 registry.register_local(prepared, move |registration| {
-                    let cancellation = registration.handle();
+                    let cancellation = Arc::clone(registration);
                     async move {
                         operation(sender, provenance, cancellation).await;
                     }
@@ -1131,7 +1128,7 @@ mod tests {
                     &mut scopes,
                     &mut transitions,
                 )
-                .with_issue_reporter(reporter);
+                .with_issue_reporter(&reporter);
                 let mut state = 2;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     if owned {
@@ -1155,6 +1152,8 @@ mod tests {
                 }));
                 assert_eq!(state, 5);
                 assert_eq!(reports.load(std::sync::atomic::Ordering::SeqCst), 1);
+                // Release the owner that lent the reporter to the reduction.
+                drop(reporter);
                 assert_eq!(std::sync::Arc::strong_count(&reports), 1);
                 assert!(transitions.is_empty());
                 if mode == 2 {

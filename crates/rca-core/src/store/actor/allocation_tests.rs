@@ -6,7 +6,7 @@ use std::future::pending;
 use super::test_support::{LaunchDriver, launch_actor};
 use super::{
     Actor, Arc, ControlWake, Effect, Launches, LineageState, Runtime, RuntimeFuture, Sequence,
-    Shared, TaskStatus, TimerProvenance,
+    Shared, TaskStatus, TimerContext, TimerProvenance,
 };
 use crate::ActionTask;
 use crate::effect::UnscopedCancellationIdentity;
@@ -44,10 +44,12 @@ pub(crate) fn timer_command_avoids_discarded_reply_allocation() {
     let id = prepared.id();
     let provenance = TimerProvenance {
         scope,
-        lineage: Arc::clone(&lineage),
         task: prepared.sender_token(),
-        generations: prepared.generation_tokens(),
-        operations: prepared.operation_ancestry(),
+        context: TimerContext {
+            lineage: Arc::clone(&lineage),
+            generations: prepared.generation_tokens(),
+            operations: prepared.operation_ancestry(),
+        },
     };
     actor.registry.register_actor(prepared);
     lineage.finish_registration();
@@ -167,10 +169,12 @@ fn assert_keyed_timer_provenance_budget() {
         let before = dhat::HeapStats::get();
         let timer = TimerProvenance {
             scope,
-            lineage: Arc::clone(&lineage),
             task: prepared.sender_token(),
-            generations: prepared.generation_tokens(),
-            operations: prepared.operation_ancestry(),
+            context: TimerContext {
+                lineage: Arc::clone(&lineage),
+                generations: prepared.generation_tokens(),
+                operations: prepared.operation_ancestry(),
+            },
         };
         let timer_ready = dhat::HeapStats::get();
         let command = Actor::<(), ()>::timer_action_command((), &timer);

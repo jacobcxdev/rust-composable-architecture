@@ -55,6 +55,22 @@ pub(super) struct Receiver<T>(
     Arc<Channel<T>>,
 );
 
+/// Lets the runtime revoke a borrowed actor without taking that actor back.
+pub(super) struct Retirement<T>(Arc<Channel<T>>);
+
+impl<T> Retirement<T> {
+    /// Closes admission before publishing failure. Detach all commands before
+    /// the first wake so an unwind also releases the rest of the backlog.
+    pub(super) fn reject(&self, on_closed: impl FnOnce(), reject: impl FnMut(T)) {
+        let mut waiting = VecDeque::new();
+        self.0.close(|| {
+            waiting = std::mem::take(&mut *self.0.lock());
+            on_closed();
+        });
+        waiting.into_iter().for_each(reject);
+    }
+}
+
 /// Preallocates a nonempty bounded queue with one ingress and one actor endpoint.
 pub(super) fn bounded<T>(capacity: NonZeroUsize) -> (Sender<T>, Receiver<T>) {
     let channel = Arc::new(Channel {
@@ -126,6 +142,15 @@ impl<T> Sender<T> {
         let mut message = Some(value);
         let mut listener: Option<event_listener::EventListener> = None;
         poll_fn(move |context| {
+            // Consume the wake before taking a slot, so admission cannot
+            // pass it to a second sender. On Full, check the listener again:
+            // replacing a waker can free and refill a slot during this poll.
+            if let Some(waiting) = listener.as_mut()
+                && message.is_some()
+                && Pin::new(waiting).poll(context).is_ready()
+            {
+                listener = None;
+            }
             while let Some(value) = message.take() {
                 match self.try_send_map(value, make) {
                     Ok(()) => {
@@ -169,6 +194,20 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Shares terminal authority without adding a producer or a second consumer.
+    pub(super) fn retirement(&self) -> Retirement<T> {
+        Retirement(Arc::clone(&self.0))
+    }
+
+    /// Reserves the next turn for the sole consumer if no earlier command exists.
+    ///
+    /// The consumer must retain exclusive access until it completes the turn.
+    /// Later senders can enqueue as soon as this check releases the queue lock.
+    pub(super) fn is_idle(&self) -> bool {
+        let queue = self.0.lock();
+        queue.is_empty() && !self.0.closed.load(Ordering::Relaxed)
+    }
+
     /// Removes the oldest payload and notifies capacity interest outside the lock.
     ///
     /// Queued values remain readable after closure. A panicking producer waker
@@ -224,7 +263,9 @@ impl<T> Channel<T> {
         impl Drop for NotifySenders<'_> {
             fn drop(&mut self) {
                 if let Some(event) = self.0 {
-                    event.notify(usize::MAX);
+                    super::command::notify_on_shutdown(std::thread::panicking(), || {
+                        event.notify(usize::MAX);
+                    });
                 }
             }
         }

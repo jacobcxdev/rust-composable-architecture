@@ -112,15 +112,18 @@ macro_rules! assay {
 
         /// Runs the same cardinality and outcome matrix for this carrier.
         pub(super) fn exercise() {
-            for descendants in [0, 1, 8] {
-                for case in [Case::RootBaseline, Case::Plain, Case::Consumed, Case::Rejected] {
-                    run(descendants, case);
-                }
+            // Count the whole driver turn. Transferring the output adds ten
+            // allocations at commit, before the separate output transaction.
+            for (descendants, root, removal) in [(0, 9, 14), (1, 11, 17), (8, 18, 23)] {
+                run(descendants, Case::RootBaseline, root);
+                run(descendants, Case::Plain, removal);
+                run(descendants, Case::Consumed, removal + 10);
+                run(descendants, Case::Rejected, removal);
             }
         }
 
         #[expect(clippy::too_many_lines, reason = "One removal cost assay preserves descendant disposal, transfer and teardown measurement boundaries")]
-        fn run(descendants: usize, case: Case) {
+        fn run(descendants: usize, case: Case, expected_blocks: u64) {
             let driver = Driver::default();
             let gate = TransactionGate::<State, ()>::new();
             let drops = Arc::new(AtomicUsize::new(0));
@@ -250,7 +253,7 @@ macro_rules! assay {
             let transferred = if matches!(case, Case::Rejected) { foreign } else { output.clone() };
 
             // Publication owns one terminal-receipt Arc for each selected gated boundary.
-            let task = if matches!(case, Case::RootBaseline) {
+            let (task, commit) = if matches!(case, Case::RootBaseline) {
                 let (future, creation) = measure(|| store.send(()));
                 let mut future = std::pin::pin!(future);
                 let (pending, admission) = measure(|| support::poll(future.as_mut()));
@@ -265,10 +268,9 @@ macro_rules! assay {
                     panic!("root committed")
                 };
                 assert_eq!((creation, release, completion), ((0, 0), (0, 0), (0, 0)));
-                assert_eq!((admission.0, publication.0), (1, 4));
-                assert_eq!(commit.0, if descendants == 8 { 23 } else { 15 });
+                assert_eq!((admission.0, publication.0), (1, 3));
                 assert!(gate.acknowledge(boundary));
-                task
+                (task, commit)
             } else {
                 let (future, creation) = measure(|| {
                     parent.remove_child(
@@ -322,16 +324,16 @@ macro_rules! assay {
                     panic!("removal committed")
                 };
                 assert_eq!((creation, release, completion), ((0, 0), (0, 0), (0, 0)));
-                assert_eq!((admission.0, publication.0), (4, 7));
-                // Observed whole-driver budgets, not a claim of production-only cost.
-                let expected = if descendants == 8 { 29 } else { 21 };
-                assert_eq!(
-                    commit.0,
-                    expected + if matches!(case, Case::Consumed) { 12 } else { 0 }
-                );
+                assert_eq!((admission.0, publication.0), (4, 6));
                 assert!(gate.acknowledge(boundary));
-                task
+                (task, commit)
             };
+            assert_eq!(
+                commit.0,
+                expected_blocks,
+                "{} {case:?} with {descendants} descendants",
+                $carrier
+            );
             assert_eq!(retired.load(Ordering::SeqCst), descendants);
             if matches!(case, Case::Consumed) {
                 let (_, pending_output) = measure(|| {
@@ -355,7 +357,7 @@ macro_rules! assay {
                 // Typed inspections reuse the boolean reservation; output admission
                 // no longer recaptures the source authority's Vec and Arc ancestry.
                 assert_eq!((origin_inspection, value_inspection), ((0, 0), (0, 0)));
-                assert_eq!((pending_output.0, consumed.0), (16, 12));
+                assert_eq!((pending_output.0, consumed.0), (14, 8));
                 assert_eq!(release, (0, 0));
                 assert!(gate.acknowledge(boundary));
             }

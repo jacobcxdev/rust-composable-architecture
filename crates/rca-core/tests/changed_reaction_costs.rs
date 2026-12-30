@@ -263,10 +263,14 @@ fn phases(hooks: Hooks) {
     let (value, _, task) = unchanged.into_parts();
     assert_eq!(value, 0);
     assert!(task.is_finished());
+    // One membership read per collection, plus both samples of each active hook.
+    let expected_reads = 1 + hooks.count() * 2;
+    assert_eq!(no_op.work[0], expected_reads);
     assert_eq!(no_op.work[4], hooks.count() * 2);
     assert_eq!(no_op.work[5], 0);
     drop(task);
     let (task, changed_send) = measure(&counts, || driver.finish(child.send(())).unwrap());
+    assert_eq!(changed_send.work[0], expected_reads);
     assert_eq!(changed_send.work[4], hooks.count() * 2);
     assert_eq!(changed_send.work[5], usize::from(hooks.count() != 0));
     assert_eq!(
@@ -287,6 +291,7 @@ fn phases(hooks: Hooks) {
     let (value, _, task) = unchanged.into_parts();
     assert_eq!(value, 1);
     assert!(task.is_finished());
+    assert_eq!(warm_no_op.work[0], expected_reads);
     assert_eq!(warm_no_op.work[4], hooks.count() * 2);
     assert_eq!(warm_no_op.work[5], 0);
     assert_eq!(counts.constructors.load(Ordering::Relaxed), WIDTH);
@@ -336,12 +341,17 @@ fn inputs(hooks: Hooks) {
     let counts = Arc::new(Counts::default());
     let (store, site) = fixture(hooks, &driver, &counts);
     let child = driver.finish(store.acquire(&site)).unwrap().unwrap();
+    let initial_reads = counts.snapshot()[0];
     for _ in 0..INPUTS {
         let task = driver.finish(child.send(())).unwrap();
         driver.finish(task.finish());
         assert!(task.is_finished());
         assert!(!task.is_cancelled());
     }
+    assert_eq!(
+        counts.snapshot()[0] - initial_reads,
+        (1 + 2 * hooks.count()) * INPUTS
+    );
     assert_eq!(driver.finish(child.read(|value| *value)).unwrap(), INPUTS);
     assert_eq!(
         counts.selectors.load(Ordering::Relaxed),

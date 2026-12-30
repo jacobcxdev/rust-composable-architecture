@@ -25,7 +25,12 @@ Choose the smallest test that distinguishes the proposed behaviour from the old 
 
 | Change | First check |
 | --- | --- |
+| Caller turns | Compare an idle turn with a queued one behind an admitted write. A read cannot overtake the write. A transaction gate can hide the direct path. See `crates/rca-core/tests/store_actor/caller.rs`. |
+| Effect replies | Check that a reply can cancel its own sequence before the next effect starts. A named reply must keep its operation alive. Start with the Cargo test arguments `-p rca-core --test store_actor -- caller::`. |
+| Replies and shutdown | Drop a wait after admission, then check the commit and the next reply. Try host loss and a failed wake. See `crates/rca-core/tests/store_actor/caller_handoff.rs` and `crates/rca-core/tests/store_actor/shutdown_wake.rs`. |
 | Keyed child lifetime | Remove a child while a reply is pending. Reuse its ID. Reject the old reply and accept the new one. See `crates/rca-test/tests/shared_keyed_composition.rs`. |
+| Keyed storage | Move an idle row before its first effect. Activate siblings out of order and check retirement order. See `crates/rca-core/src/composition/keyed/retirement_tests.rs`. |
+| Cancellation keys | Mix a reusable key and an equal ordinary ID in one scope. A different ID with the same hash must survive. Check `crates/rca-core/src/effect/cancellation.rs`. |
 | Cancellation inheritance | Hold the child effect pending. Cancel its inherited or explicit key, then release it. See `crates/rca-core/tests/cancellation_handoff.rs`. |
 | A borrow or trait bound | Pair a passing caller with a caller that fails at the intended operation. Use the owning suite in `docs/development/compiler-contract-testing.md`. |
 | A warning or deprecation | Keep the old caller compiling with the intended warning. Check that its replacement compiles without the warning. |
@@ -41,6 +46,7 @@ For Markdown, use `CONTRIBUTING.md#how-ci-selects-checks`. An edited package REA
 On macOS, use the repository's Cargo memory watchdog before compiling. If it stops a build, inspect its receipt. Do not bypass it.
 After the focused check, test the affected integration boundaries.
 For a performance change, choose a public workload from `docs/development/benchmarking.md` that exercises the affected path. Compare the same completed work, including cleanup.
+Check which constructor the workload uses. If it never takes the new path, measure that path separately with the same workload.
 An allocation count alone does not establish lower latency. See `docs/development/qualification.md` for the release gates.
 Keep runner profiles and raw measurements out of the public repository. Report any missing release check. A skipped job is not a fresh result; hosted CI alone does not establish native performance or full production coverage.
 

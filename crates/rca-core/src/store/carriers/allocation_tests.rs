@@ -127,7 +127,8 @@ fn measure_run_first_poll<C: Execution<(), ()>>(
             operations: prepared.operation_ancestry(),
         };
         let leaf = make_leaf();
-        let mut future = C::register_effect(&mut registry, prepared, leaf, Weak::new(), provenance);
+        let mut future =
+            C::register_effect(&mut registry, prepared, leaf, Weak::new(), provenance, None);
         lineage.finish_registration();
 
         let before = dhat::HeapStats::get();
@@ -180,7 +181,8 @@ fn measure<C: Execution<(), ()>>(
         let leaf = make_leaf();
 
         let before = dhat::HeapStats::get();
-        let future = C::register_effect(&mut registry, prepared, leaf, Weak::new(), provenance);
+        let future =
+            C::register_effect(&mut registry, prepared, leaf, Weak::new(), provenance, None);
         let after = dhat::HeapStats::get();
         let cost = (
             after.total_blocks - before.total_blocks,

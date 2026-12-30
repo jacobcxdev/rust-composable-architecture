@@ -1327,6 +1327,8 @@ fn local_distinct_projection_suppresses_equal_values_and_releases_owned_captures
 enum CancellationKind {
     Coexist,
     Replace,
+    Reuse,
+    ReplaceWithKey,
     OtherType,
 }
 
@@ -1338,11 +1340,12 @@ enum CancellationAction {
         kind: CancellationKind,
     },
     Cancel,
+    CancelWithKey,
     Record(Rc<usize>),
 }
 
 /// Keeps pending effect values alive until explicit completion or cancellation.
-struct CancellableFeature;
+struct CancellableFeature(rca_core::CancellationKey);
 
 impl Feature for CancellableFeature {
     type State = Vec<usize>;
@@ -1372,10 +1375,13 @@ impl Feature for CancellableFeature {
                 context.effect(match kind {
                     CancellationKind::Coexist => effect.cancellable(7_u8),
                     CancellationKind::Replace => effect.cancellable_in_flight(7_u8),
+                    CancellationKind::Reuse => effect.cancellable_with(&self.0),
+                    CancellationKind::ReplaceWithKey => effect.cancellable_in_flight_with(&self.0),
                     CancellationKind::OtherType => effect.cancellable(7_u16),
                 });
             }
             CancellationAction::Cancel => context.effect(Effect::cancel(7_u8)),
+            CancellationAction::CancelWithKey => context.effect(Effect::cancel_with(&self.0)),
             CancellationAction::Record(value) => state.push(**value),
         }
     }
@@ -1384,7 +1390,8 @@ impl Feature for CancellableFeature {
 #[test]
 fn local_effect_cancellation_preserves_typed_generation_ownership() {
     let host = Host::new();
-    let store = Store::new(Vec::new(), CancellableFeature, host.runtime());
+    let feature = CancellableFeature(rca_core::CancellationKey::new(7_u8));
+    let store = Store::new(Vec::new(), feature, host.runtime());
     host.run(store.ready()).unwrap();
     let start = |value, kind| {
         let value = Rc::new(value);
@@ -1413,6 +1420,23 @@ fn local_effect_cancellation_preserves_typed_generation_ownership() {
     assert!(first_value.upgrade().is_none() && second_value.upgrade().is_none());
     assert!(!other.is_finished());
     assert!(other_value.upgrade().is_some());
+
+    // The same key can join, replace, and cancel work registered by ID.
+    let (raw, _, raw_value) = start(7, CancellationKind::Coexist);
+    let (joined, _, joined_value) = start(8, CancellationKind::Reuse);
+    assert!(!raw.is_finished() && !joined.is_finished());
+    let (latest, _, latest_value) = start(9, CancellationKind::ReplaceWithKey);
+    host.run(raw.finish());
+    host.run(joined.finish());
+    assert!(raw_value.upgrade().is_none() && joined_value.upgrade().is_none());
+    assert!(!latest.is_finished() && !other.is_finished());
+    let stop = host
+        .run(store.send(CancellationAction::CancelWithKey))
+        .unwrap();
+    host.run(stop.finish());
+    host.run(latest.finish());
+    assert!(latest_value.upgrade().is_none());
+    assert!(!other.is_finished());
 
     let (old, _, old_value) = start(4, CancellationKind::Coexist);
     let (also_old, _, also_old_value) = start(5, CancellationKind::Coexist);
@@ -1569,6 +1593,57 @@ fn local_run_factory_panic_is_deferred_and_releases_capture_on_owner() {
         assert!(task.is_finished());
         assert_eq!(drops.get(), 1);
     }
+}
+
+/// A fresh ID and an equal reusable key must govern the same unpolled work.
+#[test]
+fn local_replacement_releases_the_first_future_before_its_deadline() {
+    let host = Host::new();
+    let key = rca_core::CancellationKey::new(7_u8);
+    let polled = Rc::new(RefCell::new(Vec::new()));
+    let calls = Rc::clone(&polled);
+    let reducer = rca_core::local::Reduce::new(
+        move |state: &mut Vec<usize>, action: &Rc<usize>, _: &mut rca_core::ReduceContext<'_>| {
+            if **action > 2 {
+                state.push(**action);
+                return Effect::none();
+            }
+
+            let value = Rc::clone(action);
+            let calls = Rc::clone(&calls);
+            let delayed = Effect::future(async move {
+                calls.borrow_mut().push(*value);
+                Some(Rc::new(*value + 10))
+            })
+            .delay(Duration::from_millis(300));
+
+            if **action == 1 {
+                delayed.cancellable_in_flight(7_u8)
+            } else {
+                delayed.cancellable_in_flight_with(&key)
+            }
+        },
+    );
+    let store = Store::new(Vec::new(), reducer, host.runtime());
+    let input = Rc::new(1);
+    let capture = Rc::downgrade(&input);
+    let first = host.run(store.send(input)).unwrap();
+    host.advance_to(Duration::from_millis(100));
+    assert!(capture.upgrade().is_some());
+
+    let next = host.run(store.send(Rc::new(2))).unwrap();
+    host.run(first.finish());
+    assert!(capture.upgrade().is_none());
+    host.advance_to(Duration::from_millis(399));
+    assert!(!next.is_finished());
+    assert!(polled.borrow().is_empty());
+    assert!(host.run(store.read(Vec::is_empty)).unwrap());
+
+    host.advance_to(Duration::from_millis(400));
+    host.run(next.finish());
+    assert_eq!(*polled.borrow(), [2]);
+    assert_eq!(host.run(store.read(Clone::clone)).unwrap(), [12]);
+    host.run(store.shutdown()).unwrap();
 }
 
 #[test]

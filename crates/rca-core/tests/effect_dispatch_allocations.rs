@@ -107,10 +107,36 @@ fn single_task_registration_avoids_dispatch_and_launch_boxes() {
     );
 }
 
+/// Reusing a key pays only for the two nested effects, not three more IDs.
+fn reusing_a_key_allocates_only_the_effect_boxes() {
+    let key = rca_core::CancellationKey::new(String::from("save"));
+    let profiler = dhat::Profiler::builder().testing().build();
+    let before = dhat::HeapStats::get();
+    let effects = std::hint::black_box([
+        Effect::send(1).cancellable_with(&key),
+        Effect::send(2).cancellable_in_flight_with(&key),
+        Effect::cancel_with(&key),
+    ]);
+    let after = dhat::HeapStats::get();
+    drop(profiler);
+
+    assert_eq!(after.total_blocks - before.total_blocks, 2);
+    assert_eq!(
+        after.total_bytes - before.total_bytes,
+        2 * u64::try_from(std::mem::size_of_val(&effects[0])).unwrap()
+    );
+}
+
 /// Preserves the exact names of the isolated allocation cases.
-const CASES: &[(&str, fn())] = &[(
-    "single_task_registration_avoids_dispatch_and_launch_boxes",
-    single_task_registration_avoids_dispatch_and_launch_boxes,
-)];
+const CASES: &[(&str, fn())] = &[
+    (
+        "single_task_registration_avoids_dispatch_and_launch_boxes",
+        single_task_registration_avoids_dispatch_and_launch_boxes,
+    ),
+    (
+        "reusing_a_key_allocates_only_the_effect_boxes",
+        reusing_a_key_allocates_only_the_effect_boxes,
+    ),
+];
 
 include!("support/allocation_main.rs");

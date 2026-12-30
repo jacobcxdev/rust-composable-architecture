@@ -16,6 +16,7 @@ Cloning a `Store` gives you another handle to the same actor and state.
 | Where will the Store run? | Use | What the host supplies |
 | --- | --- | --- |
 | An existing Tokio application | `Store` with `TokioRuntime::current()` | A running Tokio runtime with timers enabled. Enable RCA's `tokio` feature for this adapter. |
+| A loop with many short actions and reads | [Consider `build_for_caller()`](#let-a-caller-run-a-short-turn) after measuring | Keep the runtime running. Callbacks must work on the actor, caller, and effect tasks. |
 | Another asynchronous host | `Store` with a shared `Runtime` | A [driver](#runtime-driver) that runs accepted tasks. State and work must meet Rust's `Send` bounds so they can move between threads. |
 | One owner thread, with values such as `Rc` that cannot move between threads | `local::Store` with `local::Runtime` | An owner-thread driver and RCA's `local` feature. A single-thread Tokio runtime alone does not remove `Store`'s `Send` bounds. |
 | An application test | `TestStore` | The test runs ready work and advances the clock. See [testing](testing.md). |
@@ -49,11 +50,13 @@ The actor owns the reducer, state, dependency environment, timers, and records o
 1. The actor records the action's source and cancellation generation. A generation distinguishes old work from its replacement.
 2. It calls the reducer with `&mut State`, `&Action`, and `&mut ReduceContext`. It invalidates departed child scopes and refreshes their handles.
 3. It increases the commit version and prepares the returned work. It registers that work in source order without running it.
-4. It publishes the values selected by observers. It replies to the sender with an `ActionTask` for this action and its tracked work.
+4. It publishes the values selected by observers. The action has now committed.
 5. It hands the prepared tasks to the runtime. The driver cannot poll a task inside `spawn` itself.
 
-The reply goes out before the handoff. The caller need not resume before a task starts.
-Nor does the reply prove that an independent observer processed the new value.
+For a queued send, the Store replies with an `ActionTask` before the handoff.
+For a [direct caller turn](#let-a-caller-run-a-short-turn), the Store hands off prepared work before returning the task.
+In either case, work can start before the sender resumes.
+The reply does not prove that an independent observer processed the new value.
 If that result matters, wait for the consumer's own acknowledgement.
 
 The reducer cannot await. The actor owns state until it drops the state or returns it through [final state extraction](#terminal-owned-state-extraction).
@@ -125,6 +128,38 @@ Its return does not publish a Store change or notify Store observers.
 If the application needs tracked work to end, await the receipt, then await the task's `finish` before extraction.
 Keep the host running until shutdown completes. Native event loops, thread-bound resources, and operating-system services have [additional requirements](integration-boundaries.md).
 
+### Let a caller run a short turn
+
+Start with an ordinary `Store`. If your loop spends more time waiting for the Store than processing each action, try
+`Store::builder(state, feature, runtime).build_for_caller()?`. This returns a `CallerStore`.
+It uses one actor and one state, even when several tasks share it.
+
+If the actor is idle, your task can run the transaction as you await `send` or `read`.
+If `Effect::future` returns an action, the effect task can also process that reply on the idle actor.
+For example, the task that fetches search results can update the state before it exits.
+Replies that belong to a named operation or a group of effects in a sequence still enter the queue.
+
+Earlier commands keep their place. If the actor is busy, a timer is due, or the caller has used its turn allowance, RCA queues the command.
+A test gate that can pause a transaction keeps all turns on the actor task.
+Do not rely on any transaction running inline. Keep the runtime running.
+
+- `send(action).await` still confirms that the Store committed the action. Await the returned task's `finish()` to wait for the work it started.
+- `read(query).await` still reads state in command order. A rejected operation returns `StoreStopped`.
+- `handle()` borrows the ordinary Store. Use it for observation, child handles, or shutdown. Clone it to give another task queued access to the same state.
+
+If a callback relies on task-local values from the actor task, keep the ordinary Store.
+With a `CallerStore`, reducers, queries, and observation selectors can run on other tasks.
+A long callback delays other users of the same Store.
+If a callback panics, the Store stops and the panic unwinds on the task that ran the callback.
+The runtime still runs effects and drives timers. This option does not remove the `Send` bounds or guarantee a synchronous reply.
+
+Callers share a limit on consecutive direct turns. Once they reach it, the runtime must drive the actor again.
+When a caller queues a command, RCA can reuse empty reply storage for repeated sends and reads.
+It does not cache the previous result. A different query, a large value, or overlapping requests can still allocate.
+See the [caller tests](../../crates/rca-core/tests/store_actor/caller.rs) for ordering and shutdown,
+the [handoff tests](../../crates/rca-core/tests/store_actor/caller_handoff.rs) for abandoned requests,
+and the [timer tests](../../crates/rca-core/tests/timers.rs) for cancellation while a caller holds the actor.
+
 ## Effects
 
 An `Effect` describes work for the Store to start after commit.
@@ -140,7 +175,7 @@ The runtime decides when a ready task runs.
 | `send_after`, `send_at`, `delay`, `interval` | Schedule work using the Store clock. See [time](#time). |
 | `cancel` | Cancels all live generations for one typed identity. |
 | `cancellable` | Associates an effect with a cancellation identity. |
-| `cancellable_in_flight` | Cancels old generations, then starts the replacement. |
+| `cancellable_in_flight` | Requests cancellation of earlier work before registering the replacement. |
 
 The shared Store requires `Send + 'static` captures. A [Local Store](local-composition.md) can run an effect with non-`Send` captures on its owner thread.
 Both runtimes use cooperative scheduling: a future that blocks or never yields can prevent other work from running.
@@ -165,7 +200,8 @@ Constructing or mapping the effect can still do immediate work. Put the client c
 A relative delay starts when its element in the sequence starts, not when the application builds it.
 If the original deadline must survive surrounding delays or sequences, use `Effect::send_at(deadline, action)`.
 Derive the deadline from that runtime's `now()`. RCA neither compares nor converts clock origins.
-If the deadline has passed before the effect starts, the action becomes eligible through the normal actor queue.
+If the deadline has passed when the effect starts, the actor can deliver the action in its next timer batch.
+It does not need space in the mailbox.
 It cannot arrive early, but can arrive late. `MonotonicInstant::MAX` stays pending until cancellation or shutdown.
 
 A cancellation ID **outside** the delay owns the wait and the later work. An ID **inside** registers only after the wait.
@@ -186,6 +222,27 @@ The [delayed-child tests](../../crates/rca-core/tests/delayed_scope_retirement.r
 
 A cancellation ID lets an application stop one operation without stopping unrelated work.
 A child scope identifies the lifetime of one installed child, not just its application ID.
+
+### Reuse a cancellation ID
+
+Start with an ordinary ID such as `SearchRequestId`. If you use it on every edit,
+create `let search = CancellationKey::new(SearchRequestId);` once when you build the reducer.
+Keep the key with the reducer, not in the state you display or save.
+Each use shares the ID instead of hashing it and allocating a new copy.
+
+| To… | Return… |
+| --- | --- |
+| Let requests run together | `work.cancellable_with(&search)` |
+| Replace an earlier request, including its wait | `work.delay(pause).cancellable_in_flight_with(&search)` |
+| Stop all requests in this group | `Effect::cancel_with(&search)` |
+
+`Effect::cancel(SearchRequestId)` still works. The Store matches the ID's type and value in the current scope.
+[Two children can share a key](../../crates/rca-test/tests/shared_keyed_composition.rs) without cancelling each other's work.
+A replacement does not wait for the previous task to exit. It cannot undo an external write.
+
+The key owns the ID. Keep its equality and hash stable until all keys and work release it.
+Dropping the key does not cancel anything. Use ordinary IDs for one-off requests or when each edit needs a different ID.
+Local effects use the same key type. Named operations have their own IDs.
 
 ### Domain-owned request deadlines
 
@@ -384,8 +441,10 @@ It cannot skip child installation, satisfy an earlier failed expectation, turn o
 
 ## Panic and failure
 
-Production RCA does not catch a panic from a reducer, selector, or effect. The executor's panic policy applies.
-On unwind, RCA closes the affected Store, drops its state and effect captures, and rejects later work.
+RCA does not recover from a panic in a reducer, selector, or effect. The executor's panic policy applies.
+If a reducer or selector panics, the panic continues on the task running that turn.
+With a [`CallerStore`](#let-a-caller-run-a-short-turn), this can be a caller or an effect task.
+On unwind, RCA closes the affected Store and rejects later work. The host can still be releasing effect captures.
 The [Tokio panic tests](../../crates/rca-tokio/tests/panic_subprocess.rs) exercise all three cases.
 Operational failures are different: Store errors provide classification methods and captured backtraces.
 

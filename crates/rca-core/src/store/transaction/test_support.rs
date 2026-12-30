@@ -25,11 +25,10 @@ pub(in crate::store) struct Host<S, A, C: Execution<S, A>> {
     pub(in crate::store) mounts: Vec<Box<C::Mount>>,
     pub(in crate::store) handles: HandleRegistryCore<C::HandleSelector>,
     pub(in crate::store) version: u64,
-    pub(in crate::store) task_groups: HashMap<TaskId, Arc<WorkGroup>>,
-    pub(in crate::store) sequence_waits: HashMap<SequenceId, TaskId>,
-    pub(in crate::store) sequences: HashMap<SequenceId, Sequence<DeferredQueue<S, A, C>>>,
+    pub(in crate::store) task_groups: IdMap<Continuation<A, C::Effects>>,
+    pub(in crate::store) sequences: IdMap<Sequence<DeferredQueue<S, A, C>>>,
     pub(in crate::store) next_sequence: SequenceId,
-    pub(in crate::store) timers: TimerQueue<TimerPayload<S, A, C>>,
+    pub(in crate::store) timers: TimerQueue<TimerPayload<S, A, C>, TimerContext>,
     pub(in crate::store) observations: ObservationRegistryCore<S, C::ObservationEntry>,
     pub(in crate::store) lifecycle: Arc<super::super::lifecycle::Lifecycle>,
 }
@@ -56,9 +55,8 @@ impl<S: 'static, A: 'static, C: Execution<S, A>> Host<S, A, C> {
             mounts: Vec::new(),
             handles: HandleRegistryCore::new(),
             version: 0,
-            task_groups: HashMap::new(),
-            sequence_waits: HashMap::new(),
-            sequences: HashMap::new(),
+            task_groups: IdMap::default(),
+            sequences: IdMap::default(),
             next_sequence: 0,
             timers: TimerQueue::new(),
             observations: ObservationRegistryCore::new(),
@@ -81,6 +79,7 @@ impl<S: 'static, A: 'static, C: Execution<S, A>> Host<S, A, C> {
             dependencies: &mut self.dependencies,
             issues: &self.issues,
             ingress: &self.weak,
+            caller: None,
             registry: &mut self.registry,
             scopes: &mut self.scopes,
             mounted: &mut self.mounted,
@@ -90,7 +89,6 @@ impl<S: 'static, A: 'static, C: Execution<S, A>> Host<S, A, C> {
             control: &self.control,
             commit_version: &mut self.version,
             task_groups: &mut self.task_groups,
-            sequence_waits: &mut self.sequence_waits,
             sequences: &mut self.sequences,
             next_sequence_id: &mut self.next_sequence,
             timers: &mut self.timers,
@@ -155,7 +153,17 @@ impl<S: 'static, A: 'static, C: Execution<S, A>> Host<S, A, C> {
         let mut launches = Launches::default();
         for task in terminal {
             self.parts().remove_task_timer(task.id);
-            self.parts().complete_task(task, &mut launches);
+            if !self.task_groups.is_empty()
+                && let Some(group) = self
+                    .parts_with_stamp(())
+                    .resume_continuation(task, &mut launches)
+            {
+                self.parts().complete_group_member(
+                    group,
+                    task.status != TaskStatus::Completed,
+                    &mut launches,
+                );
+            }
         }
         launches
     }

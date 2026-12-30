@@ -36,7 +36,7 @@ pub(in crate::store) fn record_inspected(count: usize) {
 pub(in crate::store) fn record_moved(count: usize) {
     record(1, count);
 }
-/// Counts all sibling tokens scanned, including siblings outside the measured collection.
+/// Counts tokens visited by walking the old ring to preserve unselected slots.
 pub(in crate::store) fn record_ring(count: usize) {
     record(2, count);
 }
@@ -310,6 +310,7 @@ fn run(profile: Profile, count: usize, sibling_count: usize) {
             std::array::from_fn(|index| before[index] - before_mutation[index]);
         METADATA.with(|value| value.set([0; 3]));
         let mut transitions = ScopeTransitionBatch::default();
+        let storage = mounts.as_ptr();
         let ((), reconcile) = measure(|| {
             super::nested::reconcile_roster::<State, (), Shared>(
                 &mut mounts,
@@ -439,12 +440,24 @@ fn run(profile: Profile, count: usize, sibling_count: usize) {
             assert!(nodes.iter().all(|node| scopes.is_current(node.scope())));
         }
         if phase == 2 && count > 1 {
-            assert!(
-                metadata[2] >= count + sibling_count,
-                "full mixed sibling scan is measured"
-            );
+            if sibling_count == 0 {
+                assert_eq!(metadata[2], 0, "a complete roster needs no old ring walk");
+            } else {
+                assert!(
+                    metadata[2] >= count + sibling_count,
+                    "a mixed ring must preserve unselected slots"
+                );
+            }
         }
         if matches!(phase, 1 | 3 | 5) {
+            assert_eq!(
+                mounts.as_ptr(),
+                storage,
+                "unchanged roster kept its storage"
+            );
+            if profile == Profile::NoChildren && sibling_count == 0 {
+                assert_eq!(reconcile, (0, 0), "retaining leaves needs no scratch space");
+            }
             assert_eq!(
                 metadata[1..],
                 [0, 0],
@@ -529,6 +542,15 @@ pub(crate) fn keyed_collection_costs() {
             (0, 0),
             "empty and singleton relinks need no membership storage"
         );
+    }
+    let sibling = scopes.mount(
+        parent,
+        ScopeRegistry::node(&mut ScopeSlot::new()),
+        ScopeIdentity::unit(),
+    );
+    for order in [[child, sibling], [sibling, child]] {
+        let ((), costs) = measure(|| scopes.relink_native_children(parent, &order));
+        assert_eq!(costs, (0, 0), "a complete order needs no temporary storage");
     }
     run(Profile::NoChildren, 0, 0);
     for count in [1, 64] {

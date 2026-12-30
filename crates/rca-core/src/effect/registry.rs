@@ -7,18 +7,23 @@
 //! Named operation leases also cover queued commands and deferred work, so a
 //! terminal task does not by itself prove that its named operation has finished.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(test, loom))]
+use loom::sync::atomic::AtomicBool as AbortFlag;
+#[cfg(not(all(test, loom)))]
+use std::sync::atomic::AtomicBool as AbortFlag;
+use std::task::{Context, Poll};
+
 use crossbeam_utils::atomic::AtomicCell;
-use futures_util::future::{AbortHandle, AbortRegistration, Abortable, FutureExt};
 use triomphe::ThinArc;
 
 use super::CancellationIdentity;
-use super::lineage::{ControlWake, LineageState, LineageWork};
+use super::lineage::{ControlWake, LineageState, LineageWork, WakerSlot};
 use super::operation::{
     ManagedPoll, OperationAncestry, OperationStatus, OperationWait, OperationWork,
 };
@@ -169,13 +174,155 @@ struct GenerationRecord {
     completion: Option<Arc<LineageState>>,
 }
 
+/// User keys keep randomised hashing when more than one is active.
+type CancellationKeys = Active<CancellationIdentity, CancellationEntry, std::hash::RandomState>;
+
+/// Task and generation IDs are assigned by the actor, never by the caller.
+type Assigned<T> = Active<u64, T, std::hash::BuildHasherDefault<crate::id_map::IdHasher>>;
+
+/// Keeps one live record in place. Simultaneous records use the table,
+/// so out-of-order completion never requires a linear search.
+struct Active<K, V, S> {
+    /// A slot for the common case of a single task or replaceable key.
+    first: Option<(K, V)>,
+    /// Fills only when two records overlap.
+    others: HashMap<K, V, S>,
+}
+
+impl<K, V, S: Default> Default for Active<K, V, S> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            others: HashMap::default(),
+        }
+    }
+}
+
+impl<V> Assigned<V> {
+    /// The actor allocates each ID once, so a new ID cannot be in either slot.
+    fn insert(&mut self, id: u64, value: V) {
+        if self.first.is_none() {
+            self.first = Some((id, value));
+        } else {
+            self.others.insert(id, value);
+        }
+    }
+}
+
+impl CancellationKeys {
+    /// A generation's last holder can retire its key in the same lookup.
+    fn remove_if(
+        &mut self,
+        key: &CancellationIdentity,
+        retire: impl FnOnce(&mut CancellationEntry) -> bool,
+    ) {
+        if let Some((id, entry)) = &mut self.first
+            && key == id
+        {
+            if retire(entry) {
+                self.first = None;
+            }
+        } else if !self.others.is_empty()
+            && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.others.entry(key.clone())
+            && retire(entry.get_mut())
+        {
+            entry.remove();
+        }
+    }
+
+    /// A free first slot is safe to fill only when the key is absent elsewhere.
+    fn get_or_insert_with(
+        &mut self,
+        key: &CancellationIdentity,
+        create: impl FnOnce() -> CancellationEntry,
+    ) -> &mut CancellationEntry {
+        if self.is_empty() {
+            return &mut self.first.insert((key.clone(), create())).1;
+        }
+        if let Some((id, entry)) = &mut self.first
+            && key == id
+        {
+            return entry;
+        }
+        self.others.entry(key.clone()).or_insert_with(create)
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Active<K, V, S> {
+    /// Finds the record without assuming it still exists.
+    fn get(&self, key: &K) -> Option<&V> {
+        match &self.first {
+            Some((id, value)) if key == id => Some(value),
+            _ => self.others.get(key),
+        }
+    }
+
+    /// Checks the full key, even if its cached hash matches.
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        match &mut self.first {
+            Some((id, value)) if id == key => Some(value),
+            _ => self.others.get_mut(key),
+        }
+    }
+
+    /// Retires a record without moving its siblings.
+    fn remove(&mut self, key: &K) -> Option<V> {
+        if let Some((_, value)) = self.first.take_if(|(id, _)| key == id) {
+            Some(value)
+        } else {
+            self.others.remove(key)
+        }
+    }
+
+    /// Runs named operation maintenance once per record.
+    fn retain(&mut self, mut keep: impl FnMut(&mut V) -> bool) {
+        self.first.take_if(|(_, value)| !keep(value));
+        self.others.retain(|_, value| keep(value));
+    }
+
+    /// Counts both storage locations.
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.others.len()
+    }
+
+    /// Checks if every record has retired.
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.others.is_empty()
+    }
+
+    /// Visits each record and its key without promising an order.
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.first
+            .iter()
+            .map(|(id, value)| (id, value))
+            .chain(&self.others)
+    }
+
+    /// Visits each record once.
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.iter().map(|(_, value)| value)
+    }
+}
+
+#[cfg(test)]
+impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> std::ops::Index<&K>
+    for Active<K, V, S>
+{
+    type Output = V;
+
+    fn index(&self, index: &K) -> &Self::Output {
+        self.get(index).expect("registered key")
+    }
+}
+
 /// Groups concurrent generations of one cancellation identity.
 struct CancellationEntry {
     /// Stable identity for test snapshots without formatting the user's key.
     #[cfg(feature = "test-util")]
     diagnostic_id: u64,
     /// Generation IDs are unique within this registry, including replacements.
-    active: HashMap<u64, GenerationRecord>,
+    active: Assigned<GenerationRecord>,
 }
 
 /// Records the first terminal signal published for a registered task.
@@ -202,6 +349,10 @@ pub(crate) enum TaskStatus {
 pub(crate) struct TaskCompletion {
     /// Only the first transition away from `Running` succeeds.
     status: AtomicCell<TaskStatus>,
+    /// Requests cancellation. A running actor still waits for the runtime to report exit.
+    aborted: AbortFlag,
+    /// Only the runtime poller waits here, never an `ActionTask` listener.
+    poller: WakerSlot,
     /// Actor notification is separate from causal completion notification.
     control: Arc<ControlWake>,
 }
@@ -211,8 +362,23 @@ impl TaskCompletion {
     fn new(control: Arc<ControlWake>) -> Arc<Self> {
         Arc::new(Self {
             status: AtomicCell::new(TaskStatus::Running),
+            aborted: AbortFlag::new(false),
+            poller: WakerSlot::default(),
             control,
         })
+    }
+
+    /// Wakes the runtime poller without publishing a terminal status.
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(poller) = self.poller.take() {
+            poller.wake();
+        }
+    }
+
+    /// Checks for cancellation within the last user poll, including scope removal.
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
     }
 
     /// Checks the task-status part of effect-action authority.
@@ -251,6 +417,8 @@ struct CompletionGuard<W = OperationWork> {
     completion: Arc<TaskCompletion>,
     /// Prevents normal completion from being replaced by a drop status.
     terminal: bool,
+    /// Whether this runtime task has already registered an abort waker.
+    registered: bool,
     /// Named work is owned here, not by an already-completed runtime future.
     operations: Option<W>,
 }
@@ -261,6 +429,7 @@ impl<W> CompletionGuard<W> {
         Self {
             completion,
             terminal: false,
+            registered: false,
             operations: Some(operations),
         }
     }
@@ -286,24 +455,63 @@ impl<W> Drop for CompletionGuard<W> {
     }
 }
 
-/// Wraps a concrete future without boxing it separately from its completion guard.
-///
-/// `Map` destroys its inner `Abortable` before invoking the terminal callback and
-/// drops that inner field before the callback on abandonment. Both paths keep
-/// captured payload destruction ahead of completion publication.
-fn track_completion<W>(
-    future: impl Future<Output = ()>,
-    registration: AbortRegistration,
-    mut guard: CompletionGuard<W>,
-) -> impl Future<Output = ()> {
-    Abortable::new(future, registration).map(move |result| {
-        let status = if result.is_ok() {
+pin_project_lite::pin_project! {
+    /// Drops the pinned input before the guard, even if the runtime never polls it.
+    struct Tracked<F, W> {
+        // A terminal poll must destroy the input before signalling completion.
+        #[pin]
+        future: Option<F>,
+        // A completed wrapper no longer owns a signal or named work.
+        guard: Option<CompletionGuard<W>>,
+    }
+}
+
+impl<F: Future<Output = ()>, W> Future for Tracked<F, W> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        let guard = this.guard.as_mut().expect("cannot poll a completed task");
+        let signal = &guard.completion;
+        let status = if signal.is_aborted() {
+            TaskStatus::Cancelled
+        } else if this
+            .future
+            .as_mut()
+            .as_pin_mut()
+            .expect("a running task owns its input")
+            .poll(cx)
+            .is_ready()
+        {
             TaskStatus::Completed
         } else {
+            // Abort may race with the poll or registration. A later request
+            // wakes this poller; the recheck covers an earlier request.
+            signal.poller.register(cx.waker(), &mut guard.registered);
+            if !signal.is_aborted() {
+                return Poll::Pending;
+            }
             TaskStatus::Cancelled
         };
+
+        // If the input's destructor unwinds, publish the panic now, even
+        // when the runtime retains the wrapper after catching that panic.
+        let mut guard = this.guard.take().expect("a running task owns its guard");
+        this.future.set(None);
         guard.finish(status);
-    })
+        Poll::Ready(())
+    }
+}
+
+/// Wraps a concrete future without boxing it separately from its completion guard.
+fn track_completion<W>(
+    future: impl Future<Output = ()>,
+    guard: CompletionGuard<W>,
+) -> impl Future<Output = ()> {
+    Tracked {
+        future: Some(future),
+        guard: Some(guard),
+    }
 }
 
 /// Retains actor bookkeeping and causal work until terminal harvesting.
@@ -323,32 +531,41 @@ struct TaskNode {
 /// Distinguishes runtime cancellation from synchronously owned actor timers.
 enum TaskAuthority {
     /// Requests abort; the runtime wrapper normally acknowledges actual exit.
-    Runtime(AbortHandle),
-    /// The actor destroys the timer payload and publishes its terminal state.
+    Runtime,
+    /// The actor owns the timer. Cancellation can precede removal of the payload.
     Actor,
 }
 
 /// Monotone task identity local to one registry.
 pub(crate) type TaskId = u64;
 
-/// Returns a harvested outcome to the actor's timer and work-group bookkeeping.
+/// Reports a task outcome to the actor.
+///
+/// The registry reports final outcomes. A test gate can also hold a tentative
+/// timer outcome until the actor checks whether cancellation took precedence.
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalTask {
-    /// Identity of the node already removed from the registry.
+    /// Identifies the task in the registry.
     pub(crate) id: TaskId,
-    /// Final disposition after resolving a concurrent cancellation request.
+    /// Outcome at the point of collection.
     pub(crate) status: TaskStatus,
 }
 
-/// Keeps zero or one harvested outcomes inline on the ready-effect path.
+/// Holds registry outcomes in task-ID order or gated timer outcomes in due order.
 ///
 /// Larger batches retain a preallocated result vector, including insertion before
-/// node destruction. The registry returns outcomes in ascending task-ID order.
-pub(crate) enum TerminalTasks {
-    /// Common empty or single-completion result without a result allocation.
-    Inline(Option<TerminalTask>),
-    /// Multiple outcomes whose storage is reserved before removing task nodes.
-    Batch(Vec<TerminalTask>),
+/// node destruction.
+pub(crate) type TerminalTasks = TaskBatch<TerminalTask>;
+
+/// Actor-owned timers to remove after the cancellation pass has finished.
+pub(crate) type CancelledTimers = TaskBatch<TaskId>;
+
+/// Keeps the common case of a single task or no tasks on the stack.
+pub(crate) enum TaskBatch<T> {
+    /// Stores at most one item without allocating.
+    Inline(Option<T>),
+    /// Holds two or more items, or reserved space for a known batch.
+    Batch(Vec<T>),
 }
 
 /// Returns one control pass's terminal work and optional diagnostic transition.
@@ -360,9 +577,9 @@ pub(crate) struct ControlResult {
     pub(crate) cancellation_applied: bool,
 }
 
-impl TerminalTasks {
+impl<T> TaskBatch<T> {
     /// Appends an outcome, allocating only if a single inline result becomes a pair.
-    pub(crate) fn push(&mut self, task: TerminalTask) {
+    pub(crate) fn push(&mut self, task: T) {
         match self {
             Self::Inline(slot) => {
                 if let Some(first) = slot.take() {
@@ -376,8 +593,8 @@ impl TerminalTasks {
     }
 }
 
-impl std::ops::Deref for TerminalTasks {
-    type Target = [TerminalTask];
+impl<T> std::ops::Deref for TaskBatch<T> {
+    type Target = [T];
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -387,10 +604,9 @@ impl std::ops::Deref for TerminalTasks {
     }
 }
 
-impl IntoIterator for TerminalTasks {
-    type Item = TerminalTask;
-    type IntoIter =
-        std::iter::Chain<std::option::IntoIter<TerminalTask>, std::vec::IntoIter<TerminalTask>>;
+impl<T> IntoIterator for TaskBatch<T> {
+    type Item = T;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<T>, std::vec::IntoIter<T>>;
 
     fn into_iter(self) -> Self::IntoIter {
         let (single, batch) = match self {
@@ -466,9 +682,11 @@ type MaintainNamedOperations = fn(&mut TaskRegistry, bool);
 /// registry. Its methods run on the actor and do not hold locks across user code.
 pub(crate) struct TaskRegistry {
     /// Registered tasks remain present until the actor harvests their outcome.
-    nodes: HashMap<u64, TaskNode>,
+    nodes: Assigned<TaskNode>,
+    /// At most one reusable status cell. No ID, user data, or authority survives.
+    spare: Option<Arc<TaskCompletion>>,
     /// User cancellation keys map to concurrent ordinary or named generations.
-    cancellations: HashMap<CancellationIdentity, CancellationEntry>,
+    cancellations: CancellationKeys,
     /// Starts with no named cleanup and clears after the last named record retires.
     maintain_named_operations: Option<MaintainNamedOperations>,
     /// Next never-reused task ID; overflow is a terminal exhaustion error.
@@ -486,8 +704,9 @@ impl TaskRegistry {
     /// Starts empty and allocates membership storage only when work arrives.
     pub(crate) fn new(control: Arc<ControlWake>) -> Self {
         Self {
-            nodes: HashMap::new(),
-            cancellations: HashMap::new(),
+            nodes: Assigned::default(),
+            spare: None,
+            cancellations: CancellationKeys::default(),
             maintain_named_operations: None,
             next_id: 0,
             next_generation: 0,
@@ -531,25 +750,22 @@ impl TaskRegistry {
             .checked_add(1)
             .expect("cancellation generation space exhausted");
         let live = Arc::new(AtomicBool::new(true));
-        let entry = match self.cancellations.entry(identity.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
+        let entry = self.cancellations.get_or_insert_with(&identity, || {
+            #[cfg(feature = "test-util")]
+            let diagnostic_id = {
+                let diagnostic_id = self.next_cancellation_diagnostic_id;
+                self.next_cancellation_diagnostic_id = self
+                    .next_cancellation_diagnostic_id
+                    .checked_add(1)
+                    .expect("cancellation diagnostic ID space exhausted");
+                diagnostic_id
+            };
+            CancellationEntry {
                 #[cfg(feature = "test-util")]
-                let diagnostic_id = {
-                    let diagnostic_id = self.next_cancellation_diagnostic_id;
-                    self.next_cancellation_diagnostic_id = self
-                        .next_cancellation_diagnostic_id
-                        .checked_add(1)
-                        .expect("cancellation diagnostic ID space exhausted");
-                    diagnostic_id
-                };
-                entry.insert(CancellationEntry {
-                    #[cfg(feature = "test-util")]
-                    diagnostic_id,
-                    active: HashMap::new(),
-                })
+                diagnostic_id,
+                active: Assigned::default(),
             }
-        };
+        });
         entry.active.insert(
             generation,
             GenerationRecord {
@@ -572,11 +788,11 @@ impl TaskRegistry {
     /// Runtime tasks must still exit before normal harvesting. Named records stay
     /// reachable until their work finishes; ordinary generations retire immediately.
     /// Returned actor IDs have no ordering guarantee.
-    pub(crate) fn cancel_identity(&mut self, identity: &CancellationIdentity) -> Vec<TaskId> {
+    pub(crate) fn cancel_identity(&mut self, identity: &CancellationIdentity) -> CancelledTimers {
         let Some(mut entry) = self.cancellations.remove(identity) else {
-            return Vec::new();
+            return CancelledTimers::Inline(None);
         };
-        let mut actor_tasks = Vec::new();
+        let mut actor_tasks = CancelledTimers::Inline(None);
         for record in entry.active.values() {
             record.live.store(false, Ordering::Release);
             if let Some(completion) = &record.completion {
@@ -585,7 +801,7 @@ impl TaskRegistry {
             for task in record.tasks.iter() {
                 if let Some(node) = self.nodes.get(task) {
                     match &node.authority {
-                        TaskAuthority::Runtime(abort) => abort.abort(),
+                        TaskAuthority::Runtime => node.completion.abort(),
                         TaskAuthority::Actor => {
                             if node.completion.finish(TaskStatus::Cancelled) {
                                 actor_tasks.push(*task);
@@ -595,14 +811,14 @@ impl TaskRegistry {
                 }
             }
         }
-        entry.active.retain(|_, record| {
+        entry.active.retain(|record| {
             record
                 .completion
                 .as_ref()
                 .is_some_and(|completion| !completion.is_finished())
         });
         if !entry.active.is_empty() {
-            self.cancellations.insert(identity.clone(), entry);
+            self.cancellations.get_or_insert_with(identity, || entry);
         }
         actor_tasks
     }
@@ -668,8 +884,8 @@ impl TaskRegistry {
     ) {
         let mut retained_named = false;
         let nodes = &self.nodes;
-        self.cancellations.retain(|_, entry| {
-            entry.active.retain(|_, record| {
+        self.cancellations.retain(|entry| {
+            entry.active.retain(|record| {
                 #[cfg(test)]
                 OPERATION_RECORD_VISITS.with(|visits| visits.set(visits.get() + 1));
                 let Some(completion) = &record.completion else {
@@ -692,7 +908,7 @@ impl TaskRegistry {
                         // task IDs before control can run again.
                         let node = nodes.get(id).expect("control processes registered tasks");
                         match &node.authority {
-                            TaskAuthority::Runtime(abort) => abort.abort(),
+                            TaskAuthority::Runtime => node.completion.abort(),
                             TaskAuthority::Actor => {
                                 node.completion.finish(TaskStatus::Cancelled);
                             }
@@ -708,11 +924,15 @@ impl TaskRegistry {
         }
     }
 
+    /// Looks up a key before checking its exact generation.
+    fn generation_entry(&mut self, token: &GenerationToken) -> Option<&mut CancellationEntry> {
+        self.cancellations.get_mut(&token.identity)
+    }
+
     /// Adds a compiler-frame hold only if this exact generation remains registered.
     pub(crate) fn retain_generation(&mut self, token: &GenerationToken) {
         if let Some(record) = self
-            .cancellations
-            .get_mut(&token.identity)
+            .generation_entry(token)
             .and_then(|entry| entry.active.get_mut(&token.generation))
             .filter(|record| Arc::ptr_eq(&record.live, &token.live))
         {
@@ -783,12 +1003,14 @@ impl TaskRegistry {
             .next_id
             .checked_add(1)
             .expect("task ID space exhausted");
-        let completion = TaskCompletion::new(Arc::clone(&self.control));
+        let completion = self
+            .spare
+            .take()
+            .unwrap_or_else(|| TaskCompletion::new(Arc::clone(&self.control)));
         let work = lineage.into_work();
         for token in generations.as_slice() {
             if let Some(record) = self
-                .cancellations
-                .get_mut(&token.identity)
+                .generation_entry(token)
                 .and_then(|entry| entry.active.get_mut(&token.generation))
                 .filter(|record| Arc::ptr_eq(&record.live, &token.live))
             {
@@ -816,20 +1038,12 @@ impl TaskRegistry {
     ) -> RuntimeFuture {
         let ancestry = prepared.operation_ancestry();
         if ancestry.is_empty() {
-            let (registration, guard) = self.register_runtime(prepared, ());
-            Box::pin(track_completion(
-                ManagedPoll::new(future, ()),
-                registration,
-                guard,
-            ))
+            let guard = self.register_runtime(prepared, ());
+            Box::pin(track_completion(ManagedPoll::new(future, ()), guard))
         } else {
             let operations = prepared.take_operation_work();
-            let (registration, guard) = self.register_runtime(prepared, operations);
-            Box::pin(track_completion(
-                ManagedPoll::new(future, ancestry),
-                registration,
-                guard,
-            ))
+            let guard = self.register_runtime(prepared, operations);
+            Box::pin(track_completion(ManagedPoll::new(future, ancestry), guard))
         }
     }
 
@@ -841,35 +1055,27 @@ impl TaskRegistry {
     pub(crate) fn register_with_cancellation<Fut: Future<Output = ()> + Send + 'static>(
         &mut self,
         mut prepared: PreparedTask,
-        make_future: impl FnOnce(AbortHandle) -> Fut,
+        make_future: impl FnOnce(Arc<TaskCompletion>) -> Fut,
     ) -> RuntimeFuture {
         let ancestry = prepared.operation_ancestry();
         if ancestry.is_empty() {
-            let (registration, guard) = self.register_runtime(prepared, ());
-            let future = make_future(registration.handle());
-            Box::pin(track_completion(
-                ManagedPoll::new(future, ()),
-                registration,
-                guard,
-            ))
+            let guard = self.register_runtime(prepared, ());
+            let future = make_future(Arc::clone(&guard.completion));
+            Box::pin(track_completion(ManagedPoll::new(future, ()), guard))
         } else {
             let operations = prepared.take_operation_work();
-            let (registration, guard) = self.register_runtime(prepared, operations);
-            let future = make_future(registration.handle());
-            Box::pin(track_completion(
-                ManagedPoll::new(future, ancestry),
-                registration,
-                guard,
-            ))
+            let guard = self.register_runtime(prepared, operations);
+            let future = make_future(Arc::clone(&guard.completion));
+            Box::pin(track_completion(ManagedPoll::new(future, ancestry), guard))
         }
     }
 
     /// Constructs an owner-local future after installing its node and unwind guard.
     ///
-    /// The borrowed registration lets fallible routing obtain an owned abort
+    /// The borrowed signal lets fallible routing obtain an owned abort
     /// handle. Ordinary work ignores it and pays no extra reference-count pair.
     /// The factory runs now, not on first poll; its returned future cannot retain
-    /// the registration borrow because it must be `'static`.
+    /// the signal borrow because it must be `'static`.
     #[cfg(feature = "local")]
     #[expect(
         clippy::inline_always,
@@ -879,26 +1085,18 @@ impl TaskRegistry {
     pub(crate) fn register_local<Fut: Future<Output = ()> + 'static>(
         &mut self,
         mut prepared: PreparedTask,
-        make_future: impl FnOnce(&AbortRegistration) -> Fut,
+        make_future: impl FnOnce(&Arc<TaskCompletion>) -> Fut,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()>>> {
         let ancestry = prepared.operation_ancestry();
         if ancestry.is_empty() {
-            let (registration, guard) = self.register_runtime(prepared, ());
-            let future = make_future(&registration);
-            Box::pin(track_completion(
-                ManagedPoll::new(future, ()),
-                registration,
-                guard,
-            ))
+            let guard = self.register_runtime(prepared, ());
+            let future = make_future(&guard.completion);
+            Box::pin(track_completion(ManagedPoll::new(future, ()), guard))
         } else {
             let operations = prepared.take_operation_work();
-            let (registration, guard) = self.register_runtime(prepared, operations);
-            let future = make_future(&registration);
-            Box::pin(track_completion(
-                ManagedPoll::new(future, ancestry),
-                registration,
-                guard,
-            ))
+            let guard = self.register_runtime(prepared, operations);
+            let future = make_future(&guard.completion);
+            Box::pin(track_completion(ManagedPoll::new(future, ancestry), guard))
         }
     }
 
@@ -906,11 +1104,7 @@ impl TaskRegistry {
     ///
     /// Bookkeeping is shared across concrete future types. The returned guard
     /// covers factory unwinding before a runtime wrapper can take ownership.
-    fn register_runtime<W>(
-        &mut self,
-        prepared: PreparedTask,
-        operations: W,
-    ) -> (AbortRegistration, CompletionGuard<W>) {
+    fn register_runtime<W>(&mut self, prepared: PreparedTask, operations: W) -> CompletionGuard<W> {
         let PreparedTask {
             id,
             scope,
@@ -920,11 +1114,9 @@ impl TaskRegistry {
             work,
             ..
         } = prepared;
-        // Actor-owned timers never need a runtime abort pair. Preserve the
-        // generation decision made during preparation for runtime tasks.
-        let (abort, registration) = AbortHandle::new_pair();
+        // Preserve the generation decision made during preparation.
         if cancelled {
-            abort.abort();
+            completion.abort();
         }
         let guard = CompletionGuard::new(Arc::clone(&completion), operations);
         self.nodes.insert(
@@ -932,15 +1124,15 @@ impl TaskRegistry {
             TaskNode {
                 scope,
                 completion,
-                authority: TaskAuthority::Runtime(abort),
+                authority: TaskAuthority::Runtime,
                 generations,
                 work,
             },
         );
-        (registration, guard)
+        guard
     }
 
-    /// Registers actor-owned work without allocating a runtime abort pair.
+    /// Registers actor-owned work without a runtime poller.
     ///
     /// The caller first transfers named leases to its timer payload, then checks
     /// provenance liveness before installing that payload or completing cancellation.
@@ -982,11 +1174,30 @@ impl TaskRegistry {
         node.completion.finish(status);
     }
 
+    /// Borrows the task's scope and status only when its timer fires.
+    ///
+    /// The actor never reuses an ID. A timer detached before a scope change
+    /// therefore cannot acquire authority from a replacement task.
+    pub(crate) fn timer_authority(
+        &self,
+        task: TaskId,
+    ) -> Option<(ScopeToken, &Arc<TaskCompletion>)> {
+        let node = self.nodes.get(&task)?;
+        node.completion
+            .is_running()
+            .then_some((node.scope, &node.completion))
+    }
+
     /// Checks both registry membership and the still-running completion signal.
     pub(crate) fn task_is_running(&self, task: TaskId) -> bool {
         self.nodes
             .get(&task)
             .is_some_and(|node| node.completion.is_running())
+    }
+
+    /// Named operations can still need cleanup after their last task exits.
+    pub(crate) fn needs_control(&self) -> bool {
+        !self.nodes.is_empty() || self.maintain_named_operations.is_some()
     }
 
     /// Applies causal cancellation and harvests acknowledged terminal tasks.
@@ -1003,15 +1214,17 @@ impl TaskRegistry {
             #[cfg(feature = "diagnostics")]
             &mut cancellation_applied,
         );
-        for node in self.nodes.values() {
+        let mut finished = None;
+        let single = self.nodes.len() == 1;
+        for (id, node) in self.nodes.iter() {
             if node.work.lineage().is_cancelled() {
                 match &node.authority {
-                    TaskAuthority::Runtime(abort) => {
+                    TaskAuthority::Runtime => {
                         #[cfg(feature = "diagnostics")]
                         {
-                            cancellation_applied |= !abort.is_aborted();
+                            cancellation_applied |= !node.completion.is_aborted();
                         };
-                        abort.abort();
+                        node.completion.abort();
                     }
                     TaskAuthority::Actor => {
                         let applied = node.completion.finish(TaskStatus::Cancelled);
@@ -1024,10 +1237,24 @@ impl TaskRegistry {
                     }
                 }
             }
+            // With no siblings, cancellation has reached the whole roster.
+            // Inspect this task now instead of walking the table a second time.
+            if single && node.completion.status() != TaskStatus::Running {
+                finished = Some(*id);
+            }
         }
 
+        let terminal = if single {
+            let mut tasks = TerminalTasks::Inline(None);
+            if let Some(id) = finished {
+                self.harvest_terminal(id, &mut tasks);
+            }
+            tasks
+        } else {
+            self.harvest_terminals()
+        };
         ControlResult {
-            terminal: self.harvest_terminals(),
+            terminal,
             #[cfg(feature = "diagnostics")]
             cancellation_applied,
         }
@@ -1042,12 +1269,14 @@ impl TaskRegistry {
             return TerminalTasks::Inline(None);
         };
         let Some(second) = terminal.next() else {
+            drop(terminal);
             // The iterator has scanned the whole map; keep its only result inline.
             let mut completed = TerminalTasks::Inline(None);
             self.harvest_terminal(first, &mut completed);
             return completed;
         };
         let Some(third) = terminal.next() else {
+            drop(terminal);
             // Keep a pair on the stack; only the returned records need a buffer.
             let mut ids = [first, second];
             ids.sort_unstable();
@@ -1075,7 +1304,7 @@ impl TaskRegistry {
         // Abort can race with an inner future returning Ready. Cancellation
         // wins until the actor harvests completion, but still waits for exit.
         let status = match (&node.authority, node.completion.status()) {
-            (TaskAuthority::Runtime(abort), TaskStatus::Completed) if abort.is_aborted() => {
+            (TaskAuthority::Runtime, TaskStatus::Completed) if node.completion.is_aborted() => {
                 TaskStatus::Cancelled
             }
             (_, status) => status,
@@ -1088,6 +1317,21 @@ impl TaskRegistry {
             self.detach_task(token, id);
         }
         completed.push(TerminalTask { id, status });
+
+        if self.spare.is_none() {
+            let mut completion = node.completion;
+            // A stale command holds a weak reference. Even one such reference
+            // must prevent reuse: its next upgrade must never see a new task.
+            if let Some(cell) = Arc::get_mut(&mut completion) {
+                cell.status = AtomicCell::new(TaskStatus::Running);
+                if let TaskAuthority::Runtime = node.authority {
+                    // Never let a later cancellation wake a previous poller.
+                    cell.poller = WakerSlot::default();
+                    cell.aborted = AbortFlag::new(false);
+                }
+                self.spare = Some(completion);
+            }
+        }
     }
 
     /// Cancels work in departed scopes and identifies any timer payloads to remove.
@@ -1100,12 +1344,12 @@ impl TaskRegistry {
         has_timers: bool,
     ) -> Vec<TaskId> {
         let mut actor_tasks = Vec::new();
-        for (id, node) in &self.nodes {
+        for (id, node) in self.nodes.iter() {
             if !transitions.contains(node.scope) {
                 continue;
             }
             match &node.authority {
-                TaskAuthority::Runtime(abort) => abort.abort(),
+                TaskAuthority::Runtime => node.completion.abort(),
                 TaskAuthority::Actor => {
                     node.completion.finish(TaskStatus::Cancelled);
                     if has_timers {
@@ -1120,14 +1364,14 @@ impl TaskRegistry {
 
     /// Revokes all authority during actor teardown without waiting for runtime exit.
     ///
-    /// Runtime guards and actor payloads retain their own work until destruction.
-    /// This terminal signal alone is not an acknowledgement of payload destruction.
+    /// Runtime guards and timer payloads retain their named operation leases.
+    /// Dropping a registry node ends its lineage lease, not necessarily the payload's lifetime.
     pub(crate) fn invalidate_all(&mut self) {
-        for node in self.nodes.values() {
+        for (_, node) in self.nodes.iter() {
             node.work.lineage().cancel();
             node.completion.finish(TaskStatus::Cancelled);
-            if let TaskAuthority::Runtime(abort) = &node.authority {
-                abort.abort();
+            if let TaskAuthority::Runtime = &node.authority {
+                node.completion.abort();
             }
         }
         for entry in self.cancellations.values() {
@@ -1224,33 +1468,27 @@ impl TaskRegistry {
         token: &GenerationToken,
         update: impl FnOnce(&mut GenerationRecord) -> bool,
     ) {
-        let remove_entry = self
-            .cancellations
-            .get_mut(&token.identity)
-            .is_some_and(|entry| {
-                let Some(record) = entry
-                    .active
-                    .get_mut(&token.generation)
-                    .filter(|record| Arc::ptr_eq(&record.live, &token.live))
-                else {
-                    return false;
-                };
-                let removable = update(record);
-                if !record
-                    .completion
-                    .as_ref()
-                    .map_or(removable, |completion| completion.is_finished())
-                {
-                    return false;
-                }
-                // Keep the matched outer entry borrowed through generation retirement.
-                record.live.store(false, Ordering::Release);
-                entry.active.remove(&token.generation);
-                entry.active.is_empty()
-            });
-        if remove_entry {
-            self.cancellations.remove(&token.identity);
-        }
+        self.cancellations.remove_if(&token.identity, |entry| {
+            let Some(record) = entry
+                .active
+                .get_mut(&token.generation)
+                .filter(|record| Arc::ptr_eq(&record.live, &token.live))
+            else {
+                return false;
+            };
+            let removable = update(record);
+            if !record
+                .completion
+                .as_ref()
+                .map_or(removable, |completion| completion.is_finished())
+            {
+                return false;
+            }
+            // Keep the matched outer entry borrowed through generation retirement.
+            record.live.store(false, Ordering::Release);
+            entry.active.remove(&token.generation);
+            entry.active.is_empty()
+        });
     }
 }
 
@@ -1267,6 +1505,45 @@ impl Drop for TaskRegistry {
     fn drop(&mut self) {
         self.invalidate_all();
     }
+}
+
+#[cfg(all(test, loom))]
+ordinary_test_items! {
+mod control_wake_tests {
+    use super::{AbortFlag, Arc, CompletionGuard, ControlWake, Ordering, TaskCompletion, TaskStatus};
+    use std::task::{Context, Wake, Waker};
+
+    struct Probe(AbortFlag);
+
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// A pending future supplies no wake of its own. Abort must make progress
+    /// even when it races the first poll and the runtime's waker registration.
+    #[test]
+    fn abort_cannot_strand_a_pending_runtime_task() {
+        loom::model(|| {
+            let signal = TaskCompletion::new(ControlWake::new());
+            let abort = Arc::clone(&signal);
+            let guard = CompletionGuard::new(Arc::clone(&signal), ());
+            let mut task = std::pin::pin!(super::track_completion(std::future::pending(), guard));
+            let probe = Arc::new(Probe(AbortFlag::new(false)));
+            let waker = Waker::from(Arc::clone(&probe));
+            let mut cx = Context::from_waker(&waker);
+            let producer = loom::thread::spawn(move || abort.abort());
+            let pending = task.as_mut().poll(&mut cx).is_pending();
+            producer.join().expect("abort completes");
+            if pending {
+                assert!(probe.0.load(Ordering::Acquire));
+                assert!(task.as_mut().poll(&mut cx).is_ready());
+            }
+            assert_eq!(signal.status(), TaskStatus::Cancelled);
+        });
+    }
+}
 }
 
 #[cfg(test)]
@@ -1456,6 +1733,121 @@ mod tests {
         assert_eq!(completion.status(), winners[0]);
         assert!(!completion.is_running());
         assert_eq!(control.epoch(), epoch + 1);
+    }
+
+    /// No one can wake a newly parked future if abort ran inside its first poll.
+    #[test]
+    fn abort_during_pending_poll_does_not_require_another_wake() {
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let lineage = LineageState::new(Arc::downgrade(&control));
+        let prepared = registry.prepare(scope, Arc::clone(&lineage), &[]);
+        let mut task = registry.register_with_cancellation(prepared, |signal| {
+            std::future::poll_fn(move |_| {
+                signal.abort();
+                Poll::Pending
+            })
+        });
+        lineage.finish_registration();
+        assert_eq!(task.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(()));
+        assert!(!lineage.is_finished());
+        assert_eq!(registry.process_control().terminal[0].status, TaskStatus::Cancelled);
+        assert!(lineage.is_finished());
+    }
+
+    /// A reused signal cannot cancel a new task or wake the previous runtime.
+    #[test]
+    fn runtime_reuse_clears_abort_and_releases_the_old_waker() {
+        struct WakeCount(AtomicUsize);
+
+        impl std::task::Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for cancel in [false, true] {
+            let control = ControlWake::new();
+            let mut registry = TaskRegistry::new(Arc::clone(&control));
+            let scope = ScopeRegistry::for_test().1.root();
+            let lineage = LineageState::new(Arc::downgrade(&control));
+            let prepared = registry.prepare(scope, Arc::clone(&lineage), &[]);
+            let address = Arc::as_ptr(&prepared.completion);
+            let first_id = prepared.id();
+            let mut ready = false;
+            let mut first = registry.register(prepared, std::future::poll_fn(move |_| {
+                if std::mem::replace(&mut ready, true) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
+
+            let probe = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&probe));
+            let mut cx = Context::from_waker(&waker);
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            if cancel {
+                registry.nodes[&first_id].completion.abort();
+            }
+            assert!(first.as_mut().poll(&mut cx).is_ready());
+            let expected = if cancel { TaskStatus::Cancelled } else { TaskStatus::Completed };
+            assert_eq!(registry.process_control().terminal[0].status, expected);
+            drop(waker);
+            assert_eq!(Arc::strong_count(&probe), 1);
+
+            let next = registry.prepare(scope, Arc::clone(&lineage), &[]);
+            assert_eq!(Arc::as_ptr(&next.completion), address);
+            let next_id = next.id();
+            let mut second = registry.register(next, std::future::pending());
+            lineage.finish_registration();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            registry.nodes[&next_id].completion.abort();
+            assert_eq!(probe.0.load(Ordering::Relaxed), usize::from(cancel));
+            assert!(second.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(registry.process_control().terminal[0].status, TaskStatus::Cancelled);
+            assert!(lineage.is_finished());
+        }
+    }
+
+    #[test]
+    fn only_an_unshared_cell_can_track_a_different_task() {
+        for (keep_sender, keep_reader) in [(false, false), (true, false), (false, true), (true, true)] {
+            let control = ControlWake::new();
+            let mut registry = TaskRegistry::new(Arc::clone(&control));
+            let lineage = LineageState::new(Arc::downgrade(&control));
+            let scope = ScopeRegistry::for_test().1.root();
+            let first = registry.prepare(scope, Arc::clone(&lineage), &[]);
+            let address = Arc::as_ptr(&first.completion);
+            let sender = keep_sender.then(|| first.sender_token());
+            let reader = keep_reader.then(|| Arc::clone(&first.completion));
+
+            let id = registry.register_actor(first);
+            registry.complete_actor(id, TaskStatus::Completed);
+            assert_eq!(registry.process_control().terminal.len(), 1);
+            let unique = !keep_sender && !keep_reader;
+            assert_eq!(registry.spare.is_some(), unique);
+            let next = registry.prepare(scope, Arc::clone(&lineage), &[]);
+            assert!(registry.spare.is_none());
+            assert_ne!(next.id(), id);
+            assert!(next.completion.is_running());
+            assert_eq!(Arc::as_ptr(&next.completion) == address, unique);
+            if let Some(sender) = sender {
+                assert_eq!(sender.upgrade().is_some(), keep_reader);
+                assert!(!sender.upgrade().is_some_and(|old| old.is_running()));
+            }
+            if let Some(reader) = reader {
+                assert_eq!(reader.status(), TaskStatus::Completed);
+            }
+
+            let id = registry.register_actor(next);
+            lineage.finish_registration();
+            registry.complete_actor(id, TaskStatus::Cancelled);
+            assert_eq!(registry.process_control().terminal[0].status, TaskStatus::Cancelled);
+            assert!(lineage.is_finished());
+        }
     }
 
     #[test]
@@ -1668,10 +2060,12 @@ mod tests {
         let first = LineageState::new(Arc::downgrade(&control));
         let second = LineageState::new(Arc::downgrade(&control));
         let one = registry.register_named_generation(identity.clone(), Arc::clone(&first));
-        assert_eq!(registry.cancel_identity(&identity), [] as [u64; 0]);
+        assert!(registry.cancel_identity(&identity).is_empty());
         let two = registry.register_named_generation(identity.clone(), Arc::clone(&second));
         assert!(first.is_cancelled());
         assert!(!first.is_finished(), "replacement keeps actual registration ownership");
+        assert!(registry.nodes.is_empty());
+        assert!(registry.needs_control(), "named work still needs maintenance without a task");
         super::OPERATION_RECORD_VISITS.with(|visits| visits.set(0));
         assert!(registry.process_control().terminal.is_empty());
         assert_eq!(super::OPERATION_RECORD_VISITS.with(std::cell::Cell::get), 18,
@@ -1687,6 +2081,7 @@ mod tests {
         registry.prune_operations();
         assert!(registry.maintain_named_operations.is_none());
         assert_eq!(registry.cancellations.len(), 16);
+        assert!(!registry.needs_control(), "ordinary generations alone need no task scan");
         super::OPERATION_RECORD_VISITS.with(|visits| visits.set(0));
         assert!(registry.process_control().terminal.is_empty());
         assert_eq!(super::OPERATION_RECORD_VISITS.with(std::cell::Cell::get), 0);
@@ -1886,7 +2281,7 @@ mod tests {
             let cancelled = if by_scope {
                 registry.cancel_scopes(&transitions, has_timers)
             } else {
-                registry.cancel_identity(&identity)
+                registry.cancel_identity(&identity).into_iter().collect()
             };
             if by_scope {
                 assert_eq!(cancelled, if has_timers { ids.as_slice() } else { &[] });
@@ -1897,7 +2292,7 @@ mod tests {
             let repeated = if by_scope {
                 registry.cancel_scopes(&transitions, has_timers)
             } else {
-                registry.cancel_identity(&identity)
+                registry.cancel_identity(&identity).into_iter().collect()
             };
             assert_eq!(repeated, if by_scope && has_timers { ids.as_slice() } else { &[] });
             assert_eq!(control.epoch(), epoch);
@@ -1911,6 +2306,8 @@ mod tests {
             );
             assert!(registry.process_control().terminal.is_empty());
             assert!(registry.task_is_running(sibling));
+            assert!(registry.timer_authority(ids[1]).is_none());
+            assert!(registry.timer_authority(sibling).is_some());
             registry.release_generation(&generation);
             assert!(!generation.is_live());
 
@@ -2064,7 +2461,7 @@ mod tests {
         assert_eq!(comparisons.load(Ordering::SeqCst), 2, "panic follows one successful membership insertion");
         assert_eq!(registry.next_id, 2, "the abandoned preparation reserves its own ID");
         assert_eq!(registry.nodes.len(), 1);
-        assert!(registry.nodes.contains_key(&first_id));
+        assert!(registry.nodes.get(&first_id).is_some());
         let entry = registry.cancellations.values().next().unwrap();
         let earlier = &entry.active[&generations[0].generation];
         assert_eq!(earlier.tasks.len(), 2);
@@ -2090,6 +2487,121 @@ mod tests {
         assert_eq!(key_drops.load(Ordering::SeqCst), 0, "outer vector still owns the key");
         drop(generations);
         assert_eq!(key_drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// A vacant first slot must not split the same key across two entries.
+    #[test]
+    fn overlapping_generations_survive_a_colliding_key_retiring_first() {
+        #[derive(Eq, PartialEq)]
+        struct Collision(u8);
+
+        impl std::hash::Hash for Collision {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        let mut registry = TaskRegistry::new(ControlWake::new());
+        let scope = ScopeRegistry::for_test().1.root();
+        let key = |id| UnscopedCancellationIdentity::new(Collision(id)).in_scope(scope);
+        let a = registry.register_generation(key(1));
+        let b = registry.register_generation(key(2));
+        registry.release_generation(&a);
+        let other_b = registry.register_generation(key(2));
+        let c = registry.register_generation(key(3));
+
+        assert!(!a.is_live());
+        assert!(b.is_live() && other_b.is_live());
+        let _ = registry.cancel_identity(&key(2));
+        assert!(!b.is_live() && !other_b.is_live());
+        assert!(c.is_live());
+        registry.release_generation(&c);
+        assert!(registry.cancellations.is_empty());
+    }
+
+    /// Equal IDs share a lookup entry, but the second task owns its own key.
+    #[test]
+    fn shutdown_drops_an_equal_key_before_its_own_work_finishes() {
+        struct Key {
+            work: Arc<LineageState>,
+            dropped_while_pending: Arc<AtomicBool>,
+        }
+
+        impl PartialEq for Key {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+
+        impl Eq for Key {}
+
+        impl std::hash::Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u8(0);
+            }
+        }
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                self.dropped_while_pending.store(!self.work.is_finished(), Ordering::Relaxed);
+            }
+        }
+
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let register = |registry: &mut TaskRegistry| {
+            let work = LineageState::new(Arc::downgrade(&control));
+            let dropped_while_pending = Arc::new(AtomicBool::new(false));
+            let key = Key {
+                work: Arc::clone(&work),
+                dropped_while_pending: Arc::clone(&dropped_while_pending),
+            };
+            let id = UnscopedCancellationIdentity::new(key).in_scope(scope);
+            let token = registry.register_generation(id);
+            let prepared = registry.prepare(scope, Arc::clone(&work), std::slice::from_ref(&token));
+            registry.register_actor(prepared);
+            registry.release_generation(&token);
+            work.finish_registration();
+            (work, dropped_while_pending)
+        };
+
+        let _first = register(&mut registry);
+        let (second, dropped_while_pending) = register(&mut registry);
+        assert!(!second.is_finished());
+        assert!(!dropped_while_pending.load(Ordering::Relaxed));
+
+        drop(registry);
+        assert!(second.is_finished());
+        assert!(dropped_while_pending.load(Ordering::Relaxed));
+    }
+
+    /// Cancelling with an equal ID keeps unfinished named work, not the original key.
+    #[test]
+    fn named_cancel_releases_the_previous_key_before_pruning() {
+        use crate::effect::operation::OperationDeclaration;
+
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let work = LineageState::new(Arc::downgrade(&control));
+        let key = Arc::new(7_u8);
+        let original = Arc::downgrade(&key);
+        let id = OperationDeclaration::identity(key).in_scope(scope);
+        let token = registry.register_named_generation(id, Arc::clone(&work));
+        registry.release_generation(&token);
+        drop(token);
+        assert!(original.upgrade().is_some());
+
+        let equal = OperationDeclaration::identity(Arc::new(7_u8)).in_scope(scope);
+        assert!(registry.cancel_identity(&equal).is_empty());
+        assert!(original.upgrade().is_none());
+        assert!(work.is_cancelled());
+        assert!(!work.is_finished());
+        assert_eq!(registry.operation_status(&equal).active_count(), 1);
+
+        work.finish_registration();
+        assert_eq!(registry.operation_status(&equal).active_count(), 0);
     }
 
     // Repeated outer lookups invoke user equality even for one cancellation identity.
@@ -2163,7 +2675,7 @@ mod tests {
                 assert!(sibling.is_live());
                 let entry = registry.cancellations.values().next().unwrap();
                 assert_eq!(entry.active.len(), 1);
-                assert!(entry.active.contains_key(&sibling.generation));
+                assert!(Arc::ptr_eq(&entry.active[&sibling.generation].live, &sibling.live));
                 registry.release_generation(&generation);
                 assert!(sibling.is_live(), "stale release cannot retire the sibling");
                 registry.release_generation(&sibling);
@@ -2174,7 +2686,7 @@ mod tests {
             foreign.release_generation(&foreign_generation);
             assert!(!foreign_generation.is_live());
         }
-        assert_eq!(comparison_counts, [2, 1, 2, 1]);
+        assert_eq!(comparison_counts, [1, 1, 1, 1]);
     }
 
     struct ReadyDrop {
@@ -2358,7 +2870,7 @@ mod tests {
         let mut context = Context::from_waker(Waker::noop());
         assert!(finish.as_mut().poll(&mut context).is_pending());
 
-        assert_eq!(registry.cancel_identity(&identity), [] as [u64; 0]);
+        assert!(registry.cancel_identity(&identity).is_empty());
         assert!(!generation.is_live());
         assert!(registry.cancellations.is_empty());
         assert!(registry.process_control().terminal.is_empty());
@@ -2470,6 +2982,17 @@ mod tests {
         assert!(registry.task_is_running(ids[2]));
         assert!(registry.task_is_running(ids[5]));
         assert!(!lineage.is_finished());
+
+        // The first task is gone. The last sibling still lives in the table.
+        registry.complete_actor(ids[2], TaskStatus::Completed);
+        assert_eq!(registry.process_control().terminal[0].id, ids[2]);
+        assert!(!lineage.is_finished());
+        lineage.cancel();
+        let last = registry.process_control().terminal;
+        assert_eq!(last.len(), 1);
+        assert_eq!((last[0].id, last[0].status), (ids[5], TaskStatus::Cancelled));
+        assert!(lineage.is_finished());
+        assert!(registry.process_control().terminal.is_empty());
     }
 
     #[test]
@@ -2680,7 +3203,7 @@ mod tests {
         assert_eq!(registry.nodes.len(), 1);
         assert!(matches!(
             registry.nodes[&id].authority,
-            super::TaskAuthority::Runtime(_)
+            super::TaskAuthority::Runtime
         ));
         assert!(!lineage.is_finished());
         assert!(!lineage.is_cancelled());
@@ -2708,7 +3231,8 @@ mod tests {
 
 #[cfg(all(test, feature = "allocation-measurement"))]
 pub(crate) use allocation_tests::{
-    actor_task_registration_allocates_only_completion, paired_harvest_allocates_only_result_buffer,
+    actor_registration_reuses_an_exclusive_status_cell,
+    paired_harvest_allocates_only_result_buffer,
     singleton_generation_registration_allocates_only_completion,
 };
 
@@ -2721,9 +3245,9 @@ mod allocation_tests {
     use crate::store::scope::ScopeRegistry;
 
     #[cfg(feature = "allocation-measurement")]
-    pub(crate) fn actor_task_registration_allocates_only_completion() {
+    pub(crate) fn actor_registration_reuses_an_exclusive_status_cell() {
         if crate::allocation_test::run_in_child(
-            "effect::registry::tests::actor_task_registration_allocates_only_completion",
+            "effect::registry::tests::actor_registration_reuses_an_exclusive_status_cell",
         ) {
             return;
         }
@@ -2736,7 +3260,7 @@ mod allocation_tests {
         registry.complete_actor(warm_id, TaskStatus::Completed);
         assert_eq!(registry.process_control().terminal.len(), 1);
 
-        // Keep registry capacity warm; actor-owned work needs no runtime abort pair.
+        // With no stale sender a warm registry can keep one status cell.
         let profiler = dhat::Profiler::builder().testing().build();
         let before = dhat::HeapStats::get();
         let prepared = registry.prepare(scope, Arc::clone(&lineage), &[]);
@@ -2752,9 +3276,9 @@ mod allocation_tests {
         assert_eq!(terminal[0].id, id);
         assert!(lineage.is_finished());
         drop(profiler);
-        assert!(
-            blocks <= 1,
-            "actor registration allocated {blocks} blocks / {bytes} bytes; budget is 1 block"
+        assert_eq!(
+            blocks, 0,
+            "actor registration with an exclusive status cell requested {bytes} bytes"
         );
     }
 
@@ -2770,6 +3294,8 @@ mod allocation_tests {
         let lineage = LineageState::new(Arc::downgrade(&control));
         let scope = ScopeRegistry::for_test().1.root();
         let warm = registry.prepare(scope, Arc::clone(&lineage), &[]);
+        // An old sender can outlive the task. Exercise the fresh-cell budget.
+        let sender = warm.sender_token();
         let warm_id = registry.register_actor(warm);
         registry.complete_actor(warm_id, TaskStatus::Completed);
         assert_eq!(registry.process_control().terminal.len(), 1);
@@ -2791,6 +3317,7 @@ mod allocation_tests {
         let bytes = after.total_bytes - before.total_bytes;
 
         assert!(registry.task_is_running(id));
+        assert!(sender.upgrade().is_none());
         lineage.finish_registration();
         registry.complete_actor(id, TaskStatus::Completed);
         let terminal = registry.process_control().terminal;

@@ -80,6 +80,8 @@ fn action(id: u8, action: ChildAction) -> Action {
 #[derive(Default)]
 struct Child {
     responses: VecDeque<ControlledFuture<u64>>,
+    /// Optional ID shared by all entries, never by their cancellation scopes.
+    pending: Option<rca_core::CancellationKey>,
     captured: Option<mpsc::Sender<EffectSender<ChildAction>>>,
     launched: Option<Arc<AtomicUsize>>,
 }
@@ -101,8 +103,12 @@ impl SharedReducer for Child {
             }
             ChildAction::Start => {
                 let response = self.responses.pop_front().unwrap();
-                return Effect::future(async move { response.await.ok().map(ChildAction::Mutate) })
-                    .cancellable("pending");
+                let effect =
+                    Effect::future(async move { response.await.ok().map(ChildAction::Mutate) });
+                return match &self.pending {
+                    Some(key) => effect.cancellable_with(key),
+                    None => effect.cancellable("pending"),
+                };
             }
             ChildAction::Capture => {
                 let captured = self.captured.as_ref().unwrap().clone();
@@ -389,11 +395,18 @@ fn same_action_parent_removal_discards_new_child_effect() {
 // Equal user cancellation IDs must remain per-entry despite common shared settings.
 #[test]
 fn cancelling_one_entry_preserves_sibling_work_across_settings_only_change() {
+    check_sibling_cancellation(None);
+    check_sibling_cancellation(Some(rca_core::CancellationKey::new("pending")));
+}
+
+/// The ordinary cancel command must stop only the first entry in either case.
+fn check_sibling_cancellation(pending: Option<rca_core::CancellationKey>) {
     block_on(async {
         let (first_completion, first_response) = controlled_future();
         let (second_completion, second_response) = controlled_future();
         let child = Child {
             responses: VecDeque::from([first_response, second_response]),
+            pending,
             ..Child::default()
         };
         let mut store = TestStore::projected(state(), reducer(child), snapshot);

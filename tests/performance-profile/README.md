@@ -658,6 +658,9 @@ tracked blocks; published measurement runs use one fresh process per case.
 
 The harness has its own [manifest](Cargo.toml) and [lockfile](Cargo.lock).
 Use the harness lockfile to reproduce a run. The root workspace has different dependencies.
+The harness and `rca-tokio` share one Tokio version per build. When you compare releases,
+keep each release’s own lockfile. The allocation report names the cache symbol;
+the lockfile records which Tokio version supplied it.
 
 The counter and effect traces alone do not qualify intervals, replacement,
 general cancellation races, backlogs, invalid transport or structural removal.
@@ -727,7 +730,7 @@ harness code changed the binary. Use the same harness source on both sides of
 a performance comparison.
 
 The fixture uses upstream `async-channel` to coordinate its tasks. The
-production Store uses RCA's `rca-async-channel` package. The controls use real
+Store uses its own bounded mailbox. The controls use real
 reducers and hosts to detect stale authority, sibling cancellation, revived
 routes and incomplete work. They also check for wrong order, retained captures
 and skipped teardown. These two traces do not qualify optional or case state,

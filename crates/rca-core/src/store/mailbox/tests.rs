@@ -99,6 +99,50 @@ fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(waker))
 }
 
+/// Draining the last command must not hide a refill or reopen a closed queue.
+#[test]
+fn only_an_open_empty_mailbox_can_lend_a_turn() {
+    for close in [false, true] {
+        model(move || {
+            let (sender, receiver) = bounded(NonZeroUsize::new(2).unwrap());
+            assert!(receiver.is_idle());
+            sender.try_send(11).unwrap();
+            assert!(!receiver.is_idle());
+
+            let producer = thread::spawn(move || {
+                sender.try_send(22).unwrap();
+                if close {
+                    assert!(sender.close(|| {}));
+                }
+                sender
+            });
+
+            assert_eq!(receiver.try_recv(), Ok(11));
+            let lent = receiver.is_idle();
+            if !lent {
+                // A refill or a close means 22 must already be queued.
+                assert_eq!(receiver.try_recv(), Ok(22));
+            }
+
+            let sender = producer.join().expect("refill completes");
+            assert_eq!(receiver.is_closed(), close);
+            if lent {
+                assert!(!receiver.is_idle());
+                assert_eq!(receiver.try_recv(), Ok(22));
+            }
+            assert_eq!(receiver.is_idle(), !close);
+            let empty = if close {
+                TryRecvError::Disconnected
+            } else {
+                TryRecvError::Empty
+            };
+            assert_eq!(receiver.try_recv(), Err(empty));
+            drop(sender);
+            assert!(!receiver.is_idle());
+        });
+    }
+}
+
 /// Uses real ingress admission without a lifecycle epoch change or a lost wake.
 #[test]
 fn ingress_admission_preserves_epoch_and_wakes_registered_consumer() {
@@ -112,7 +156,7 @@ fn ingress_admission_preserves_epoch_and_wakes_registered_consumer() {
 
         // Admission before the first listener must remain visible in the queue.
         ingress.try_send(11).unwrap();
-        event_listener::listener!(control.event() => listener);
+        let mut listener = control.host_wait();
         assert_eq!(control.epoch(), 0);
         assert_eq!(receiver.try_recv(), Ok(11));
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
@@ -131,6 +175,7 @@ fn ingress_admission_preserves_epoch_and_wakes_registered_consumer() {
         let ready = poll(Pin::new(&mut listener), &waker).is_ready();
         if ready {
             // A ready listener must expose admission before joining the producer.
+            assert!(!receiver.is_idle());
             assert_eq!(receiver.try_recv(), Ok(22));
         }
         producer.join().expect("ingress admission completes");
@@ -160,7 +205,7 @@ fn ingress_admission_cannot_sleep_across_first_listener_registration() {
         let producer_ingress = WakerArc::clone(&ingress);
         let producer = thread::spawn(move || producer_ingress.try_send(11).unwrap());
 
-        event_listener::listener!(control.event() => listener);
+        let mut listener = control.host_wait();
         let initial_result = receiver.try_recv();
         let (waker, notifications) = counted_waker();
         let pending = initial_result == Err(TryRecvError::Empty)
@@ -401,6 +446,8 @@ fn retained_completed_future_does_not_steal_capacity_notification() {
             poll(first.as_mut(), &first_waker),
             Poll::Ready(Ok(()))
         ));
+        // The first sender filled the only slot. There is no space to pass on.
+        assert_eq!(second_notifications.load(Ordering::SeqCst), 0);
         assert_eq!(receiver.try_recv().unwrap(), 1);
         assert!(second_notifications.load(Ordering::SeqCst) > 0);
         assert!(matches!(
@@ -465,6 +512,102 @@ fn notified_sender_rearms_when_another_producer_takes_capacity() {
         drop(waiting);
         assert_eq!(admissions.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 3);
+    });
+}
+
+// A failed poll must not consume a new capacity signal on a later poll.
+#[test]
+fn failed_admission_callback_leaves_the_next_slot_for_a_waiter() {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    model(|| {
+        let (sender, receiver) = bounded(NonZeroUsize::new(1).unwrap());
+        sender.try_send(0).unwrap();
+        let first = RefCell::new(Box::pin(sender.send(1, || {})));
+        let (first_waker, _) = counted_waker();
+        let (second_waker, _) = counted_waker();
+        let (last_waker, signals) = counted_waker();
+        let mut second = Box::pin(sender.send(2, || {
+            // The first waiter lost the race and must wait again.
+            assert!(poll(first.borrow_mut().as_mut(), &first_waker).is_pending());
+            assert_eq!(receiver.try_recv().unwrap(), 2);
+            panic!("after a second slot opened");
+        }));
+        let mut last = Box::pin(sender.send(3, || {}));
+        assert!(poll(first.borrow_mut().as_mut(), &first_waker).is_pending());
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        assert!(poll(last.as_mut(), &last_waker).is_pending());
+        assert_eq!(receiver.try_recv().unwrap(), 0);
+        let error = catch_unwind(AssertUnwindSafe(|| poll(second.as_mut(), &second_waker)))
+            .expect_err("the second sender used the slot before the first");
+        assert_eq!(
+            error.downcast_ref::<&str>(),
+            Some(&"after a second slot opened")
+        );
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        drop(second);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            poll(last.as_mut(), &last_waker),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(receiver.try_recv().unwrap(), 3);
+    });
+}
+
+// A pending poll can race with a slot opening inside the old waker's destructor.
+#[test]
+fn failed_reentrant_wake_cannot_hide_the_next_free_slot() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// Fails on the first attempt to schedule a task, then records the next.
+    struct FailOnce(Arc<AtomicUsize>);
+    impl Wake for FailOnce {
+        fn wake(self: WakerArc<Self>) {
+            assert!(self.0.fetch_add(1, Ordering::SeqCst) != 0, "wake failed");
+        }
+    }
+
+    /// Dequeues and refills while the replacement waker is being installed.
+    struct Refill {
+        sender: Arc<Sender<i32>>,
+        receiver: Arc<super::Receiver<i32>>,
+    }
+    impl Wake for Refill {
+        fn wake(self: WakerArc<Self>) {
+            panic!("the new waker should already be installed");
+        }
+    }
+    impl Drop for Refill {
+        fn drop(&mut self) {
+            let error = catch_unwind(AssertUnwindSafe(|| self.receiver.try_recv()))
+                .expect_err("the first wake failed");
+            assert_eq!(error.downcast_ref::<&str>(), Some(&"wake failed"));
+            self.sender.try_send(2).unwrap();
+        }
+    }
+
+    model(|| {
+        let (sender, receiver) = bounded(NonZeroUsize::new(1).unwrap());
+        let sender = Arc::new(sender);
+        let receiver = Arc::new(receiver);
+        sender.try_send(0).unwrap();
+        let old = Waker::from(WakerArc::new(Refill {
+            sender: Arc::clone(&sender),
+            receiver: Arc::clone(&receiver),
+        }));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let new = Waker::from(WakerArc::new(FailOnce(Arc::clone(&calls))));
+        let mut waiting = Box::pin(sender.send(1, || {}));
+        assert!(poll(waiting.as_mut(), &old).is_pending());
+        drop(old);
+        assert!(poll(waiting.as_mut(), &new).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(receiver.try_recv().unwrap(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "second wake missing");
+        assert!(matches!(poll(waiting.as_mut(), &new), Poll::Ready(Ok(()))));
+        assert_eq!(receiver.try_recv().unwrap(), 1);
     });
 }
 

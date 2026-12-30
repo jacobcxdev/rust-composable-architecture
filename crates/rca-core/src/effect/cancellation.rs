@@ -140,6 +140,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{CancellationIdentity, UnscopedCancellationIdentity};
+    use crate::effect::Program;
+    use crate::{CancellationKey, Effect};
     use crate::store::scope::{ScopeIdentity, ScopeRegistry, ScopeSlot};
 
     #[derive(Eq, PartialEq)]
@@ -164,6 +166,41 @@ mod tests {
             self.hashes.fetch_add(1, Ordering::Relaxed);
             7_u64.hash(state);
         }
+    }
+
+    #[test]
+    fn reusable_key_hashes_once_and_keeps_the_id_until_the_last_effect_drops() {
+        let hashes = Arc::new(AtomicUsize::new(0));
+        let equalities = Arc::new(AtomicUsize::new(0));
+        let key = CancellationKey::new(Counted {
+            hashes: Arc::clone(&hashes),
+            equalities: Arc::clone(&equalities),
+        });
+        let clone = key.clone();
+        assert_eq!(format!("{key:?}"), "CancellationKey { .. }");
+
+        let group = Effect::send(1).cancellable_with(&key);
+        let replacement = Effect::send(2).cancellable_in_flight_with(&clone);
+        let stop = Effect::<i32>::cancel_with(&key);
+
+        let Program::Cancel(id) = &stop.program else {
+            panic!("expected explicit cancellation");
+        };
+        assert!(stop.scope.is_none());
+        for effect in [&group, &replacement] {
+            let Program::Cancellable { identity, .. } = &effect.program else {
+                panic!("expected a cancellation group");
+            };
+            assert!(effect.scope.is_none());
+            assert!(Arc::ptr_eq(&identity.value, &id.value));
+        }
+        drop((key, clone, group, replacement));
+
+        assert_eq!(hashes.load(Ordering::Relaxed), 1);
+        assert_eq!(equalities.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&hashes), 2);
+        drop(stop);
+        assert_eq!(Arc::strong_count(&hashes), 1);
     }
 
     #[test]
@@ -277,12 +314,12 @@ mod tests {
         let sibling_generation = registry.register_generation(sibling.clone());
         let equal_selected = UnscopedCancellationIdentity::new(Collision(1)).in_scope(scope);
 
-        assert_eq!(registry.cancel_identity(&equal_selected), [] as [u64; 0]);
+        assert!(registry.cancel_identity(&equal_selected).is_empty());
         assert!(!selected_generation.is_live());
         assert!(sibling_generation.is_live());
-        assert_eq!(registry.cancel_identity(&equal_selected), [] as [u64; 0]);
+        assert!(registry.cancel_identity(&equal_selected).is_empty());
         assert!(sibling_generation.is_live());
-        assert_eq!(registry.cancel_identity(&sibling), [] as [u64; 0]);
+        assert!(registry.cancel_identity(&sibling).is_empty());
         assert!(!sibling_generation.is_live());
     }
 

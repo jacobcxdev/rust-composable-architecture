@@ -183,8 +183,8 @@ const CASES: &[(&str, fn())] = &[
         crate::effect::scope_tagging_non_empty_effects_does_not_allocate,
     ),
     (
-        "effect::registry::tests::actor_task_registration_allocates_only_completion",
-        crate::effect::registry::actor_task_registration_allocates_only_completion,
+        "effect::registry::tests::actor_registration_reuses_an_exclusive_status_cell",
+        crate::effect::registry::actor_registration_reuses_an_exclusive_status_cell,
     ),
     (
         "effect::registry::tests::singleton_generation_registration_allocates_only_completion",
@@ -324,7 +324,7 @@ mod runner_tests {
             "store::scope::tests::identified_warm_hit_does_not_allocate_identity_ownership",
             "reducer::tests::closure_reducer_and_identity_paths_do_not_allocate",
             "effect::allocation_tests::scope_tagging_non_empty_effects_does_not_allocate",
-            "effect::registry::tests::actor_task_registration_allocates_only_completion",
+            "effect::registry::tests::actor_registration_reuses_an_exclusive_status_cell",
             "effect::registry::tests::singleton_generation_registration_allocates_only_completion",
             "effect::registry::tests::paired_harvest_allocates_only_result_buffer",
             "composition::scope::allocation_tests::scope_none_paths_do_not_allocate_after_warm_up",

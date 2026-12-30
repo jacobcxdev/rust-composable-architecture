@@ -74,7 +74,7 @@ class FacadeDocExamples(unittest.TestCase):
             self.assertIn("use rca::DependencyDefaults;", imports)
             self.assertNotIn("compile_fail", imports)
             hosted = cases["consumer-test-util-executor"][1]
-            for name in ("count_once", "route_actions", "take_product"):
+            for name in ("count_once", "count_on_caller", "route_actions", "take_product"):
                 self.assertIn(f"async fn {name}(runtime: Runtime)", docs)
                 self.assertIn(f"host.run({name}(host.runtime()))", hosted)
             self.assertNotIn("host.run(", docs)

@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 use super::keyed::KeyedLifecycle;
 use super::missing_child::{MissingChildPolicy, missing_child};
 use crate::effect::Program;
-use crate::store::scope::{ScopeIdentity, ScopeSlot};
+use crate::store::scope::ScopeSlot;
 use crate::{ActionPath, Effect, KeyedAction, KeyedActionPath, KeyedState, ReduceContext, Reducer};
 
 /// Mutates private and shared state during one synchronous reduction.
@@ -114,8 +114,7 @@ where
         let Some(child_action) = self.action.extract(action) else {
             return Effect::none();
         };
-        let node = ReduceContext::node(&mut self.slot);
-        let token = context.mount(node, ScopeIdentity::unit());
+        let token = context.mount_unit(&mut self.slot);
         let effect = context.with_scope(token, |context| {
             let (private, shared) = (self.split)(state);
             self.child.reduce(private, shared, child_action, context)
@@ -334,7 +333,6 @@ where
                     stamp.matches(selected_stamp),
                     "active shared keyed child must retain its insertion lifetime through the split projection"
                 );
-                drop(stamp);
                 let effect = context.with_scope(token, |context| {
                     self.child.reduce(private, shared, child_action, context)
                 });

@@ -195,7 +195,7 @@ pub(crate) fn mounted_storage_and_work_costs() {
         ];
         let costs = leaves.map(|leaf| {
             registration_cost(depth, token, |registry, prepared, provenance| {
-                route.register_leaf(registry, prepared, leaf, &Weak::new(), provenance)
+                route.register_leaf(registry, prepared, leaf, &Weak::new(), provenance, None)
             })
         });
         if depth == 0 {
@@ -356,7 +356,14 @@ pub(crate) fn mounted_storage_and_work_costs() {
             ];
             let costs = leaves.map(|leaf| {
                 registration_cost(depth, token, |registry, prepared, provenance| {
-                    local_route.register_leaf(registry, prepared, leaf, &Weak::new(), provenance)
+                    local_route.register_leaf(
+                        registry,
+                        prepared,
+                        leaf,
+                        &Weak::new(),
+                        provenance,
+                        None,
+                    )
                 })
             });
             assert_eq!(costs.map(|cost| cost.0), shared_registration);

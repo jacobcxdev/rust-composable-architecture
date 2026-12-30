@@ -173,15 +173,19 @@ where
     M: MapLeaves<Source, Mapped, C, D>,
 {
     let (program, scope) = effect.into_parts();
+    let map_leaf = |leaf: RuntimeLeaf<Source, C>, map: M| -> RuntimeLeaf<Mapped, D> {
+        match leaf {
+            RuntimeLeaf::Run(operation) => RuntimeLeaf::Run(map.run(operation)),
+            RuntimeLeaf::Fallible(operation) => RuntimeLeaf::Fallible(map.fallible(operation)),
+            RuntimeLeaf::Future(future) => RuntimeLeaf::Future(map.future(future)),
+        }
+    };
     let program = match program {
         Program::None => Program::None,
         Program::Dismiss(target) => Program::Dismiss(target),
         Program::Send(action) => Program::Send(map.action(action)),
-        Program::Runtime(leaf) => Program::Runtime(match leaf {
-            RuntimeLeaf::Run(operation) => RuntimeLeaf::Run(map.run(operation)),
-            RuntimeLeaf::Fallible(operation) => RuntimeLeaf::Fallible(map.fallible(operation)),
-            RuntimeLeaf::Future(future) => RuntimeLeaf::Future(map.future(future)),
-        }),
+        Program::Runtime(leaf) => Program::Runtime(map_leaf(leaf, map)),
+        Program::Delayed(duration, leaf) => Program::Delayed(duration, map_leaf(leaf, map)),
         Program::Merge(effects) => Program::Merge(
             effects
                 .into_iter()

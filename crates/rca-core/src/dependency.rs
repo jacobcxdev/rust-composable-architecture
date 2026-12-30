@@ -75,10 +75,10 @@ impl DependencyLayer<'_> {
 /// This context cannot outlive reduction. For asynchronous work, capture an owned
 /// dependency handle or the result of [`Self::issue_reporter`] or [`Self::dismiss`].
 pub struct ReduceContext<'a> {
-    /// Keeps the store's reporting endpoint available to borrowed child contexts.
-    issues: crate::IssueReporter,
+    /// Borrows the Store's reporting endpoint until work captures its own copy.
+    issues: &'a crate::IssueReporter,
     /// Names the nearest presentation lifetime, without extending its authority.
-    dismiss_target: Option<crate::composition::DismissTarget>,
+    dismiss_target: Option<&'a crate::composition::DismissTarget>,
     /// Borrows the store's cache and overrides exclusively for this reduction.
     dependencies: &'a mut DependencyValues,
     /// Captures one monotonic time for the entire reduction and its child contexts.
@@ -87,6 +87,8 @@ pub struct ReduceContext<'a> {
     scopes: &'a mut ScopeRegistry,
     /// Selects the parent for newly mounted scopes and input gate operations.
     current_scope: ScopeToken,
+    /// Borrows an unregistered child selection only during its synchronous reduction.
+    pending: Option<&'a mut PendingEntry>,
     /// Collects retirements for the store's later effect and task reconciliation.
     transitions: &'a mut ScopeTransitionBatch,
     /// Borrows reducer-owned overlays, from the innermost layer outwards.
@@ -107,11 +109,12 @@ impl<'a> ReduceContext<'a> {
         transitions: &'a mut ScopeTransitionBatch,
     ) -> Self {
         Self {
-            issues: crate::IssueReporter::default(),
+            issues: &crate::issue::DISABLED,
             dismiss_target: None,
             dependencies,
             now,
             current_scope: scopes.root(),
+            pending: None,
             scopes,
             transitions,
             feature_dependencies: None,
@@ -122,7 +125,7 @@ impl<'a> ReduceContext<'a> {
     }
 
     /// Replaces the endpoint inherited by child contexts and captured reporters.
-    pub(crate) fn with_issue_reporter(mut self, issues: crate::IssueReporter) -> Self {
+    pub(crate) fn with_issue_reporter(mut self, issues: &'a crate::IssueReporter) -> Self {
         self.issues = issues;
         self
     }
@@ -140,12 +143,13 @@ impl<'a> ReduceContext<'a> {
     /// Lends all context state for a shorter borrow, retaining the active scope.
     pub(crate) fn reborrow(&mut self) -> ReduceContext<'_> {
         ReduceContext {
-            issues: self.issues.clone(),
-            dismiss_target: self.dismiss_target.clone(),
+            issues: self.issues,
+            dismiss_target: self.dismiss_target,
             dependencies: self.dependencies,
             now: self.now,
             scopes: self.scopes,
             current_scope: self.current_scope,
+            pending: self.pending.as_deref_mut(),
             transitions: self.transitions,
             feature_dependencies: self.feature_dependencies,
             explicit_dependencies: self.explicit_dependencies,
@@ -175,7 +179,7 @@ impl<'a> ReduceContext<'a> {
     /// a required issue; requesting the client alone does not report.
     #[must_use]
     pub fn dismiss(&self) -> crate::Dismiss {
-        crate::Dismiss::new(self.dismiss_target.clone(), self.issues.clone())
+        crate::Dismiss::new(self.dismiss_target.cloned(), self.issues.clone())
     }
 
     /// Runs child reduction with temporary authority for its presentation lifetime.
@@ -183,25 +187,11 @@ impl<'a> ReduceContext<'a> {
     /// The parent retains its dismissal target, including when the operation panics.
     pub(crate) fn with_dismiss_target<Output>(
         &mut self,
-        target: crate::composition::DismissTarget,
+        target: &crate::composition::DismissTarget,
         operation: impl FnOnce(&mut ReduceContext<'_>) -> Output,
     ) -> Output {
-        let mut child = ReduceContext {
-            issues: self.issues.clone(),
-            dismiss_target: Some(target),
-            dependencies: self.dependencies,
-            now: self.now,
-            scopes: self.scopes,
-            current_scope: self.current_scope,
-            transitions: self.transitions,
-            feature_dependencies: self.feature_dependencies,
-            explicit_dependencies: self.explicit_dependencies,
-            #[cfg(feature = "diagnostics")]
-            lifecycle: self
-                .lifecycle
-                .as_mut()
-                .map(crate::diagnostics::LifecycleCall::reborrow),
-        };
+        let mut child = self.reborrow();
+        child.dismiss_target = Some(target);
         operation(&mut child)
     }
 
@@ -275,12 +265,13 @@ impl<'a> ReduceContext<'a> {
             parent: self.feature_dependencies,
         };
         let mut child = ReduceContext {
-            issues: self.issues.clone(),
-            dismiss_target: self.dismiss_target.clone(),
+            issues: self.issues,
+            dismiss_target: self.dismiss_target,
             dependencies: self.dependencies,
             now: self.now,
             scopes: self.scopes,
             current_scope: self.current_scope,
+            pending: self.pending.as_deref_mut(),
             transitions: self.transitions,
             feature_dependencies: Some(&layer),
             explicit_dependencies: self.explicit_dependencies,
@@ -317,12 +308,13 @@ impl<'a> ReduceContext<'a> {
                 parent: self.explicit_dependencies,
             };
             let mut child = ReduceContext {
-                issues: self.issues.clone(),
-                dismiss_target: self.dismiss_target.clone(),
+                issues: self.issues,
+                dismiss_target: self.dismiss_target,
                 dependencies: self.dependencies,
                 now: self.now,
                 scopes: self.scopes,
                 current_scope: self.current_scope,
+                pending: self.pending.as_deref_mut(),
                 transitions: self.transitions,
                 feature_dependencies: self.feature_dependencies,
                 explicit_dependencies: Some(&layer),
@@ -367,7 +359,8 @@ impl<'a> ReduceContext<'a> {
         gate: &crate::InputGate,
         open: bool,
     ) -> Result<(), crate::TaskAccessError> {
-        self.scopes.set_input_open(self.current_scope, gate, open)
+        let owner = self.resolve_scope();
+        self.scopes.set_input_open(owner, gate, open)
     }
 
     #[cfg(test)]
@@ -395,6 +388,17 @@ impl<'a> ReduceContext<'a> {
         self.scopes.put_scope_cache(token, cache);
     }
 
+    /// Resolves an unkeyed declaration without a second search by identity.
+    pub(crate) fn mount_unit(&mut self, slot: &mut ScopeSlot) -> ScopeToken {
+        let parent = self.resolve_scope();
+        if let Some(token) = self.scopes.current_unit(parent, slot) {
+            return token;
+        }
+        let token = self.mount(Self::node(slot), ScopeIdentity::unit());
+        slot.remember_unit(token);
+        token
+    }
+
     /// Resolves a child lifetime and reports installation only when it is new.
     pub(crate) fn mount<Value>(
         &mut self,
@@ -404,20 +408,65 @@ impl<'a> ReduceContext<'a> {
     where
         Value: Eq + Hash + Send + Sync + 'static,
     {
-        let outcome = self
-            .scopes
-            .mount_outcome(self.current_scope, node, identity);
+        let parent = self.resolve_scope();
+        let outcome = self.scopes.mount_outcome(parent, node, identity);
         #[cfg(feature = "diagnostics")]
         if outcome.inserted
             && let Some(call) = self.lifecycle.as_mut()
         {
             call.emit(crate::diagnostics::LifecycleKind::Installed {
                 lifetime: outcome.token.diagnostic_id(),
-                parent: Some(self.current_scope.diagnostic_id()),
+                parent: Some(parent.diagnostic_id()),
                 configuration: None,
             });
         }
         outcome.token
+    }
+
+    /// Returns whether an observer needs installation events for untouched entries.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn observes_lifetimes(&self) -> bool {
+        self.lifecycle.is_some()
+    }
+
+    /// Enters an insertion which has not acquired effect or descendant authority.
+    pub(crate) fn with_keyed_entry<T>(
+        &mut self,
+        collection: ScopeToken,
+        revision: u64,
+        index: usize,
+        resolve: fn(&mut ScopeRegistry, ScopeToken, u64, usize) -> ScopeToken,
+        operation: impl FnOnce(&mut ReduceContext<'_>) -> T,
+    ) -> (T, Option<ScopeToken>) {
+        let mut entry = PendingEntry {
+            collection,
+            revision,
+            index,
+            resolve,
+            token: None,
+        };
+        let mut child = self.reborrow().in_scope(collection);
+        child.pending = Some(&mut entry);
+        let output = operation(&mut child);
+        (output, entry.token)
+    }
+
+    /// Acquires the child's actual lifetime before mounting or capturing any work.
+    #[inline]
+    fn resolve_scope(&mut self) -> ScopeToken {
+        if let Some(entry) = self.pending.as_deref_mut()
+            && self.current_scope == entry.collection
+        {
+            self.current_scope = *entry.token.get_or_insert_with(|| {
+                (entry.resolve)(self.scopes, entry.collection, entry.revision, entry.index)
+            });
+        }
+        self.current_scope
+    }
+
+    /// Lends the registry for a child effect after its synchronous selection ends.
+    pub(crate) fn scopes_mut(&mut self) -> &mut ScopeRegistry {
+        self.scopes
     }
 
     /// Selects a token already validated by the transaction boundary before user entry.
@@ -455,12 +504,25 @@ impl<'a> ReduceContext<'a> {
         operation(&mut *guard.context)
     }
 
+    /// Ends a keyed reservation. An idle row owns no resources, but its
+    /// departure still triggers pruning of wrapped work. One actual token
+    /// is enough to request pruning when no registered child has left.
+    pub(crate) fn leave_entry(&mut self, token: ScopeToken) {
+        self.leave(token);
+        if self.transitions.is_empty() {
+            self.transitions.extend(std::iter::once(token));
+        }
+    }
+
     /// Retires a scope subtree and records transitions before lifecycle notifications.
     pub(crate) fn leave(&mut self, token: ScopeToken) {
-        let retired = self.scopes.leave(token);
+        let Some(descendants) = self.scopes.retire(token) else {
+            return;
+        };
+        let retired = descendants.iter().copied().chain(std::iter::once(token));
         #[cfg(feature = "diagnostics")]
         {
-            self.transitions.extend(retired.iter().copied());
+            self.transitions.extend(retired.clone());
             if let Some(call) = self.lifecycle.as_mut() {
                 for token in retired {
                     call.emit(crate::diagnostics::LifecycleKind::Retired {
@@ -472,6 +534,20 @@ impl<'a> ReduceContext<'a> {
         #[cfg(not(feature = "diagnostics"))]
         self.transitions.extend(retired);
     }
+}
+
+/// Lends one keyed selection across nested dependency layers.
+struct PendingEntry {
+    /// Names the collection that owns the snapshot and this child.
+    collection: ScopeToken,
+    /// Names this insertion within that snapshot.
+    revision: u64,
+    /// Identifies a candidate slot; the revision must agree before use.
+    index: usize,
+    /// Resolves the typed snapshot before a descendant can capture its parent.
+    resolve: fn(&mut ScopeRegistry, ScopeToken, u64, usize) -> ScopeToken,
+    /// Allows a second reborrow to select the same parent after resolution.
+    token: Option<ScopeToken>,
 }
 
 /// Restores the context's selected scope without undoing registry mutations.
@@ -505,6 +581,51 @@ mod tests {
     use super::{DependencyKey, DependencyValues, ReduceContext};
     use crate::MonotonicInstant;
     use crate::store::scope::{ScopeIdentity, ScopeRegistry, ScopeSlot};
+
+    #[test]
+    fn unit_hints_do_not_transfer_authority_across_registries_or_parents() {
+        let mut dependencies = DependencyValues::new();
+        let (_first, mut first) = ScopeRegistry::for_test();
+        let (_second, mut second) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut slot = ScopeSlot::new();
+        let original = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut first,
+            &mut transitions,
+        ).mount_unit(&mut slot);
+
+        let (_third, mut third) = ScopeRegistry::for_test();
+        let mut keyed = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut third,
+            &mut transitions,
+        );
+        let key = keyed.mount(ReduceContext::node(&mut slot), ScopeIdentity::new(()));
+        assert_eq!(key, original);
+        assert_ne!(keyed.mount_unit(&mut slot), key);
+        slot.remember_unit(original);
+
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut second,
+            &mut transitions,
+        );
+        let unrelated = context.mount_unit(&mut ScopeSlot::new());
+        assert_eq!(original, unrelated, "token numbers collide across Stores");
+        let other = context.mount_unit(&mut slot);
+        assert_ne!(other, unrelated);
+        assert_eq!(context.mount_unit(&mut slot), other);
+        let nested = context.with_scope(unrelated, |context| context.mount_unit(&mut slot));
+        assert_ne!(nested, other);
+        assert_eq!(context.mount_unit(&mut slot), other);
+        context.leave(other);
+        assert_ne!(context.mount_unit(&mut slot), other);
+        assert_eq!(context.with_scope(unrelated, |context| context.mount_unit(&mut slot)), nested);
+    }
 
     #[test]
     fn nested_scope_panics_restore_selection_without_undoing_retirement() {
@@ -552,7 +673,6 @@ mod tests {
         assert_eq!(context.current_scope, root_token);
         assert!(context.scopes().is_current(outer));
         assert!(context.scopes().is_current(root_token));
-        drop(context);
         assert!(transitions.contains(retired_inner.expect("inner callback ran")));
         assert!(!transitions.contains(outer));
     }
@@ -632,7 +752,6 @@ mod tests {
             root.dependency::<Resource>(),
             &stored_weak.upgrade().unwrap(),
         ));
-        drop(root);
         let transitions = root_transitions;
         assert!(transitions.contains(first));
         assert!(transitions.contains(second));

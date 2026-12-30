@@ -69,6 +69,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use actor::Actor;
+pub use actor::caller::CallerStore;
 pub use builder::{DEFAULT_MAILBOX_CAPACITY, StoreBuilder};
 use command::{ActionCommand, Command, CommitError, OwnedActionCommand, TerminalReply};
 pub use command_port::{CommandPort, CommandReceipt, CommandSite, TryCommandError};
@@ -119,7 +120,8 @@ use crate::{
 /// The [`Self::ready`] future waits for structural installation.
 ///
 /// Reducers, read queries, and observation selectors run on the actor.
-/// If one panics, the panic propagates on the actor task, not through the request's reply.
+/// If one panics, the panic propagates on the task running that turn, not through the reply.
+/// With a [`CallerStore`], this can be the caller or an effect task.
 /// Unwinding closes the Store for all handles. Later requests cannot run.
 ///
 /// Creating a scope-registration future prepares its projection and embedding
@@ -717,7 +719,8 @@ impl<State, Action> Store<State, Action> {
     /// If several commits arrive before the reader requests another value,
     /// it receives only the latest selection.
     /// If the selector panics, it closes the Store, not just this observation.
-    /// The panic propagates on the actor task.
+    /// The panic propagates on the task that ran the selector. With a
+    /// [`CallerStore`], later selections can run on a caller or effect task.
     ///
     /// # Errors
     ///

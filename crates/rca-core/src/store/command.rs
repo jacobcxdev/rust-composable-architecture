@@ -18,12 +18,58 @@ use crate::store::scope::{HandleRegistrationCommandCore, HandleScope, ScopeToken
 /// A committed action's causal task, or the reason its commit failed.
 pub(crate) type CommitResult = Result<ActionTask, CommitError>;
 
+/// Preserve the panic already in flight when a shutdown callback also fails.
+pub(super) fn notify_on_shutdown(unwinding: bool, notify: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    if !unwinding {
+        notify();
+    } else if let Err(error) = catch_unwind(AssertUnwindSafe(notify))
+        && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(error)))
+    {
+        // A failing destructor can leave another payload. Free ordinary
+        // messages, but never run a chain of arbitrary failing destructors.
+        if !nested.is::<&'static str>() && !nested.is::<String>() {
+            std::mem::forget(nested);
+        }
+    }
+}
+
+/// A single reply. Closing an unanswered channel may run the caller's waker.
+pub(super) struct Reply<T>(
+    /// Absent for an actor-owned timer, or after publishing a result.
+    Option<futures_channel::oneshot::Sender<T>>,
+);
+
+impl<T> Reply<T> {
+    /// Keep ownership until publication or command disposal.
+    pub(super) fn new(sender: futures_channel::oneshot::Sender<T>) -> Self {
+        Self(Some(sender))
+    }
+
+    /// Disarm before waking the caller. A successful send can still unwind.
+    pub(super) fn send(mut self, value: T) -> Result<(), T> {
+        match self.0.take() {
+            Some(sender) => sender.send(value),
+            None => Err(value),
+        }
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            notify_on_shutdown(std::thread::panicking(), || drop(sender));
+        }
+    }
+}
+
 /// Publishes one commit result, with optional test-visible progress metadata.
 ///
 /// Losing the receiver does not cancel the action or its causal work.
 pub(crate) struct CommitSender(
     /// Absent for actor-owned timers, which have no waiting caller.
-    Option<futures_channel::oneshot::Sender<CommitResult>>,
+    Reply<CommitResult>,
     /// Records terminal progress before channel destruction can wake a waiter.
     #[cfg(feature = "test-util")]
     super::task_context::TerminalGuard,
@@ -50,7 +96,7 @@ pub(crate) fn commit_channel() -> (CommitSender, CommitReceiver) {
     let (sender, receiver) = futures_channel::oneshot::channel();
     (
         CommitSender(
-            Some(sender),
+            Reply::new(sender),
             #[cfg(feature = "test-util")]
             super::task_context::TerminalGuard::new(None),
         ),
@@ -62,7 +108,7 @@ impl CommitSender {
     /// Creates a reply sink for actor-owned timers, which have no commit waiter.
     pub(crate) const fn disconnected() -> Self {
         Self(
-            None,
+            Reply(None),
             #[cfg(feature = "test-util")]
             super::task_context::TerminalGuard::new(None),
         )
@@ -112,14 +158,11 @@ impl CommitSender {
         #[cfg(feature = "test-util")]
         let sender = {
             let mut this = self;
-            this.0.take()
+            std::mem::replace(&mut this.0, Reply(None))
         };
         #[cfg(not(feature = "test-util"))]
         let sender = self.0;
-        match sender {
-            Some(sender) => sender.send(result),
-            None => Err(result),
-        }
+        sender.send(result)
     }
 }
 
@@ -340,6 +383,8 @@ pub(crate) enum Command<
     Snapshot(async_channel::Sender<crate::testing::ActorDiagnostics>),
     /// Closes admission, rejects queued commands and waits for actor teardown.
     Shutdown(TerminalReply<C::Terminal>),
+    /// An external caller yielded to the actor with a reusable reply slot.
+    CallerAction(Action, super::actor::caller::reply::Sender<ActionTask>),
 }
 
 /// Erases a shared embedder without requiring child action storage to be shared.

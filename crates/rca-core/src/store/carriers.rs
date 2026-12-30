@@ -196,6 +196,7 @@ pub(crate) trait Execution<S, A>: Carriers<S, A> {
         leaf: EffectLeaf<A, Self::Effects>,
         ingress: Weak<CommandIngress<Command<S, A, Self>>>,
         provenance: Provenance,
+        caller: Option<&Weak<super::actor::caller::Handoff<S, A>>>,
     ) -> Self::Future;
 }
 
@@ -263,6 +264,7 @@ impl<S: Send + 'static, A: Send + 'static> Execution<S, A> for Shared {
         leaf: EffectLeaf<A, Self::Effects>,
         ingress: Weak<CommandIngress<Command<S, A>>>,
         provenance: Provenance,
+        caller: Option<&Weak<super::actor::caller::Handoff<S, A>>>,
     ) -> Self::Future {
         let sender = move |authority| {
             move |action| super::transaction::send_effect_action(&ingress, &authority, action)
@@ -289,6 +291,24 @@ impl<S: Send + 'static, A: Send + 'static> Execution<S, A> for Shared {
                 })
             }
             EffectLeaf::Future(future) => {
+                if let Some(caller) = caller
+                    && provenance.operations().is_empty()
+                {
+                    let caller = Weak::clone(caller);
+                    return registry.register(prepared, async move {
+                        if let Some(action) = future.await {
+                            let Some(caller) = caller.upgrade() else {
+                                return;
+                            };
+                            let Some((action, provenance)) = caller.try_reply(provenance, action)
+                            else {
+                                return;
+                            };
+                            drop(caller);
+                            let _ = sender(provenance)(action).await;
+                        }
+                    });
+                }
                 let send = sender(provenance);
                 registry.register(prepared, async move {
                     if let Some(action) = future.await {

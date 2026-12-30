@@ -169,6 +169,9 @@ pub struct IssueReporter {
     endpoint: Option<Arc<Endpoint>>,
 }
 
+/// No handler is installed until a Store supplies its own reporter.
+pub(crate) static DISABLED: IssueReporter = IssueReporter { endpoint: None };
+
 impl IssueReporter {
     /// Creates a standalone endpoint that invokes an explicitly supplied handler.
     ///

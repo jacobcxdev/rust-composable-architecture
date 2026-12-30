@@ -186,9 +186,8 @@ where
         }
 
         let mut effect = if let Some(target) = presented_target {
-            context.with_dismiss_target(target.clone(), |context| {
-                self.parent.reduce(state, action, context)
-            })
+            context
+                .with_dismiss_target(target, |context| self.parent.reduce(state, action, context))
         } else {
             self.parent.reduce(state, action, context)
         };
@@ -379,7 +378,7 @@ mod tests {
                     &mut scopes,
                     &mut context_transitions,
                 )
-                .with_issue_reporter(reporter);
+                .with_issue_reporter(&reporter);
                 let panic = catch_unwind(AssertUnwindSafe(|| {
                     reducer.reduce(&mut None, &action, &mut context)
                 }))
@@ -397,13 +396,14 @@ mod tests {
             let mut dependencies = DependencyValues::new();
             let (_scopes_lifecycle, mut scopes) = ScopeRegistry::for_test();
             let mut context_transitions = crate::store::scope::ScopeTransitionBatch::default();
+            let reporter = IssueReporter::new(|_| std::panic::panic_any(17_u8));
             let mut context = ReduceContext::new(
                 &mut dependencies,
                 MonotonicInstant::ZERO,
                 &mut scopes,
                 &mut context_transitions,
             )
-            .with_issue_reporter(IssueReporter::new(|_| std::panic::panic_any(17_u8)));
+            .with_issue_reporter(&reporter);
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 reducer.reduce(&mut None, &action, &mut context)
             }))
@@ -426,13 +426,14 @@ mod tests {
             let mut dependencies = DependencyValues::new();
             let (_scopes_lifecycle, mut scopes) = ScopeRegistry::for_test();
             let mut context_transitions = crate::store::scope::ScopeTransitionBatch::default();
+            let reporter = collector.reporter();
             let mut context = ReduceContext::new(
                 &mut dependencies,
                 MonotonicInstant::ZERO,
                 &mut scopes,
                 &mut context_transitions,
             )
-            .with_issue_reporter(collector.reporter());
+            .with_issue_reporter(&reporter);
             let effect = reducer.reduce(&mut None, &action, &mut context);
             assert!(matches!(effect.program, Program::None));
             assert_eq!(calls.get(), 1);

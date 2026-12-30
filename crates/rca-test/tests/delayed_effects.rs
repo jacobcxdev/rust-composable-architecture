@@ -440,6 +440,72 @@ fn debounce_replaces_waiting_work_and_cancels_running_work() {
 }
 
 #[test]
+fn reusable_keys_match_ordinary_ids_but_not_colliding_values() {
+    use rca_core::{CancellationKey, Reduce};
+    use std::hash::{Hash, Hasher};
+
+    // Deliberately put both IDs in the same hash bucket.
+    #[derive(PartialEq, Eq)]
+    struct Request(u8);
+
+    impl Hash for Request {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u8(0);
+        }
+    }
+
+    #[derive(Debug)]
+    enum Edit {
+        Start,
+        Join,
+        Neighbour,
+        Replace,
+        Stop,
+        Saved,
+    }
+
+    block_on(async {
+        let key = CancellationKey::new(Request(1));
+        let equal = CancellationKey::new(Request(1));
+        let neighbour = CancellationKey::new(Request(2));
+        let feature = Reduce::new(move |count: &mut usize, action: &Edit, _| {
+            let save = || Effect::send_after(DELAY, Edit::Saved);
+            match action {
+                Edit::Start => save().cancellable(Request(1)),
+                Edit::Join => save().cancellable_with(&key),
+                Edit::Neighbour => save().cancellable_with(&neighbour),
+                Edit::Replace => save().cancellable_in_flight_with(&equal),
+                Edit::Stop => Effect::cancel_with(&key),
+                Edit::Saved => {
+                    *count += 1;
+                    Effect::none()
+                }
+            }
+        });
+
+        let mut store = TestStore::new(0, feature);
+        let first = store.send(Edit::Start).await.unwrap();
+        let joined = store.send(Edit::Join).await.unwrap();
+        let other = store.send(Edit::Neighbour).await.unwrap();
+        assert!(!first.is_finished() && !joined.is_finished());
+
+        let latest = store.send(Edit::Replace).await.unwrap();
+        assert!(first.is_finished() && joined.is_finished());
+        assert!(!latest.is_finished() && !other.is_finished());
+        let _ = store.send(Edit::Stop).await.unwrap();
+        assert!(latest.is_finished() && !other.is_finished());
+
+        store.advance(DELAY).await.unwrap();
+        let _ = store
+            .receive_with(|action| matches!(action, Edit::Saved), |count| *count = 1)
+            .await
+            .unwrap();
+        other.finish().await.unwrap();
+        store.finish().await.unwrap();
+    });
+}
+
+#[test]
 fn root_cancellation_drops_waiting_and_running_captures() {
     for elapsed in [0, 10] {
         block_on(async {

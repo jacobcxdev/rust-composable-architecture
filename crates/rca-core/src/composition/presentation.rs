@@ -326,7 +326,7 @@ where
                     token,
                 );
                 let effect = context.with_scope(token, |context| {
-                    context.with_dismiss_target(target.clone(), |context| {
+                    context.with_dismiss_target(&target, |context| {
                         self.child.reduce(child, action, context)
                     })
                 });
@@ -400,6 +400,7 @@ pub(crate) fn bind_dismiss<Action>(
         Program::None
         | Program::Send(_)
         | Program::Runtime(_)
+        | Program::Delayed(..)
         | Program::Cancel(_)
         | Program::Wait(_)
         | Program::ScheduledSend { .. }

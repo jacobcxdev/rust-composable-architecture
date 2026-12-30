@@ -32,6 +32,7 @@ You do not need experience with Swift or another architecture library.
 | Start or stop a child independently of its parent | [Install a child feature](usage/structural-features.md) |
 | Represent jobs that create more jobs | [Choose a tree or a stack](usage/recursive-jobs.md) |
 | Work with a value that must stay on one thread | [Use local composition or a Local Store](usage/local-composition.md) |
+| Process a short action or read on the calling task | [Compare caller turns with an ordinary Store](usage/runtime.md#let-a-caller-run-a-short-turn) |
 | Replace a real service in a test | [Supply a dependency](usage/dependencies.md) or [test a request or stream](usage/external-clients.md) |
 | Share one mutable value between owners | [Share state](usage/shared-state.md) |
 | Save edits and load them after a restart | [Persist a document](usage/persistence.md) |
