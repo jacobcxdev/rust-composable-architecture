@@ -142,6 +142,15 @@ impl<T> Sender<T> {
         let mut message = Some(value);
         let mut listener: Option<event_listener::EventListener> = None;
         poll_fn(move |context| {
+            // Consume the wake before taking a slot, so admission cannot
+            // pass it to a second sender. On Full, check the listener again:
+            // replacing a waker can free and refill a slot during this poll.
+            if let Some(waiting) = listener.as_mut()
+                && message.is_some()
+                && Pin::new(waiting).poll(context).is_ready()
+            {
+                listener = None;
+            }
             while let Some(value) = message.take() {
                 match self.try_send_map(value, make) {
                     Ok(()) => {
