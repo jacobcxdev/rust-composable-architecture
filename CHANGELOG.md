@@ -2,6 +2,29 @@
 
 This file records notable changes to RCA.
 
+## Unreleased
+
+### Store and effects
+
+- Added [caller turns](docs/usage/runtime.md#let-a-caller-run-a-short-turn) for short actions and reads.
+  Use `Store::builder(state, feature, runtime).build_for_caller()?` to opt in.
+  A `CallerStore` still needs a running host. Reducers and selectors can run on the caller or an effect task.
+  Existing Store constructors keep their scheduling behaviour.
+- Added [`CancellationKey`](docs/usage/runtime.md#reuse-a-cancellation-id) for repeated requests.
+  Shared and local effects can reuse the same ID and its hash.
+  An equal ordinary ID still matches in the same scope. Children keep separate cancellation lifetimes.
+- Reduced the work needed to register delayed effects, deliver replies, and track completion.
+  A single finite wait can run without building a timer index.
+- Fixed a missed wake when a sender failed during admission. If a second wake panics during shutdown, guarded callbacks now preserve the original failure.
+
+### Child features
+
+- Reduced [keyed collection](docs/usage/composition.md) storage for idle children and skipped repeated checks of unchanged rows.
+  Moving a child preserves its work. Removing it and reusing its ID still rejects replies from the old child.
+- Reused information about mounted children across edits. An unchanged set of children no longer needs a fresh list for each action.
+
+These changes require no migration, new Cargo features, or newer Rust compiler.
+
 ## 0.1.1
 
 ### SQLite

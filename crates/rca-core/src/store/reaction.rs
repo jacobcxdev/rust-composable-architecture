@@ -30,7 +30,7 @@ pub(crate) type BeforeMutation<'a, S> = dyn FnMut(&S, &ScopeRegistry) -> bool + 
 /// Positions of changed hooks in a completed run of direct, fixed leaves.
 ///
 /// The collection retains no state, scope authority, or callbacks here.
-/// Contiguous runs need no allocation, even when every leaf has a hook.
+/// Runs with hooks on all or none of their leaves need no offsets.
 #[derive(Clone)]
 pub(crate) enum LeafReactions {
     /// All leaves can be skipped.

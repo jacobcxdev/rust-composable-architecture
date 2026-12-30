@@ -36,6 +36,16 @@ store.finish().await?;
 
 The complete example, including the reducer, is in `crates/rca-test/tests/test_store.rs` in the matching revision.
 
+## Test the scheduling decision
+
+Use `TestStore` for the feature's behaviour. To check where work runs, exercise the real Store with a controlled runtime.
+For `CallerStore`, drive the host until idle. Then try a send or a read.
+Repeat with an earlier write admitted through `handle().try_send(...)`. The next read must see that write.
+Keep driving the runtime. Do not depend on a direct turn. A gate that can suspend a transaction keeps turns on the actor task.
+See `crates/rca-core/tests/store_actor/caller.rs` in the matching revision.
+
+## Reject stale replies
+
 To test an old reply already in the mailbox, use a real `Store` with a `DeterministicRuntime`:
 
 1. Keep the original child's effect sender. Queue a same-ID replacement with `try_send` without driving the Store.

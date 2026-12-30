@@ -35,7 +35,7 @@ const BLOCK_LEN: usize = 512;
 /// Identifies one insertion in both its lineage and its Store.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Installation {
-    /// Allocated by the collection, independently of its clone branches.
+    /// The collection and its clones share the counter that assigns this revision.
     revision: u64,
     /// Reserved in the same order as for observed installations.
     token: ScopeToken,

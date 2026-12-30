@@ -293,6 +293,8 @@ impl<A: 'static> Effect<A> {
     /// The Store adds `duration` to the runtime clock sample for the turn that
     /// registers the timer, not to the time the caller receives a commit reply.
     /// Delivery happens in a later actor turn and can be late.
+    /// If the deadline reaches [`crate::MonotonicInstant::MAX`], the timer stays
+    /// pending until cancellation or shutdown.
     pub fn send_after(duration: std::time::Duration, action: A) -> Self {
         Self {
             program: Program::ScheduledSend {
@@ -343,6 +345,10 @@ impl<A: 'static> Effect<A> {
     }
 
     /// Generates fixed-rate actions until cancelled.
+    ///
+    /// The first action is due after one period. Late ticks catch up from the
+    /// previous deadline, not from the time the actor processed the last tick.
+    /// A deadline of [`crate::MonotonicInstant::MAX`] stays pending.
     ///
     /// # Panics
     ///

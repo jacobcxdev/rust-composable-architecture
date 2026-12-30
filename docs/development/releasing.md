@@ -12,15 +12,14 @@ Cargo publishes `rca` before the package that depends on it.
 
 ## Before you tag
 
-1. Fetch `origin/main`. Review the complete diff from the last published release to the tip of `origin/main`. For the first full release, review the whole project.
+1. Fetch `origin/main`. Review the complete diff from the last published release to the tip of `origin/main`.
 2. Complete the [documentation and skill review](#review-documentation-and-skills).
    Check the package versions, required continuous integration (CI) checks, and [release qualification](qualification.md).
 3. Check the existing Git tags, [GitHub releases](https://github.com/jacobcxdev/rust-composable-architecture/releases), and crates.io versions.
    Use a maintainer account to see draft releases. Resolve any partial or conflicting release first.
 4. Select the next version according to the [release sequence](../../scripts/check_release_tag.py).
    Do not skip a patch, minor, or major number within the chosen release type.
-5. For the first full release, [configure the upload token](#first-release-set-up-the-credential) before creating the tag.
-   For later releases, check [trusted publishing](#later-releases-use-trusted-publishing) for each crate.
+5. Check [trusted publishing](#check-trusted-publishing) for each crate. Confirm that the [changelog](../../CHANGELOG.md) names the release and covers the full diff.
 6. After merge, [qualify the signed commit on `main`](#qualify-the-merged-commit).
    Fetch `origin/main` again immediately before tagging. If its tip has changed, stop.
 7. Create a signed, **annotated** tag directly on that commit. An annotated tag carries the release name, a message, and the signature.
@@ -32,14 +31,8 @@ Cargo publishes `rca` before the package that depends on it.
 Fetch `origin/main`. Check the signature and required CI results for its tip. This is the commit you will tag.
 A merge creates a new commit ID. Its Git tree identifies the tracked files, their contents, and their modes.
 
-For the first full release, complete the [macOS and Windows allocation checks](benchmarking.md#check-the-first-full-release) before tagging:
-
-- For a squash merge, measure the signed commit on `main` on both platforms. Check both memory guard results.
-  The squash has one parent: the previous tip of `main`. Matching files do not link the squash to the measured PR commit.
-- For an existing two-parent merge, [check whether the original measurements apply](benchmarking.md#reuse-a-measured-pr-after-merge).
-  If either platform lacks valid evidence for the release commit, measure that commit on that platform.
-
-For a later release:
+Use the last published runtime release as the comparison point.
+The [first-release allocation checks](benchmarking.md#check-the-first-full-release) established the starting point. They do not replace the following comparisons.
 
 1. [Select the workloads](qualification.md#select-the-release-workloads) from the complete diff and the changes since each workload's last measurement.
 2. Before measurement, [record the decision](qualification.md#record-the-decision) for each workload, platform, and metric.
@@ -69,27 +62,17 @@ If a reader cannot use the documented API as shown, fix it through a pull reques
 
 The signed tag identifies one revision of the code, guides, examples, and skills. Do not move an old tag to change its guidance.
 
-## First release: set up the credential
+## Check trusted publishing
 
-The `v0.0.1` preview covered only `rca` and `rust-composable-architecture`. Check that crates.io lists both preview packages.
-A Git tag alone does not prove that an upload succeeded.
+The [publication workflow](../../.github/workflows/publish-crates.yml) requests a short-lived token for existing crates.
+Only the first full release used a stored token. Do not set a new bootstrap secret for a normal release.
 
-1. Complete the crates.io email verification process.
-2. Create a short-lived token with `publish-new` for the new crates. For the two preview crates, grant `publish-update`.
-   Restrict the token to these names:
-
-   | Purpose | Packages |
-   | --- | --- |
-   | Application API, implementation, and macros | `rca`, `rust-composable-architecture`, `rca-core`, `rca-macros` |
-   | Standalone dependency lookup and shared state | `rca-dependencies`, `rca-sharing` |
-   | Tests, runtime, and storage | `rca-test`, `rca-tokio`, `rca-persistence`, `rca-sqlite` |
-   | SQLite driver, derives, and migrations | `rca-diesel`, `rca-diesel-derives`, `rca-diesel-migrations` |
-   | Channels and listeners | `rca-async-channel`, `rca-event-listener`, `rca-event-listener-strategy` |
-
-3. Enter the token directly in GitHub as the `CRATES_IO_BOOTSTRAP_TOKEN` secret of the `crates-io` environment.
-   Do not store it as a repository secret. Never put it in a commit, issue, chat, or workflow log.
-
-Allow time for the initial upload. The registry can limit how often an account creates a new crate.
+1. Compare the packages in the release with the crates listed on crates.io.
+   If the release introduces a new crate, check its first upload procedure before tagging.
+   The current workflow has no new-crate upload step for later releases.
+2. Check [trusted publishing](https://crates.io/docs/trusted-publishing) for each crate.
+   Match repository `jacobcxdev/rust-composable-architecture`, workflow `publish-crates.yml`, and environment `crates-io`.
+3. Check that the GitHub Actions allowlist permits the pinned [official sign-in action](https://github.com/rust-lang/crates-io-auth-action).
 
 ## What you approve
 
@@ -134,15 +117,7 @@ Another maintainer can then repeat the checks after the CI artefacts expire.
 Keep the [measurement anchor](qualification.md#select-the-release-workloads) for each workload, platform, and metric alongside this record.
 Advance only the anchors for fresh, valid measurements. A new release tag alone does not reset the history of costs.
 
-## Later releases: use trusted publishing
+## Check the published documentation
 
-After the first full release, configure [crates.io trusted publishing](https://crates.io/docs/trusted-publishing) for **each** crate.
-Trusted publishing gives an approved GitHub job a temporary upload token. You no longer need a stored registry token.
-
-1. On each crate, specify repository `jacobcxdev/rust-composable-architecture`, workflow filename `publish-crates.yml`, and environment `crates-io`.
-2. Keep the pinned revision of the [official sign-in action](https://github.com/rust-lang/crates-io-auth-action) in the repository's GitHub Actions allowlist.
-3. Revoke the first-release token. Remove its secret from the environment.
-
-The `crates-io` environment still requires approval for crate uploads.
 [Documentation publication](documentation-publishing.md#configure-automatic-publication) uses separate credentials and can run without approval after configuration.
 Check the hosted pages separately from the published crates.

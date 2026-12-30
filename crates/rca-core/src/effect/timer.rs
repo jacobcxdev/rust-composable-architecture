@@ -26,8 +26,8 @@ struct TimerRecord<Payload> {
     payload: Payload,
 }
 
-/// A lone delay needs no map, tree, or dispatch buffer. Once any other timer
-/// arrives, keep the regular indexes and reuse their capacity from then on.
+/// A new queue can hold one finite wait inline. A second wait, a parked
+/// deadline, or another kind of timer switches the queue to indexes for good.
 enum Storage<Payload, Wait> {
     /// Keeps the timer's task, deadline, and authority together, without a map.
     Inline(Option<DueTimer<Wait>>),
@@ -97,7 +97,7 @@ impl<Payload, Wait: Into<Payload>> TimerQueue<Payload, Wait> {
         }
     }
 
-    /// Keeps a single finite wait in the deadline slot, without a record.
+    /// Uses the inline slot for a finite wait if the slot is available.
     pub(crate) fn schedule_wait(&mut self, task: TaskId, deadline: MonotonicInstant, wait: Wait) {
         if matches!(self.storage, Storage::Inline(None)) && deadline != MonotonicInstant::MAX {
             self.next_sequence = self
@@ -115,7 +115,7 @@ impl<Payload, Wait: Into<Payload>> TimerQueue<Payload, Wait> {
         }
     }
 
-    /// Detaches a lone wait without reserving a batch buffer.
+    /// Detaches a due inline wait without reserving a batch buffer.
     pub(crate) fn take_wait(&mut self, now: MonotonicInstant) -> Option<DueTimer<Wait>> {
         let Storage::Inline(slot) = &mut self.storage else {
             return None;
@@ -299,7 +299,7 @@ impl<Payload, Wait: Into<Payload>> TimerQueue<Payload, Wait> {
             .is_some_and(|deadline| deadline <= now)
     }
 
-    /// Reports whether any timer remains, including parked timers.
+    /// Returns true when no timers remain, including parked timers.
     pub(crate) fn is_empty(&self) -> bool {
         // The timer-free actor loop never needs to inspect the storage variant.
         self.next_sequence == 0 || self.len() == 0

@@ -221,6 +221,7 @@ The [persistent counter](examples/persistent-counter/README.md) shows how to sav
 | Which example fits my application? | [Runnable examples and tested recipes](examples/README.md) |
 | How do I connect a native UI or another service? | [Host integration guide](docs/usage/integration-boundaries.md) |
 | How do I reduce work on a busy application path? | [Application performance](docs/usage/performance.md) |
+| Can I process short actions without a trip through the queue? | [Caller turns and their limits](docs/usage/runtime.md#let-a-caller-run-a-short-turn) |
 | How do I choose between runtime speed and binary size? | [Application build profiles](docs/usage/authoring.md#choose-a-release-profile) |
 | Where can I find a type or method? | [Choose the API reference for your version or checkout](docs/README.md#api-reference-and-support) |
 

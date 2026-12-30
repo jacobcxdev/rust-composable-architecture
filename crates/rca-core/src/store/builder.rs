@@ -421,7 +421,7 @@ where
         self.build_using(CallerStore::start)
     }
 
-    /// Leaves all activity on the actor task for an ordinary Store.
+    /// Runs an ordinary Store's transactions on the actor task.
     fn spawn(
         runtime: &Runtime,
         actor: Actor<State, Action>,

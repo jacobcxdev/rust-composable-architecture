@@ -1098,7 +1098,7 @@ struct ActiveEntry {
 }
 
 impl ActiveEntry {
-    /// Mounts a lifetime without allocating a separate owner for the stamp.
+    /// Mounts or reserves a lifetime without a separate owner for the stamp.
     ///
     /// Cold insertion calls this before cloning its cached identifier.
     fn new(
@@ -1158,7 +1158,7 @@ pub(super) struct KeyedSnapshot<Id> {
     entries: IndexMap<Arc<Id>, ActiveEntry>,
     /// Marks entries seen by each full scan; checked exhaustion prevents false retention.
     epoch: u64,
-    /// Holds the next child selection in collections with idle rows.
+    /// Tracks whether the collection stores idle rows separately.
     tracking: Tracking<Id>,
 }
 
@@ -1402,7 +1402,7 @@ fn reconcile_one_edit<Id: Eq + Hash + Clone + Send + Sync + 'static, ChildState>
     false
 }
 
-/// Shares key lookup and hash-before-mount ordering with a complete scan.
+/// Uses the same key lookup and registration order as a complete scan.
 fn reconcile_entry<Id: Eq + Hash + Clone + Send + Sync + 'static>(
     id: &Id,
     stamp: BorrowedEntryStamp<'_>,

@@ -10,6 +10,9 @@
 //! Every reducer implements [`Feature`] automatically. Both forms support mounted children.
 //! A direct `Feature` implementation can also declare typed [`Task`] values.
 //! The caller supplies the runtime. RCA installs no executor or UI framework.
+//! Start with [`Store::new`]. For frequent short actions and reads, compare it
+//! with [`StoreBuilder::build_for_caller`]. A [`CallerStore`] can run callbacks
+//! on a caller or effect task and still needs a running host.
 //!
 //! Start with the [task guides][guides] or run the counter in the
 //! [example applications][examples]. If you use a local checkout, open

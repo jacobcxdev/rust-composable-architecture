@@ -7,8 +7,9 @@
 //! selected Shared or Local runtime only after the transaction has committed.
 //!
 //! Explicit shutdown releases actor-owned resources before acknowledging success.
-//! Unwinding instead drops pending commands through their failure guards. A second
-//! panic from a destructor or waker during unwinding follows Rust's abort behaviour.
+//! Unwinding instead drops pending commands through their failure guards.
+//! Guarded reply and producer wakes preserve the original panic. An unguarded
+//! panic in a destructor during unwinding can still abort the process.
 
 use crate::id_map::IdMap;
 use crate::store::mailbox;

@@ -35,7 +35,8 @@ let effect = Effect::run(move |sender| async move {
 .cancellable_in_flight(RequestId::Search);
 ```
 
-Start the request inside the `Effect::run` callback. Otherwise the delay postpones the result, not the request.
+Start the request inside the `Effect::run` callback or the async block you pass to `Effect::future`.
+If you start the request before building the effect, the delay only postpones the result.
 Put `.cancellable_in_flight(RequestId::Search)` **after** `.delay(...)`. The new effect can then replace the old one during its wait.
 In the reverse order, the Store registers the ID only after the wait ends.
 To cancel without starting another search, return `Effect::cancel(RequestId::Search)`.

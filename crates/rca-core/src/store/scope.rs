@@ -1,8 +1,9 @@
 //! Owns Store-local structural scope lifetimes.
 //!
 //! Structural tokens identify one installed incarnation and are never reused.
-//! Sibling rings preserve retirement order, while collision chains locate equal
-//! identities without treating a hash match as equality. The root has no record.
+//! Sibling rings link active children. For children activated out of order,
+//! retirement restores reservation order. Collision chains check equality
+//! after a hash match. The root has no record.
 //!
 //! Captured authority retains metadata, not state or the lifecycle owner. Projected
 //! handles instead revalidate a user selector before each operation. Selectors,
@@ -368,7 +369,7 @@ impl SiteIndex {
     }
 }
 
-/// Anchors a circular sibling ring in its current retirement order.
+/// Anchors a circular list of active siblings.
 #[derive(Clone, Copy)]
 struct ChildList {
     /// Starts the forward traversal of the nonempty ring.
@@ -633,7 +634,8 @@ where
     }
 }
 
-/// Keeps a keyed or stack insertion alive once, when the handle is acquired.
+/// Captures only the insertion stamp when a handle opens.
+/// Later checks borrow the current stamp and child together.
 pub(crate) struct EntryHandleSelector<Select>(Select);
 
 impl<Select> EntryHandleSelector<Select> {

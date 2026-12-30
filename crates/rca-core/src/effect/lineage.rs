@@ -1,7 +1,8 @@
-//! Tracks complete causal effect lifetimes.
+//! Tracks an action and the work it starts through RCA.
 //!
-//! A lineage starts with one registration hold. Each tracked descendant owns a work lease,
-//! released after its concrete payload. Shared references alone do not hold work.
+//! A lineage starts with one registration hold. Each tracked descendant adds a work lease.
+//! Shared references alone do not hold work. A registry entry can release its lease
+//! before the host finishes tearing down a cancelled future during shutdown.
 //! Completion becomes permanent when the last hold ends. Cancellation requests
 //! revoke authority separately and do not release those holds.
 //!
@@ -298,7 +299,7 @@ mod control_wake_tests {
 /// Separates causal completion ownership from cooperative cancellation authority.
 ///
 /// An `Arc` keeps this metadata alive, but only registration and work leases keep
-/// completion pending. Callers release each lease after its concrete payload.
+/// completion pending. These leases track work, not every captured value.
 pub(crate) struct LineageState {
     /// One initial registration hold plus one count for each live work lease.
     pending: AtomicUsize,
@@ -497,7 +498,7 @@ impl LineageState {
         .poll(cx)
     }
 
-    /// Waits for complete causal destruction without requesting cancellation on drop.
+    /// Waits for all holds to end without requesting cancellation on drop.
     pub(crate) async fn finish(&self) {
         /// Releases the waker on drop without transferring the slot to another wait.
         struct First<'a>(
@@ -550,7 +551,7 @@ impl fmt::Debug for LineageState {
 
 /// Owns one unfinished-work count, released once when the lease is dropped.
 ///
-/// The containing carrier must destroy its concrete payload before this lease.
+/// When a carrier owns both the payload and the lease, it drops the payload first.
 pub(crate) struct LineageWork {
     /// Keeps metadata alive while this lease accounts for unfinished causal work.
     lineage: Arc<LineageState>,

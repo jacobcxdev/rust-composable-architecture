@@ -237,7 +237,7 @@ Checking an unchanged collection takes constant time and allocates nothing.
 RCA can usually account for a single insertion, removal, or move without a full scan.
 If it cannot identify the change, it checks every entry.
 
-For example, a document list might contain thousands of rows, but only two might be saving.
+For example, suppose a list has thousands of documents, but the app is saving only two.
 With integer or `char` IDs, `for_each` can reserve a lifetime for each row and keep a full
 runtime record only for rows that start effects or use nested scopes.
 The lifetime still begins on insertion. Moving a row does not restart a save.
@@ -399,7 +399,10 @@ clearer without extension syntax.
 
 ## Current limitations
 
-Looking up a scope takes constant time on average. If IDs have the same hash, RCA compares them for equality.
+Looking up an indexed scope takes constant time on average. If IDs have the same hash, RCA compares them for equality.
+If RCA has only reserved a row's lifetime, starting its first effect can cost more.
+After rows move, RCA sometimes searches the collection or builds an index to find the original insertion.
+This does not change the cost of checking an unchanged collection.
 Ending several registered lifetimes takes time proportional to their number on average.
 RCA ends descendants before their parents in a predictable order without recursive calls.
 These costs describe how work grows with input size. They do not predict latency on your machine.

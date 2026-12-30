@@ -354,6 +354,8 @@ impl<Action> Effect<Action> {
     /// Drops the completed future before delivering its result. `Some(action)`
     /// waits for the action's commit; `None` completes without sending. Like
     /// [`Effect::run`], cancellation cannot pre-empt a non-yielding poll.
+    /// With a [`crate::CallerStore`], this task can process its own reply when
+    /// the actor is idle. Named operations and sequence groups still queue replies.
     ///
     /// # Panics
     ///
@@ -430,6 +432,8 @@ impl<Action> Effect<Action> {
     /// The Store adds `duration` to the runtime clock sample for the turn that
     /// registers the timer, not to the time the caller receives a commit reply.
     /// Delivery happens in a later actor turn and can be late.
+    /// If the deadline reaches [`MonotonicInstant::MAX`], the timer stays
+    /// pending until cancellation or shutdown.
     pub fn send_after(duration: Duration, action: Action) -> Self {
         Self {
             program: Program::ScheduledSend {
@@ -508,6 +512,10 @@ impl<Action> Effect<Action> {
     }
 
     /// Generates fixed-rate actions until cancelled.
+    ///
+    /// The first action is due after one period. Late ticks catch up from the
+    /// previous deadline, not from the time the actor processed the last tick.
+    /// A deadline of [`MonotonicInstant::MAX`] stays pending.
     ///
     /// # Panics
     ///

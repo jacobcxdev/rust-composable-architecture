@@ -55,6 +55,9 @@ The Store starts at zero. A successful `send` means that the Store **committed**
 The read returns one. Shutdown ends the Store.
 
 Use `rca::Store` for work that Rust can move between threads (`Send`).
+If switching tasks dominates a loop of short actions and reads, compare [caller turns](runtime.md#let-a-caller-run-a-short-turn).
+This option still needs a runtime. It does not keep work on one thread.
+
 If state, actions, or futures must stay on one thread, enable `local` and use `rca::local`.
 For example, `Rc` shares ownership on a single thread. The owner thread must drive and destroy local work.
 A wake from another thread does not transfer ownership. Local dependency keys and values still require `Send + Sync`.

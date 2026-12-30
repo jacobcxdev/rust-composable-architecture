@@ -349,7 +349,7 @@ pub(crate) enum TaskStatus {
 pub(crate) struct TaskCompletion {
     /// Only the first transition away from `Running` succeeds.
     status: AtomicCell<TaskStatus>,
-    /// Request only. The actor must still wait for the runtime to destroy the input.
+    /// Requests cancellation. A running actor still waits for the runtime to report exit.
     aborted: AbortFlag,
     /// Only the runtime poller waits here, never an `ActionTask` listener.
     poller: WakerSlot,
@@ -532,23 +532,26 @@ struct TaskNode {
 enum TaskAuthority {
     /// Requests abort; the runtime wrapper normally acknowledges actual exit.
     Runtime,
-    /// The actor destroys the timer payload and publishes its terminal state.
+    /// The actor owns the timer. Cancellation can precede removal of the payload.
     Actor,
 }
 
 /// Monotone task identity local to one registry.
 pub(crate) type TaskId = u64;
 
-/// Returns a harvested outcome to the actor's timer and work-group bookkeeping.
+/// Reports a task outcome to the actor.
+///
+/// The registry reports final outcomes. A test gate can also hold a tentative
+/// timer outcome until the actor checks whether cancellation took precedence.
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalTask {
-    /// Identity of the node already removed from the registry.
+    /// Identifies the task in the registry.
     pub(crate) id: TaskId,
-    /// Final disposition after resolving a concurrent cancellation request.
+    /// Outcome at the point of collection.
     pub(crate) status: TaskStatus,
 }
 
-/// Harvested outcomes in ascending task-ID order.
+/// Holds registry outcomes in task-ID order or gated timer outcomes in due order.
 ///
 /// Larger batches retain a preallocated result vector, including insertion before
 /// node destruction.
@@ -1361,8 +1364,8 @@ impl TaskRegistry {
 
     /// Revokes all authority during actor teardown without waiting for runtime exit.
     ///
-    /// Runtime guards and actor payloads retain their own work until destruction.
-    /// This terminal signal alone is not an acknowledgement of payload destruction.
+    /// Runtime guards and timer payloads retain their named operation leases.
+    /// Dropping a registry node ends its lineage lease, not necessarily the payload's lifetime.
     pub(crate) fn invalidate_all(&mut self) {
         for (_, node) in self.nodes.iter() {
             node.work.lineage().cancel();

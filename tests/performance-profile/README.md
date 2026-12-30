@@ -730,7 +730,7 @@ harness code changed the binary. Use the same harness source on both sides of
 a performance comparison.
 
 The fixture uses upstream `async-channel` to coordinate its tasks. The
-production Store uses RCA's `rca-async-channel` package. The controls use real
+Store uses its own bounded mailbox. The controls use real
 reducers and hosts to detect stale authority, sibling cancellation, revived
 routes and incomplete work. They also check for wrong order, retained captures
 and skipped teardown. These two traces do not qualify optional or case state,

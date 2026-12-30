@@ -21,17 +21,20 @@ use crate::store::transaction::commit_direct;
 use crate::store::{CloseState, Lifecycle, command::Command, mailbox::Retirement};
 use crate::{ActionTask, Runtime, RuntimeFuture, Store, StoreStopped};
 
-/// A Store that can run a short action or read on the task that polls it.
+/// A Store that lets the caller process a short action or read.
 ///
 /// Use [`crate::StoreBuilder::build_for_caller`] for a loop that alternates
 /// short actions and reads. The runtime still owns installation, timers,
 /// effects, and queued commands. An earlier command always runs first.
 ///
-/// A caller can run the reducer, observation selectors, and other callbacks.
-/// If an [`Effect::future`](crate::Effect::future) returns an action, its task
-/// can also run the reply on an idle actor. Earlier commands keep their place.
-/// If callbacks need the actor task or its task-local values, use
-/// [`crate::StoreBuilder::build`] instead.
+/// The caller can run the reducer, observation selectors, and other callbacks.
+/// An [`Effect::future`](crate::Effect::future) task can process its own reply
+/// if the actor is idle. Replies in named operations or sequence groups stay
+/// queued. Do not rely on a synchronous response.
+///
+/// Use [`Self::handle`] for queued access to the same state. Selectors installed
+/// through that handle can still run on a caller or effect task. If callbacks
+/// need the actor task's local values, use [`crate::StoreBuilder::build`] instead.
 pub struct CallerStore<S, A> {
     /// The ordinary handle retains ownership and provides queued access.
     store: Store<S, A>,
@@ -372,6 +375,9 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
     ///
     /// The first poll tries to claim the idle actor. If the actor has other work
     /// or the caller must yield, the action joins the same queue as [`Store::send`].
+    /// A direct turn commits first, then hands prepared work to the runtime
+    /// before returning. Dropping a wait after admission does not undo the action.
+    /// Use [`ActionTask::finish`] to wait for the work the action started.
     ///
     /// # Errors
     ///

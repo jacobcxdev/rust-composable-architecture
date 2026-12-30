@@ -154,7 +154,9 @@ trait ScopedDriver<State, Action>: Send + Sync {
 ///
 /// Child reads and observation selectors run on the root actor.
 /// If one panics, the root actor unwinds and closes the Store for every scope.
-/// The panic propagates on the actor task. A request awaiting its reply can instead receive [`ScopedStoreEnded`].
+/// The panic propagates on the task running the turn. With a [`crate::CallerStore`],
+/// a later selection can run on a caller or effect task.
+/// A request awaiting its reply can instead receive [`ScopedStoreEnded`].
 pub struct ScopedStore<State, Action> {
     /// Shares the captured route without requiring child values to be `Sync`.
     driver: Arc<dyn ScopedDriver<State, Action>>,

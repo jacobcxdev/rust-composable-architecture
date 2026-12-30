@@ -19,8 +19,11 @@ For example, `.cancellable_in_flight(SearchRequestId)` retires the previous sear
 For a stable ID used on every edit, check whether the resolved crate exports `CancellationKey`.
 If so, create `let key = CancellationKey::new(SearchRequestId);` once when building the reducer.
 Use `work.delay(pause).cancellable_in_flight_with(&key)` to replace both the wait and the request.
-Return `Effect::cancel_with(&key)` to stop them. Dropping the key does not cancel work.
-Keep ordinary IDs for one-off work. Reusing an ID never shares cancellation across child scopes.
+Put the cancellation modifier outside the delay. In the reverse order, replacement cannot cancel a pending wait.
+To group requests without replacing them, use `.cancellable_with(&key)` instead.
+Return `Effect::cancel_with(&key)` to stop the group. Dropping the key does not cancel work.
+An ordinary ID with the same type and value matches the key in the same scope.
+Keep equality and hashing stable. Reusing a key does not link siblings or a replacement child to old work.
 
 If each child needs its own feature instance or typed context, use a mount. See `docs/usage/structural-features.md` in the matching revision.
 After `Store::ready`, acquire the context from its typed mount site. A retained context belongs to its original installation.
@@ -31,10 +34,12 @@ After `Store::ready`, acquire the context from its typed mount site. A retained 
 | What the caller needs | What establishes it |
 | --- | --- |
 | An action entered the mailbox | `Store::try_send` returns an `ActionReceipt`. It can still fail before commit. |
-| The action committed | `Store::send(action).await` or `receipt.finish().await` succeeds and returns an `ActionTask`. |
+| The action committed | `store.send(action).await` or `receipt.finish().await` succeeds and returns an `ActionTask`. |
 | Work tracked for that action and its descendants ended | Await `task.finish()` outside that work. Completion does not mean domain success. |
 | An independent consumer processed a notification, or a database saved a change | Wait for the consumer or database to acknowledge it. Neither Store wait proves this. |
 
+With a `CallerStore`, a direct send skips the mailbox. It still confirms commit, not completion.
+Use `handle()` for observation, child handles, and shutdown. This handle queues requests against the same state.
 Observations can coalesce state changes. They are not an event log.
 For membership and order alone, `observe_ordered_ids` avoids projecting every child's value.
 Store shutdown cancels pending effects. Finish the required finite work before shutdown.

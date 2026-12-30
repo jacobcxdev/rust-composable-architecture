@@ -25,7 +25,11 @@ Choose the smallest test that distinguishes the proposed behaviour from the old 
 
 | Change | First check |
 | --- | --- |
+| Caller turns | Compare an idle turn with a queued one behind an admitted write. Check that a read cannot overtake the write. Use `crates/rca-core/tests/store_actor/caller.rs` for ordering, named operations, and sequences. A transaction gate can hide the direct path. |
+| Replies and shutdown | Drop a wait after admission, then check the commit and the next reply. Try host loss and a failed wake. See `crates/rca-core/tests/store_actor/caller_handoff.rs` and `crates/rca-core/tests/store_actor/shutdown_wake.rs`. |
 | Keyed child lifetime | Remove a child while a reply is pending. Reuse its ID. Reject the old reply and accept the new one. See `crates/rca-test/tests/shared_keyed_composition.rs`. |
+| Keyed storage | Move an idle row before its first effect. Activate siblings out of order and check retirement order. See `crates/rca-core/src/composition/keyed/retirement_tests.rs`. |
+| Cancellation keys | Mix a reusable key and an equal ordinary ID in one scope. A different ID with the same hash must survive. Check `crates/rca-core/src/effect/cancellation.rs`. |
 | Cancellation inheritance | Hold the child effect pending. Cancel its inherited or explicit key, then release it. See `crates/rca-core/tests/cancellation_handoff.rs`. |
 | A borrow or trait bound | Pair a passing caller with a caller that fails at the intended operation. Use the owning suite in `docs/development/compiler-contract-testing.md`. |
 | A warning or deprecation | Keep the old caller compiling with the intended warning. Check that its replacement compiles without the warning. |
