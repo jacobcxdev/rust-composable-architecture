@@ -16,7 +16,7 @@ Cloning a `Store` gives you another handle to the same actor and state.
 | Where will the Store run? | Use | What the host supplies |
 | --- | --- | --- |
 | An existing Tokio application | `Store` with `TokioRuntime::current()` | A running Tokio runtime with timers enabled. Enable RCA's `tokio` feature for this adapter. |
-| A loop with many short actions and reads | [Consider `build_for_caller()`](#let-a-caller-run-a-short-turn) after measuring | The same running runtime. Callbacks must work on either task. |
+| A loop with many short actions and reads | [Consider `build_for_caller()`](#let-a-caller-run-a-short-turn) after measuring | Keep the runtime running. Callbacks must work on the actor, caller, and effect tasks. |
 | Another asynchronous host | `Store` with a shared `Runtime` | A [driver](#runtime-driver) that runs accepted tasks. State and work must meet Rust's `Send` bounds so they can move between threads. |
 | One owner thread, with values such as `Rc` that cannot move between threads | `local::Store` with `local::Runtime` | An owner-thread driver and RCA's `local` feature. A single-thread Tokio runtime alone does not remove `Store`'s `Send` bounds. |
 | An application test | `TestStore` | The test runs ready work and advances the clock. See [testing](testing.md). |

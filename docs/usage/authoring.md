@@ -26,6 +26,7 @@ Two separate Stores process their own requests. A change across both is not one 
 | Choose `Reducer` or `Feature`, with or without macros | [Choose an authoring form](#choose-an-authoring-form) and [macros](#macros-are-optional) |
 | Decide who owns a value or a service | [Where does this value belong?](#where-does-this-value-belong) |
 | Give a parent several children or route a result after a reorder | [Child identity and routing](#choose-child-identity-and-routing) |
+| Run short actions or reply to a synchronous callback | [Caller turns](runtime.md#let-a-caller-run-a-short-turn) and [synchronous hosts](runtime.md#synchronous-hosts) |
 | Read a current value, react to a change, or maintain a total | [Observation](runtime.md#observation) and [child queries and totals](structural-features.md#choose-a-query-or-a-maintained-aggregate) |
 | Replace a client or control time in a test | [Inject clients](#3-inject-clients-and-use-the-correct-clock) and [test an application](testing.md) |
 | Cancel work, wait for a result, or close a Store | [Receipt lifetimes](receipt-lifetimes.md) |
@@ -133,6 +134,9 @@ If a parent generates both its state and action types from child reducers, use [
 
 A stable ID identifies a row even after the rows change order. A position does not.
 Start with [manual composition](composition.md). It already tracks child lifetimes for routed work.
+For an external callback tied to one row, keep a [`scope_keyed` handle](composition.md#scoped-store-handles) for that insertion.
+If the row disappears, stop using the handle. A new lookup by ID can target a different row.
+
 If each child needs a separate feature instance or a private input, use [installed children](structural-features.md).
 For an optional installation, `MountIdentity` distinguishes the business ID, a replacement, and a configuration change.
 For a keyed installation, the collection tracks replacement itself.

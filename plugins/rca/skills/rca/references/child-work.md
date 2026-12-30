@@ -14,6 +14,11 @@ RCA rejects an old child's queued output before reduction. This does not require
 If a late result belongs to an external protocol, keep that protocol's own request identity or acknowledgement.
 RCA cannot undo a request that already reached the server.
 
+If a callback outlives its row, keep a handle for that insertion.
+When the row opens, use `let row = store.scope_keyed(state_path, action_path, id).await?;`.
+Keep that handle in the callback. If it expires, stop. Looking up the same ID again can target a replacement.
+See `docs/usage/composition.md#scoped-store-handles`.
+
 For replacement **within** one live child, give competing requests a cancellation identity.
 For example, `.cancellable_in_flight(SearchRequestId)` retires the previous search at the same scope.
 For a stable ID used on every edit, check whether the resolved crate exports `CancellationKey`.
@@ -40,6 +45,9 @@ After `Store::ready`, acquire the context from its typed mount site. A retained 
 
 With a `CallerStore`, a direct send skips the mailbox. It still confirms commit, not completion.
 Use `handle()` for observation, child handles, and shutdown. This handle queues requests against the same state.
+For a synchronous callback, see `docs/usage/runtime.md#synchronous-hosts`.
+Never block the only thread that can drive the Store. A separate read after a send can see a later edit.
+
 Observations can coalesce state changes. They are not an event log.
 For membership and order alone, `observe_ordered_ids` avoids projecting every child's value.
 Store shutdown cancels pending effects. Finish the required finite work before shutdown.
