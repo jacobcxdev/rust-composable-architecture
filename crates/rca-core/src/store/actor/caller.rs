@@ -216,7 +216,11 @@ impl<S: Send + 'static, A: Send + 'static> Handoff<S, A> {
             }
             Err(payload) => {
                 *self.slot.lock() = Slot::Unavailable;
-                self.control.notify_admission();
+                // The callback panic is caught for teardown, so panicking()
+                // is false here. Keep that failure if the host wake also fails.
+                crate::store::command::notify_on_shutdown(true, || {
+                    self.control.notify_admission();
+                });
                 std::panic::resume_unwind(payload)
             }
         }

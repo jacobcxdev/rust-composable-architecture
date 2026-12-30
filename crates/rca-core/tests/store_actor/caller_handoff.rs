@@ -181,13 +181,33 @@ fn a_queued_query_panic_closes_the_waiter_and_actor() {
     assert!(caller.handle().is_closed());
 }
 
-/// Fails if notified after its replacement took over the wait.
+/// Panics when notified so tests can distinguish the wake from an earlier failure.
 struct FailingWake;
 
 impl Wake for FailingWake {
     fn wake(self: Arc<Self>) {
         panic!("injected reply wake panic");
     }
+}
+
+#[test]
+fn a_failed_host_wake_preserves_the_direct_query_panic() {
+    let (caller, mut host, _) = idle();
+    let waker = Waker::from(Arc::new(FailingWake));
+    assert!(
+        host.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        caller
+            .read(|_| -> () { panic!("failed query") })
+            .now_or_never()
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"failed query"));
+    host.now_or_never().unwrap();
+    assert!(caller.handle().is_closed());
 }
 
 #[test]

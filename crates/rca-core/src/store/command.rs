@@ -27,8 +27,11 @@ pub(super) fn notify_on_shutdown(unwinding: bool, notify: impl FnOnce()) {
     } else if let Err(error) = catch_unwind(AssertUnwindSafe(notify))
         && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(error)))
     {
-        // A panic payload can itself panic on drop. Do not recurse indefinitely.
-        std::mem::forget(nested);
+        // A failing destructor can leave another payload. Free ordinary
+        // messages, but never run a chain of arbitrary failing destructors.
+        if !nested.is::<&'static str>() && !nested.is::<String>() {
+            std::mem::forget(nested);
+        }
     }
 }
 
