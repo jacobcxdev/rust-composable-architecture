@@ -165,10 +165,16 @@ impl ControlWake {
     ///
     /// This requests another control pass. It does not acknowledge task destruction.
     pub(crate) fn notify(&self) {
-        self.epoch.fetch_add(1, Ordering::Release);
+        self.record_change();
         let _host = self.signal_host();
         #[cfg(test)]
         self.changed.notify_relaxed(usize::MAX);
+    }
+
+    /// Mark a change for the next pass without running a waker. The final
+    /// owner of an abandoned acquisition still wakes the actor on drop.
+    pub(crate) fn record_change(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Wakes the actor for admission without requesting lifecycle maintenance.

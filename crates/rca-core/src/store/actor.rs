@@ -1406,11 +1406,18 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
     /// Runtime-dropped work stops the actor and discards any successors prepared
     /// earlier in the same batch. Their futures have not yet been handed to the host.
     fn process_control(&mut self) -> Turn<C::Future> {
+        let previous = self.control_epoch;
         self.control_epoch = self.control.epoch();
+        let mut check_handles = self.control_epoch != previous;
         if !self.observations.is_empty() {
             self.observations.remove_inactive();
+            // Dropping a selector can release the last handle. Check the
+            // counter again without taking the next control pass's work.
+            check_handles |= self.control.epoch() != self.control_epoch;
         }
-        self.handles.remove_inactive();
+        if check_handles {
+            self.handles.remove_inactive();
+        }
         if !self.registry.needs_control() {
             self.refresh_assertion_snapshot();
             return Turn::empty(true);
@@ -2194,6 +2201,84 @@ ordinary_test_items! {
             receive
                 .try_recv()
                 .expect_err("closed ingress drops the uncommitted acknowledgement");
+        }
+
+        /// A stale projection can close an observer whose selector holds the
+        /// last handle to another child. Retire both in the same pass.
+        #[test]
+        fn releasing_an_observer_retires_its_handle_in_the_same_pass() {
+            use crate::store::scope::{HandleRegistrationCommand, HandleSignal, TypedHandleSelector};
+            use std::sync::atomic::AtomicBool;
+
+            let (mut actor, _ingress) = launch_actor(Effect::none(), Runtime::new(TestDriver));
+            let id = Arc::new(AtomicBool::new(true));
+            let mut register = |alive: Arc<AtomicBool>| {
+                let (reply, mut read) = futures_channel::oneshot::channel();
+                actor.handles.register(
+                    &(),
+                    HandleRegistrationCommand {
+                        identity: Box::new(TypedHandleSelector::new(move |state: &()| {
+                            alive.load(Ordering::Acquire).then_some((ScopeIdentity::unit(), state))
+                        })),
+                        signal: HandleSignal::new(Arc::downgrade(&actor.control)),
+                        reply,
+                    },
+                );
+                read.try_recv().unwrap().unwrap().unwrap()
+            };
+            let parent = register(Arc::clone(&id));
+            let capture = Arc::new(AtomicBool::new(true));
+            let held = register(Arc::clone(&capture));
+            let signal = ObservationSignal::new(Arc::downgrade(&actor.control));
+            let (command, mut reply) = new_registration(move |(): &()| {
+                std::hint::black_box(&held);
+            }, signal);
+            let turn = actor.process_released_command(Command::ScopedObservation {
+                scope: parent.clone(),
+                command,
+            });
+            assert!(actor.launch(turn));
+            reply.try_recv().unwrap().unwrap();
+            drop(actor.process_control());
+
+            id.store(false, Ordering::Release);
+            assert!(actor.handles.with_validation(&(), &parent, |_| ()).is_none());
+            assert_eq!(actor.control.epoch(), actor.control_epoch);
+            assert_eq!(Arc::strong_count(&capture), 2);
+            drop(actor.process_control());
+            assert_eq!(Arc::strong_count(&capture), 1);
+        }
+
+        /// A queued reply can still own the signal after the caller cancels.
+        /// The next control pass must release the selector without calling it.
+        #[test]
+        fn cancelled_handle_retires_while_its_reply_is_still_queued() {
+            use crate::store::scope::{HandleRegistrationCommand, HandleSignal, TypedHandleSelector};
+
+            let (mut actor, _ingress) = launch_actor(Effect::none(), Runtime::new(TestDriver));
+            let signal = HandleSignal::new(Arc::downgrade(&actor.control));
+            let (reply, _unread) = futures_channel::oneshot::channel();
+            let capture = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&capture);
+            actor.handles.register(
+                &(),
+                HandleRegistrationCommand {
+                    identity: Box::new(TypedHandleSelector::new(move |state: &()| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Some((ScopeIdentity::unit(), state))
+                    })),
+                    signal: Arc::clone(&signal),
+                    reply,
+                },
+            );
+
+            drop(actor.process_control());
+            assert_eq!(Arc::strong_count(&capture), 2);
+            signal.cancel_registration();
+            drop(signal);
+            drop(actor.process_control());
+            assert_eq!(Arc::strong_count(&capture), 1);
+            assert_eq!(capture.load(Ordering::Relaxed), 1);
         }
 
         /// Keeps production timer processing free of storage for impossible suspension.

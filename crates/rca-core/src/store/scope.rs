@@ -486,6 +486,9 @@ impl HandleSignal {
     /// Marks an abandoned acquisition before its last signal owner wakes cleanup.
     pub(crate) fn cancel_registration(&self) {
         self.cancelled.store(true, Ordering::Release);
+        if let Some(control) = self.control.upgrade() {
+            control.record_change();
+        }
     }
 
     /// Observes whether acquisition was abandoned before handle delivery.
