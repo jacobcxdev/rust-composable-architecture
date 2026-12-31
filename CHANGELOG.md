@@ -28,7 +28,17 @@ This file records notable changes to RCA.
   Changing a removed ID no longer hides the replacement or ends a sibling's work.
   If you switch to a copy of the collection, effects that finish later use the surviving child's ID from that copy.
 
-These changes require no migration, new Cargo features, or newer Rust compiler.
+### SQLite
+
+- If SQLite rolls back a Diesel transaction, the driver now rejects later statements in that transaction.
+  Previously, catching the error could let a later write commit on its own.
+  Let the transaction return before retrying. You can reuse the connection.
+- Repeated reads such as `first()` no longer make SQLite recompile the same query just to clear its parameters.
+  The driver still clears all bindings after an incomplete bind or a forgotten iterator.
+
+No database migration, new Cargo feature, or newer Rust compiler is required.
+If you use Diesel's unstable backend API and construct `InTransactionStatus` directly,
+include the new `rolled_back_by_database` field. Normal application code needs no changes.
 
 ## 0.1.1
 

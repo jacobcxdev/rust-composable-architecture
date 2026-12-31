@@ -2,8 +2,8 @@
 use super::bind_collector::{SqliteBindCollector, SqliteBindValueRef};
 use super::raw::RawConnection;
 use super::sqlite_value::OwnedSqliteValue;
-use crate::connection::Instrumentation;
 use crate::connection::statement_cache::{MaybeCached, PrepareForCache, PreparedStatement};
+use crate::connection::{AnsiTransactionManager, Instrumentation};
 use crate::query_builder::{QueryFragment, QueryId};
 use crate::result::Error::DatabaseError;
 use crate::result::*;
@@ -23,6 +23,19 @@ use sqlite_wasm_rs as ffi;
 
 pub(super) struct Statement {
     inner_statement: NonNull<ffi::sqlite3_stmt>,
+    // If this is `false`, no parameter of `inner_statement` holds a pointer
+    // that sqlite reads without a copy (`SQLITE_STATIC`).
+    //
+    // `BoundStatement::bind` sets this to `true` before it binds any value.
+    // Only `BoundStatement::drop` sets it back to `false`, after it bound
+    // `NULL` to each parameter that holds such a pointer.
+    // If a `BoundStatement` is leaked, its `Drop` impl does not run and this
+    // stays `true`. Then the next `BoundStatement::bind` clears all bindings
+    // before it binds new values.
+    //
+    // Only code in this module binds values, so this invariant
+    // can be checked in this module alone.
+    may_hold_static_binds: bool,
 }
 
 // This relies on the invariant that RawConnection or Statement are never
@@ -79,7 +92,10 @@ impl Statement {
         let inner_statement = NonNull::new(stmt).ok_or_else(|| {
             crate::result::Error::QueryBuilderError(Box::new(crate::result::EmptyQuery))
         })?;
-        Ok(Statement { inner_statement })
+        Ok(Statement {
+            inner_statement,
+            may_hold_static_binds: false,
+        })
     }
 
     // The caller of this function has to ensure that:
@@ -227,6 +243,27 @@ impl Statement {
         unsafe { ffi::sqlite3_clear_bindings(self.inner_statement.as_ptr()) };
     }
 
+    // Brings the statement into a state where new values can be bound.
+    //
+    // After this call:
+    // * the statement is reset, even if a leaked `StatementUse` stepped it
+    // * no parameter holds a `SQLITE_STATIC` pointer from an earlier use
+    //
+    // `sqlite3_clear_bindings` expires each statement that binds a value
+    // which the query planner uses (for example `LIMIT ?`), so that
+    // sqlite prepares the statement again on the next step. For this reason
+    // we call it only if an earlier use did not remove its pointers.
+    fn prepare_for_new_binds(&mut self) {
+        self.reset();
+        if self.may_hold_static_binds {
+            self.clear_bindings();
+        }
+        // Set this before any value is bound, so that a leak of the
+        // `BoundStatement` that binds the next values cannot leave
+        // a pointer behind unseen.
+        self.may_hold_static_binds = true;
+    }
+
     fn raw_connection(&self) -> *mut ffi::sqlite3 {
         unsafe { ffi::sqlite3_db_handle(self.inner_statement.as_ptr()) }
     }
@@ -306,6 +343,10 @@ struct BoundStatement<'stmt, 'query> {
     binds_to_free: Vec<(i32, Option<NonNull<[u8]>>)>,
     instrumentation: &'stmt mut dyn Instrumentation,
     has_error: bool,
+    // `true` if `bind_buffers` bound each value without an error. In that
+    // case `binds_to_free` holds each parameter that has a `SQLITE_STATIC`
+    // pointer.
+    binds_complete: bool,
 }
 
 impl<'stmt, 'query> BoundStatement<'stmt, 'query> {
@@ -322,9 +363,10 @@ impl<'stmt, 'query> BoundStatement<'stmt, 'query> {
         // Query is boxed here to make sure it won't move in memory anymore, so any bind
         // it could output would stay valid.
         let query = Box::new(query);
-        // make sure to reset any previously left bindings
-        statement.reset();
-        statement.clear_bindings();
+        // A leaked `BoundStatement` (for example a `LoadIter` given to
+        // `mem::forget`) can leave the statement in a stepped state
+        // and with pointers to freed memory bound.
+        statement.prepare_for_new_binds();
 
         let mut bind_collector = SqliteBindCollector::new();
         query.collect_binds(&mut bind_collector, &mut (), &Sqlite)?;
@@ -345,6 +387,7 @@ impl<'stmt, 'query> BoundStatement<'stmt, 'query> {
             binds_to_free: Vec::new(),
             instrumentation,
             has_error: false,
+            binds_complete: false,
         };
 
         ret.bind_buffers(binds)?;
@@ -405,6 +448,7 @@ impl<'stmt, 'query> BoundStatement<'stmt, 'query> {
                 self.binds_to_free.push((bind_idx, None));
             }
         }
+        self.binds_complete = true;
         Ok(())
     }
 
@@ -449,6 +493,13 @@ impl Drop for BoundStatement<'_, '_> {
                     core::mem::drop(Box::from_raw(buffer.as_ptr()));
                 }
             }
+        }
+
+        // Each parameter that had a `SQLITE_STATIC` pointer is `NULL` now.
+        // If a bind failed, we do not know this for sure, so the next use
+        // clears all bindings.
+        if self.binds_complete {
+            self.statement.may_hold_static_binds = false;
         }
 
         if let Some(query) = self.query {
@@ -496,6 +547,7 @@ pub struct StatementUse<'stmt, 'query> {
     // as this is essentially a self referential struct
     // as we borrow into `statement`
     column_names: OnceCell<Vec<*const str>>,
+    transaction_manager: &'stmt mut AnsiTransactionManager,
 }
 
 impl<'stmt, 'query> StatementUse<'stmt, 'query> {
@@ -503,6 +555,7 @@ impl<'stmt, 'query> StatementUse<'stmt, 'query> {
         statement: MaybeCached<'stmt, Statement>,
         query: T,
         instrumentation: &'stmt mut dyn Instrumentation,
+        transaction_manager: &'stmt mut AnsiTransactionManager,
     ) -> QueryResult<StatementUse<'stmt, 'query>>
     where
         T: QueryFragment<Sqlite> + QueryId + 'query,
@@ -510,6 +563,7 @@ impl<'stmt, 'query> StatementUse<'stmt, 'query> {
         Ok(Self {
             statement: BoundStatement::bind(statement, query, instrumentation)?,
             column_names: OnceCell::new(),
+            transaction_manager,
         })
     }
 
@@ -538,7 +592,18 @@ impl<'stmt, 'query> StatementUse<'stmt, 'query> {
         let res = match step_result {
             ffi::SQLITE_DONE => Ok(false),
             ffi::SQLITE_ROW => Ok(true),
-            _ => Err(last_error(self.statement.statement.raw_connection())),
+            _ => {
+                let raw_connection = self.statement.statement.raw_connection();
+                let error = last_error(raw_connection);
+                // SQLite ends the transaction on some failures, e.g. `ON CONFLICT ROLLBACK`.
+                // SAFETY: the statement keeps its connection open, so `raw_connection` is valid.
+                if unsafe { ffi::sqlite3_get_autocommit(raw_connection) } != 0 {
+                    self.transaction_manager
+                        .status
+                        .set_rolled_back_by_database();
+                }
+                Err(error)
+            }
         };
         if first_step {
             self.column_names = OnceCell::new();

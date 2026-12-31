@@ -136,6 +136,52 @@ impl TransactionManagerStatus {
 
     #[cfg(any(
         feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
+        feature = "__sqlite-shared"
+    ))]
+    #[diesel_derives::__diesel_public_if(
+        feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes"
+    )]
+    /// Registers that the database has rolled back the open transaction on its own.
+    ///
+    /// The transaction depth stays, so that every level is still unwound by
+    /// [`TransactionManager::rollback_transaction`], which then issues no SQL. Until
+    /// that happens, committing returns [`Error::TransactionRolledBackByDatabase`].
+    /// A transaction manager in error is reset, as no transaction is open anymore.
+    pub(crate) fn set_rolled_back_by_database(&mut self) {
+        match self {
+            TransactionManagerStatus::Valid(ValidTransactionManagerStatus {
+                in_transaction: Some(in_transaction),
+            }) => in_transaction.rolled_back_by_database = true,
+            TransactionManagerStatus::Valid(ValidTransactionManagerStatus {
+                in_transaction: None,
+            }) => {}
+            TransactionManagerStatus::InError => *self = Self::default(),
+        }
+    }
+
+    #[cfg(any(
+        feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
+        feature = "__sqlite-shared"
+    ))]
+    #[diesel_derives::__diesel_public_if(
+        feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes"
+    )]
+    /// Whether the database has rolled back the open transaction on its own
+    /// and the transaction is still waiting to be rolled back by Diesel.
+    pub(crate) fn is_rolled_back_by_database(&self) -> bool {
+        matches!(
+            self,
+            TransactionManagerStatus::Valid(ValidTransactionManagerStatus {
+                in_transaction: Some(InTransactionStatus {
+                    rolled_back_by_database: true,
+                    ..
+                }),
+            })
+        )
+    }
+
+    #[cfg(any(
+        feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
         feature = "postgres",
         feature = "mysql",
         feature = "mariadb"
@@ -223,7 +269,8 @@ pub struct ValidTransactionManagerStatus {
     public_fields(
         test_transaction,
         transaction_depth,
-        requires_rollback_maybe_up_to_top_level
+        requires_rollback_maybe_up_to_top_level,
+        rolled_back_by_database
     )
 )]
 pub struct InTransactionStatus {
@@ -234,6 +281,10 @@ pub struct InTransactionStatus {
     requires_rollback_maybe_up_to_top_level: bool,
     /// Is this transaction manager status marked as test-transaction?
     test_transaction: bool,
+    /// Has the database rolled back this transaction on its own?
+    ///
+    /// Rolling back then issues no SQL, and committing fails.
+    rolled_back_by_database: bool,
 }
 
 impl ValidTransactionManagerStatus {
@@ -273,6 +324,7 @@ impl ValidTransactionManagerStatus {
                     transaction_depth: NonZeroU32::new(1).expect("1 is non-zero"),
                     requires_rollback_maybe_up_to_top_level: false,
                     test_transaction: false,
+                    rolled_back_by_database: false,
                 });
                 Ok(())
             }
@@ -368,6 +420,10 @@ where
 
     fn rollback_transaction(conn: &mut Conn) -> QueryResult<()> {
         let transaction_state = Self::get_transaction_state(conn)?;
+        let rolled_back_by_database = transaction_state
+            .in_transaction
+            .as_ref()
+            .is_some_and(|in_transaction| in_transaction.rolled_back_by_database);
 
         let (
             (rollback_sql, rolling_back_top_level),
@@ -394,6 +450,12 @@ where
         conn.instrumentation().on_connection_event(
             super::instrumentation::InstrumentationEvent::RollbackTransaction { depth },
         );
+
+        if rolled_back_by_database {
+            // The database has already rolled back every level of this transaction.
+            return Self::get_transaction_state(conn)?
+                .change_transaction_depth(TransactionDepthChange::DecreaseDepth);
+        }
 
         match conn.batch_execute(&rollback_sql) {
             Ok(()) => {
@@ -444,6 +506,17 @@ where
                         // => Transaction manager status has been fixed by the underlying connection
                         // so we don't need to set_in_error
                     }
+                    TransactionManagerStatus::Valid(ValidTransactionManagerStatus {
+                        in_transaction:
+                            Some(InTransactionStatus {
+                                rolled_back_by_database: true,
+                                ..
+                            }),
+                    }) => {
+                        // The connection detected that the failed `ROLLBACK` still ended
+                        // the transaction, so no transaction is left to roll back.
+                        *tm_status = TransactionManagerStatus::default();
+                    }
                     _ => tm_status.set_in_error(),
                 }
                 Err(rollback_error)
@@ -475,6 +548,15 @@ where
         let depth = transaction_state
             .transaction_depth()
             .expect("We know that we are in a transaction here");
+        let rolled_back_by_database = transaction_state
+            .in_transaction
+            .as_ref()
+            .is_some_and(|in_transaction| in_transaction.rolled_back_by_database);
+        if rolled_back_by_database {
+            // Nothing of this transaction can be committed anymore.
+            Self::rollback_transaction(conn)?;
+            return Err(Error::TransactionRolledBackByDatabase);
+        }
         conn.instrumentation().on_connection_event(
             super::instrumentation::InstrumentationEvent::CommitTransaction { depth },
         );

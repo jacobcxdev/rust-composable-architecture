@@ -9,6 +9,17 @@ that they maintain or endorse this fork.
 - Licence: `MIT OR Apache-2.0`. The original [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE) licences are unchanged. The MIT notice credits Sean Griffin and the Diesel Core Team. The published upstream manifest has no `authors` field.
 - [Cargo.toml.upstream](Cargo.toml.upstream) is an exact copy of the archive's `Cargo.toml.orig`, SHA-256 `eb5bd0f1c166dee32c604fc5cc984a66fb9b64419177e2ae1f435442ad4c3d15`. The fork manifest derives from the registry-normalised manifest, which has no development dependency on the unpublished `diesel_test_helper`.
 
+## SQLite fixes from upstream
+
+- [Implicit rollback](https://github.com/diesel-rs/diesel/commit/ffddd2fc64c47e231b1c61c19b713846585f3e4a):
+  when SQLite rolls back a transaction, reject further statements until Diesel has left every nested transaction.
+  This prevents a later write from committing outside the transaction.
+- [Prepared statement reuse](https://github.com/diesel-rs/diesel/commit/5a1a5796fb384a4b832a91a8a1a67c796a49ecd9):
+  keep the query plan after a normal read. Clear all bindings before reuse if a previous bind failed or an iterator was forgotten.
+  The backport keeps the existing parameter count check before binding.
+
+The [connection tests](tests/connection.rs) run through the same external test target as the SQLite visitor tests.
+
 ## Fork changes
 
 The fork uses package name `rca-diesel` and library name `diesel`.

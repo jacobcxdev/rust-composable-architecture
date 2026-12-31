@@ -489,6 +489,8 @@ def validate_macro_entries(data, root, group="macros"):
 
 FORK_ROUTINES = {
     "rca-diesel": {
+        "connection/transaction_manager.rs": ("set_rolled_back_by_database", "is_rolled_back_by_database"),
+        "sqlite/connection/stmt.rs": ("prepare_for_new_binds",),
         "query_builder/ast_pass.rs": ("push_sqlite_identifier", "push_sqlite_text"),
         "sqlite/connection/bind_collector.rs": ("push_borrowed_text",),
         "sqlite/query_builder/mod.rs": ("push_quoted_identifier", "push_identifier"),
