@@ -274,11 +274,17 @@ impl ScopeSlot {
         Self { node: None }
     }
 
-    /// Updates the hint only. The registry owns and checks the live record.
+    /// Updates a visited declaration's hint. The registry still checks the live record.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before the declaration has a node.
     pub(crate) fn remember_unit(&self, token: ScopeToken) {
-        if let Some(node) = &self.node {
-            node.0.store(token.0.get(), Ordering::Relaxed);
-        }
+        let node = self
+            .node
+            .as_ref()
+            .expect("a mounted unit has a declaration");
+        node.0.store(token.0.get(), Ordering::Relaxed);
     }
 }
 
@@ -427,15 +433,10 @@ impl ScopeTransitionBatch {
                 #[cfg(feature = "diagnostics")]
                 ordered_rest: Vec::new(),
             });
-            if departed.first == token {
-                continue;
-            }
-            #[cfg(feature = "diagnostics")]
-            if departed.rest.insert(token) {
+            if departed.first != token && departed.rest.insert(token) {
+                #[cfg(feature = "diagnostics")]
                 departed.ordered_rest.push(token);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            departed.rest.insert(token);
         }
     }
 
@@ -1498,9 +1499,17 @@ impl ScopeRegistry {
 
     /// Installs the original reservation of a previously idle keyed child.
     /// Its collection discards the reservation on removal, just like a live token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the parent is inactive or the token belongs to another parent or a mount.
     pub(crate) fn activate_entry(&mut self, parent: ScopeToken, token: ScopeToken) {
         if let Some(record) = self.records.get(&token) {
-            assert!(record.parent == parent && record.mount.is_none());
+            assert_eq!(record.parent, parent, "a keyed entry cannot change parents");
+            assert!(
+                record.mount.is_none(),
+                "a mount cannot become a keyed entry"
+            );
             return;
         }
         self.insert_record(parent, token, None);
@@ -1670,8 +1679,9 @@ impl ScopeRegistry {
     pub(crate) fn invalidate_outputs(&self, transitions: &ScopeTransitionBatch) {
         debug_assert!(
             transitions.departed.as_ref().is_none_or(|scopes| {
-                !self.is_current(scopes.first)
-                    && scopes.rest.iter().all(|token| !self.is_current(*token))
+                std::iter::once(&scopes.first)
+                    .chain(&scopes.rest)
+                    .all(|token| !self.is_current(*token))
             }),
             "departed scopes must reject outputs before resource cancellation"
         );
@@ -1854,6 +1864,42 @@ ordinary_test_items! {
 mod tests {
     use super::*;
     use crate::{DependencyValues, MonotonicInstant, ReduceContext};
+
+    #[test]
+    fn pending_acquisition_can_be_cancelled_without_keeping_control_alive() {
+        let control = ControlWake::new();
+        let weak = Arc::downgrade(&control);
+        let signal = HandleSignal::new(Weak::clone(&weak));
+        drop(control);
+
+        assert!(weak.upgrade().is_none());
+        signal.cancel_registration();
+        assert!(signal.is_cancelled());
+    }
+
+    #[test]
+    fn missing_keyed_entry_rejects_acquisition_without_registering_a_handle() {
+        use crate::composition::KeyedState;
+
+        let rows = [(1, ())].into_iter().collect::<KeyedState<_, _>>();
+        let mut registry = HandleRegistry::new();
+        let signal = HandleSignal::new(Weak::new());
+        let (reply, mut receive) = futures_channel::oneshot::channel();
+        registry.register(
+            &rows,
+            HandleRegistrationCommand {
+                identity: Box::new(EntryHandleSelector::new(|rows: &KeyedState<i32, ()>| {
+                    rows.get_with_stamp(&2)
+                })),
+                signal: Arc::clone(&signal),
+                reply,
+            },
+        );
+
+        assert!(matches!(receive.try_recv(), Ok(Some(Err(())))));
+        assert!(signal.is_ended());
+        assert!(registry.registrations.is_empty());
+    }
 
     #[test]
     fn rejected_handle_identity_drops_after_permanent_expiry() {
@@ -2326,6 +2372,21 @@ mod tests {
         scopes.activate_entry(collection, idle);
         assert_eq!(scopes.retirement_stamp(), retired);
         assert_ne!(scopes.retirement_stamp(), validated);
+    }
+
+    #[test]
+    fn retirement_preserves_an_ordered_subset_of_keyed_reservations() {
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let collection = scopes.mount(scopes.root(), ScopeNodeId::new(), ScopeIdentity::unit());
+        let first = scopes.reserve_token();
+        let idle = scopes.reserve_token();
+        let last = scopes.reserve_token();
+        scopes.activate_entry(collection, first);
+        scopes.activate_entry(collection, last);
+        let child = scopes.mount(first, ScopeNodeId::new(), ScopeIdentity::unit());
+
+        assert!(!scopes.is_current(idle));
+        assert_eq!(scopes.leave(collection), [child, first, last, collection]);
     }
 
     #[test]
@@ -2831,6 +2892,26 @@ mod tests {
 
         assert!(!first.is_current(first_child));
         assert!(second.is_current(second_child));
+    }
+
+    #[test]
+    fn unit_lookup_ignores_an_unset_hint_and_a_foreign_keyed_entry() {
+        let (_first, mut first) = ScopeRegistry::for_test();
+        let parent = first.mount(first.root(), ScopeNodeId::new(), ScopeIdentity::unit());
+        let mut slot = ScopeSlot::new();
+        let node = ScopeRegistry::node(&mut slot);
+        let unit = first.mount(parent, node, ScopeIdentity::unit());
+        assert_eq!(first.current_unit(parent, &slot), None);
+        slot.remember_unit(unit);
+        assert_eq!(first.current_unit(parent, &slot), Some(unit));
+
+        let (_second, mut second) = ScopeRegistry::for_test();
+        let collection = second.mount(second.root(), ScopeNodeId::new(), ScopeIdentity::unit());
+        let entry = second.reserve_token();
+        second.activate_entry(collection, entry);
+        assert_eq!(unit, entry, "token numbers collide across Stores");
+        assert_eq!(second.current_unit(collection, &slot), None);
+        assert_eq!(second.leave(collection), [entry, collection]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 This file records notable changes to RCA.
 
-## Unreleased
+## 0.1.2
 
 ### Store and effects
 
@@ -15,6 +15,8 @@ This file records notable changes to RCA.
   An equal ordinary ID still matches in the same scope. Children keep separate cancellation lifetimes.
 - Reduced the work needed to register delayed effects, deliver replies, and track completion.
   A single finite wait can run without building a timer index.
+- A caller can reuse the storage for a queued reply as soon as it takes the result.
+  The Store never reuses the result itself.
 - Fixed a missed wake when a sender failed during admission. If a second wake panics during shutdown, guarded callbacks now preserve the original failure.
 
 ### Child features
@@ -22,8 +24,21 @@ This file records notable changes to RCA.
 - Reduced [keyed collection](docs/usage/composition.md) storage for idle children and skipped repeated checks of unchanged rows.
   Moving a child preserves its work. Removing it and reusing its ID still rejects replies from the old child.
 - Reused information about mounted children across edits. An unchanged set of children no longer needs a fresh list for each action.
+- A replacement child's actions now carry its own ID, even when it compares equal to the old one.
+  Changing a removed ID no longer hides the replacement or ends a sibling's work.
+  If you switch to a copy of the collection, effects that finish later use the surviving child's ID from that copy.
 
-These changes require no migration, new Cargo features, or newer Rust compiler.
+### SQLite
+
+- If SQLite rolls back a Diesel transaction, the driver now rejects later statements in that transaction.
+  Previously, catching the error could let a later write commit on its own.
+  Let the transaction return before retrying. You can reuse the connection.
+- Repeated reads such as `first()` no longer make SQLite recompile the same query just to clear its parameters.
+  The driver still clears all bindings after an incomplete bind or a forgotten iterator.
+
+No database migration, new Cargo feature, or newer Rust compiler is required.
+If you use Diesel's unstable backend API and construct `InTransactionStatus` directly,
+include the new `rolled_back_by_database` field. Normal application code needs no changes.
 
 ## 0.1.1
 

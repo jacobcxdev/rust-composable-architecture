@@ -378,6 +378,46 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_forwards_the_second_large_action_after_a_no_op() {
+        // One disk sector exceeds the size limit for keeping both effects on the stack.
+        const SECTOR_BYTES: usize = 512;
+        struct Block([u8; SECTOR_BYTES]);
+
+        let first = crate::Reduce::new(|state: &mut u8, input: &Block, _| {
+            *state = input.0[0];
+            Effect::none()
+        });
+        let second = crate::Reduce::new(|state: &mut u8, input: &Block, _| {
+            let mut output = input.0;
+            output[SECTOR_BYTES - 1] = *state + 1;
+            Effect::send(Block(output))
+        });
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies,
+            MonotonicInstant::ZERO,
+            &mut scopes,
+            &mut transitions,
+        );
+        let mut state = 0;
+        let input = Block([41; SECTOR_BYTES]);
+        let effect = combine((first, second)).reduce(&mut state, &input, &mut context);
+
+        let Program::Merge(children) = effect.program else {
+            panic!("the second output must retain its merge wrapper");
+        };
+        assert_eq!(children.len(), 1);
+        let Program::Send(output) = &children[0].program else {
+            panic!("the second reducer must send its output");
+        };
+        let (last, prefix) = output.0.split_last().unwrap();
+        assert_eq!(prefix, &input.0[..SECTOR_BYTES - 1]);
+        assert_eq!(*last, 42);
+    }
+
+    #[test]
     fn pair_keeps_the_scope_of_a_single_cancellation_only_effect() {
         let mut dependencies = DependencyValues::new();
         let (_lifecycle, mut scopes) = ScopeRegistry::for_test();

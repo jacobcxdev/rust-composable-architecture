@@ -152,7 +152,9 @@ where
 
     fn leaf_reactions(&self) -> Option<super::reaction::LeafReactions> {
         let payload = self.payload.borrow();
-        let payload = payload.as_ref()?;
+        let payload = payload
+            .as_ref()
+            .expect("reaction roster owns collection payload");
         // Counter exhaustion keeps the full traversal.
         payload.validated?;
         payload.hooks.clone()

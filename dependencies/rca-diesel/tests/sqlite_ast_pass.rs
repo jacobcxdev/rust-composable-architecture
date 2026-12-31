@@ -1,6 +1,8 @@
 //! External Diesel integration test. The observer needs the third-party backend
 //! opt-in to inspect collected binds; the new operations themselves do not.
 
+mod connection;
+
 use diesel::query_builder::{AstPass, QueryBuilder, QueryFragment};
 use diesel::sql_types::Text;
 use diesel::sqlite::{

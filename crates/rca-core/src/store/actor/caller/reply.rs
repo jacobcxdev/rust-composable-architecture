@@ -1,7 +1,8 @@
 //! Reuses empty reply storage when a caller gives the runtime its next turn.
 //!
 //! A command and its waiter own one allocation together. Only the waiter can
-//! return it to the cache, after taking the result and regaining sole ownership.
+//! return it to the cache. Once the waiter sees the result, the sender can
+//! only release its reference and wake the task it took from the slot.
 //! Abandoning a wait never withdraws a command from the mailbox.
 
 use super::{ActionTask, Arc, CallerStore, Command, Mutex, StoreStopped};
@@ -37,7 +38,7 @@ pub(crate) struct Sender<T>(
 
 /// An uninterested caller must not keep its executor task alive.
 struct Receiver<T>(
-    /// Taken on success when no other reference remains.
+    /// Taken on success, so dropping this waiter cannot clear a later registration.
     Option<Slot<T>>,
 );
 
@@ -55,12 +56,12 @@ fn channel<T>(idle: Option<Slot<T>>) -> (Sender<T>, Receiver<T>) {
 impl<T> Sender<T> {
     /// Disarms the drop guard before calling a potentially panicking waker.
     pub(in crate::store) fn send(&mut self, value: T) {
-        self.finish(Ok(value));
+        let slot = self.0.take().expect("a command can reply only once");
+        Self::publish(slot, Ok(value));
     }
 
     /// Publishes before releasing the sender. No wake or destructor runs under the lock.
-    fn finish(&mut self, result: Result<T, ()>) {
-        let Some(slot) = self.0.take() else { return };
+    fn publish(slot: Slot<T>, result: Result<T, ()>) {
         let wake = {
             let mut reply = slot.lock();
             reply.result = Some(result);
@@ -75,17 +76,30 @@ impl<T> Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        if self.0.is_some() {
+        if let Some(slot) = self.0.take() {
             crate::store::command::notify_on_shutdown(std::thread::panicking(), || {
-                self.finish(Err(()));
+                Self::publish(slot, Err(()));
             });
         }
     }
 }
 
 impl<T> Receiver<T> {
+    /// Publication can win while the caller clones the next waker.
+    fn register(slot: &Slot<T>, next: Waker) -> Poll<Result<T, ()>> {
+        let previous = {
+            let mut reply = slot.lock();
+            if let Some(result) = reply.result.take() {
+                return Poll::Ready(result);
+            }
+            reply.waiter.replace(next)
+        };
+        drop(previous);
+        Poll::Pending
+    }
+
     /// Rechecks publication after cloning the waker outside the lock.
-    async fn receive(mut self) -> Result<(T, Option<Slot<T>>), StoreStopped> {
+    async fn receive(mut self) -> Result<(T, Slot<T>), StoreStopped> {
         let slot = self.0.as_ref().expect("active waiter owns its reply");
         let value = std::future::poll_fn(|cx| {
             {
@@ -101,20 +115,14 @@ impl<T> Receiver<T> {
                     return Poll::Pending;
                 }
             }
-            let next = cx.waker().clone();
-            let mut reply = slot.lock();
-            if let Some(result) = reply.result.take() {
-                return Poll::Ready(result);
-            }
-            let previous = reply.waiter.replace(next);
-            drop(reply);
-            drop(previous);
-            Poll::Pending
+            Self::register(slot, cx.waker().clone())
         })
         .await
         .map_err(|()| StoreStopped::new())?;
-        let reusable = self.0.take_if(|slot| Arc::get_mut(slot).is_some());
-        Ok((value, reusable))
+        Ok((
+            value,
+            self.0.take().expect("the completed waiter owns its slot"),
+        ))
     }
 }
 
@@ -124,6 +132,56 @@ impl<T> Drop for Receiver<T> {
             let waiter = slot.lock().waiter.take();
             drop(waiter);
         }
+    }
+}
+
+#[cfg(test)]
+ordinary_test_items! {
+    #[test]
+    fn publication_during_waker_clone_does_not_leave_a_waiter() {
+        let (mut sender, receiver) = channel(None);
+        let slot = receiver.0.as_ref().unwrap();
+        assert!(slot.lock().result.is_none());
+
+        // A reply arrives between the initial check and the registration lock.
+        sender.send(42);
+        assert_eq!(Receiver::register(slot, Waker::noop().clone()), Poll::Ready(Ok(42)));
+        assert!(slot.lock().waiter.is_none());
+    }
+
+    #[test]
+    fn a_finished_sender_releasing_its_reference_cannot_disturb_the_next_reply() {
+        use futures_util::future::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake};
+
+        struct WakeCount(AtomicUsize);
+
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (mut sender, receiver) = channel(None);
+        // Hold the reference a sender can still own just after unlocking.
+        let releasing = Arc::clone(sender.0.as_ref().unwrap());
+        sender.send(1);
+        let (first, slot) = receiver.receive().now_or_never().unwrap().unwrap();
+        assert_eq!(first, 1);
+        assert!(Arc::ptr_eq(&slot, &releasing));
+
+        let (mut next, receiver) = channel(Some(slot));
+        let mut wait = std::pin::pin!(receiver.receive());
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&count));
+        assert!(wait.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(releasing);
+        drop(sender);
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        next.send(2);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        assert_eq!(wait.now_or_never().unwrap().unwrap().0, 2);
     }
 }
 
@@ -172,10 +230,8 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
             .await
             .map_err(|_closed| StoreStopped::new())?;
         let (task, idle) = waiter.receive().await?;
-        if let Some(slot) = idle {
-            let previous = cache.lock().replace(slot);
-            drop(previous);
-        }
+        let previous = cache.lock().replace(idle);
+        drop(previous);
         Ok(task)
     }
 
@@ -215,11 +271,9 @@ impl<S: Send + 'static, A: Send + 'static> CallerStore<S, A> {
             .output
             .take()
             .expect("the actor evaluated the query");
-        if idle.is_some() {
-            command.idle = idle;
-            let previous = cache.lock().replace(command);
-            drop(previous);
-        }
+        command.idle = Some(idle);
+        let previous = cache.lock().replace(command);
+        drop(previous);
         Ok(output)
     }
 }

@@ -908,6 +908,7 @@ enum MappingRowAction {
 enum MappingAction {
     Row(KeyedAction<CloneId, MappingRowAction>),
     Warm,
+    Replace(CloneId),
 }
 
 /// Emits two independent outputs so each mapped identifier clone is counted.
@@ -949,9 +950,15 @@ impl Reducer for MappingParent {
         action: &Self::Action,
         _context: &mut ReduceContext<'_>,
     ) -> Effect<Self::Action> {
-        if matches!(action, MappingAction::Row(action) if matches!(action.action(), MappingRowAction::Output))
-        {
-            state.outputs += 1;
+        match action {
+            MappingAction::Row(row) if matches!(row.action(), MappingRowAction::Output) => {
+                state.outputs += 1;
+            }
+            MappingAction::Replace(id) => {
+                let value = state.rows.remove(id).unwrap();
+                state.rows.insert(id.clone(), value);
+            }
+            MappingAction::Row(_) | MappingAction::Warm => {}
         }
         Effect::none()
     }
@@ -959,10 +966,21 @@ impl Reducer for MappingParent {
 
 #[test]
 fn for_each_clones_id_once_per_emitted_parent_action_after_warm_mount() {
+    check_mapped_ids(false);
+}
+
+#[test]
+fn for_each_maps_outputs_using_the_replacement_id_not_its_equal_predecessor() {
+    check_mapped_ids(true);
+}
+
+/// Equal IDs can have distinct owners. Only the current owner may supply output IDs.
+fn check_mapped_ids(replace: bool) {
     let clones = Arc::new(AtomicUsize::new(0));
+    let retired = Arc::new(AtomicUsize::new(0));
     let id = CloneId {
         value: 7,
-        clones: Arc::clone(&clones),
+        clones: Arc::clone(if replace { &retired } else { &clones }),
     };
     let reducer = for_each(
         MappingParent,
@@ -973,7 +991,7 @@ fn for_each_clones_id_once_per_emitted_parent_action_after_warm_mount() {
         KeyedActionPath::new(
             |action: &MappingAction| match action {
                 MappingAction::Row(action) => Some(action),
-                MappingAction::Warm => None,
+                MappingAction::Warm | MappingAction::Replace(_) => None,
             },
             MappingAction::Row,
         ),
@@ -988,14 +1006,21 @@ fn for_each_clones_id_once_per_emitted_parent_action_after_warm_mount() {
         reducer,
         runtime.runtime(),
     );
-    let warm = store
-        .try_send(MappingAction::Warm)
-        .expect("warm action fits");
+    let action = if replace {
+        MappingAction::Replace(CloneId {
+            value: 7,
+            clones: Arc::clone(&clones),
+        })
+    } else {
+        MappingAction::Warm
+    };
+    let warm = store.try_send(action).expect("warm action fits");
     runtime.start_all();
 
     futures_executor::block_on(async {
         warm.await.expect("warm action commits").finish().await;
         let warm_clones = clones.load(Ordering::Relaxed);
+        let retired_clones = retired.load(Ordering::Relaxed);
         let receipt = store
             .send(MappingAction::Row(KeyedAction::new(
                 CloneId {
@@ -1014,6 +1039,7 @@ fn for_each_clones_id_once_per_emitted_parent_action_after_warm_mount() {
         receipt.finish().await;
 
         let output_clones = clones.load(Ordering::Relaxed) - warm_clones;
+        assert_eq!(retired.load(Ordering::Relaxed), retired_clones);
         eprintln!("keyed_id_clones/two_outputs: clones={output_clones}");
         assert_eq!(output_clones, 2);
         assert_eq!(

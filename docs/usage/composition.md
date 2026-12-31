@@ -205,6 +205,12 @@ Removal can preserve order or swap in the last entry.
 The collection itself does not require `Id: Clone` or `State: Clone`.
 If an ID already exists, `try_insert` returns the unused ID and state in `DuplicateId`.
 
+Choose an ID that stays stable, such as a document number. Put editable data, such as the title, in the row.
+If you write your own ID type, do not change how it compares or hashes while any collection holds it.
+If copies of an ID share mutable data, changing that data can redirect an action already waiting to run.
+Use an immutable value for the ID instead.
+To change a row's ID, remove the row and insert it again. Even if the IDs compare equal, the new child's effects use the new ID.
+
 If you know how many rows to expect, start with `KeyedState::with_capacity(count)`.
 This avoids repeated growth while loading the rows. It does not limit how many you can add.
 If you no longer need spare space after a large change, `shrink_to_fit` can release it.
@@ -227,15 +233,21 @@ This does not cancel work for its siblings. The [keyed policy example](../../cra
 It uses one child reducer type, not a collection of different reducer types.
 
 `for_each` requires `Id: Eq + Hash + Clone + Send + Sync + 'static`.
-Once it has registered the entries, a matching or unrelated action that returns no effect does not clone any IDs.
+If you keep the collection and its membership unchanged, an action that returns no effect does not clone any registered IDs.
 Each action that a child effect emits needs its own ID for routing. It clones the ID once.
 Prefer a small, stable ID.
 
 Before and after the parent runs, RCA checks whether the collection or its structure changed.
 This includes changes made by an earlier reducer in a `combine` tuple.
-Checking an unchanged collection takes constant time and allocates nothing.
+For an unchanged collection, this check takes constant time and allocates nothing.
 RCA can usually account for a single insertion, removal, or move without a full scan.
 If it cannot identify the change, it checks every entry.
+
+Switching to a clone preserves the work of children that still exist.
+For custom IDs, RCA checks which rows survived the copy.
+If a child's effect returns a result later, RCA routes it using the ID from the current copy.
+If the rows have moved, it may build a temporary lookup table.
+Integer and `char` IDs need no such step.
 
 For example, suppose a list has thousands of documents, but the app is saving only two.
 With integer or `char` IDs, `for_each` can reserve a lifetime for each row and keep a full

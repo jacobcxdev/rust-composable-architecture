@@ -26,17 +26,15 @@ where
         let Some(node) = weak.upgrade() else {
             return true;
         };
-        if node.node.try_lock().is_none() {
-            return false;
-        }
+        let unlocked = node.node.try_lock().is_some();
         #[cfg(feature = "test-util")]
-        {
+        let unlocked = unlocked && {
             let Some(pending) = node.pending.try_lock() else {
                 return false;
             };
             let slot = pending.as_ref().map(|(_, slot)| slot.clone());
             drop(pending);
-            let unlocked = match slot {
+            match slot {
                 None => true,
                 Some(PendingChildSlot::Typed(slot)) => slot
                     .upgrade()
@@ -44,12 +42,9 @@ where
                 Some(PendingChildSlot::Effect(slot)) => slot
                     .upgrade()
                     .is_none_or(|slot| slot.0.try_lock().is_some()),
-            };
-            if !unlocked {
-                return false;
             }
-        }
-        true
+        };
+        unlocked
     })
 }
 

@@ -162,6 +162,70 @@ fn replaced_row_retires_before_a_missing_sibling_in_the_same_reduction() {
     assert_eq!(retirement_order(1, &Action::ReplaceSecond), [2, 1]);
 }
 
+#[test]
+fn replacing_a_row_retires_only_the_child_output_in_a_merge() {
+    let mut rows = Rows::from_iter([(1, Row::new())]);
+    let mut reducer = for_each(
+        Reduce::new(|rows: &mut Rows, action: &Action, _| {
+            let Action::Row(row) = action else {
+                return Effect::none();
+            };
+            rows.remove(row.id()).unwrap();
+            rows.insert(*row.id(), Row::new());
+            Effect::send(Action::Close)
+        }),
+        KeyedStatePath::new(|rows| rows, |rows| rows),
+        KeyedActionPath::new(
+            |action: &Action| match action {
+                Action::Row(row) => Some(row),
+                _ => None,
+            },
+            Action::Row,
+        ),
+        row_reducer(),
+    );
+    let mut dependencies = DependencyValues::new();
+    let (_owner, mut scopes) = ScopeRegistry::for_test();
+    let mut transitions = ScopeTransitionBatch::default();
+    let mut context = ReduceContext::new(
+        &mut dependencies,
+        MonotonicInstant::ZERO,
+        &mut scopes,
+        &mut transitions,
+    );
+
+    // Replacing a child that returned no work must not retire the parent's reply.
+    let visit = Action::Row(KeyedAction::new(1, RowAction::Visit));
+    let Program::Merge(effects) = reducer.reduce(&mut rows, &visit, &mut context).program else {
+        panic!("expected the parent close");
+    };
+    let [parent] = effects.as_slice() else {
+        panic!("only the parent sends an action");
+    };
+    assert!(matches!(parent.program, Program::Send(Action::Close)));
+    assert!(parent.scope.is_none());
+
+    let start = Action::Row(KeyedAction::new(1, RowAction::Start));
+    let effect = reducer.reduce(&mut rows, &start, &mut context);
+    assert!(effect.scope.is_none());
+    let Program::Merge(effects) = effect.program else {
+        panic!("expected both the child visit and the parent close");
+    };
+    let [child, parent] = effects.as_slice() else {
+        panic!("each reducer sends one action");
+    };
+    let Program::Send(Action::Row(visit)) = &child.program else {
+        panic!("the child's mapped visit must come first");
+    };
+    assert_eq!(*visit.id(), 1);
+    assert!(matches!(visit.action(), RowAction::Visit));
+    let retired = child.scope.expect("the visit retains its row scope");
+    assert!(!scopes.is_current(retired));
+    assert!(transitions.contains(retired));
+    assert!(matches!(parent.program, Program::Send(Action::Close)));
+    assert!(parent.scope.is_none());
+}
+
 /// Both levels use scalar keys so neither needs an active child before its first effect.
 type Children = KeyedState<u8, ()>;
 

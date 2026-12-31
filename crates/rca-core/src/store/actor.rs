@@ -1577,9 +1577,9 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                 payload: context,
                 ..
             } = timer;
-            if self.registry.task_is_running(task) {
-                self.registry.complete_actor(task, context.wait_status());
-            }
+            // Harvest removes queued waits. Unlike a detached batch, this
+            // single wait cannot lose its registry entry before completion.
+            self.registry.complete_actor(task, context.wait_status());
             drop(context);
             self.refresh_assertion_snapshot();
             return true;

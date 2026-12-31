@@ -129,17 +129,37 @@ fn failed_action_closes_receipts() {
 /// The secondary panic can own a value whose destructor also fails.
 #[test]
 fn panicking_payload_preserves_original_failure() {
-    struct Payload(Arc<AtomicUsize>);
+    // This last payload has no allocation. Dropping it would start a fourth panic.
+    struct LastFailure;
+    impl Drop for LastFailure {
+        fn drop(&mut self) {
+            panic!("the guard must not drop an unknown nested payload");
+        }
+    }
+
+    let failures: [fn() -> !; 3] = [
+        || panic!("payload"),
+        || std::panic::panic_any(String::from("owned payload")),
+        || std::panic::panic_any(LastFailure),
+    ];
+    for fail in failures {
+        check_payload_failure(fail);
+    }
+}
+
+/// Unwind through a failed wake and check both the actor and the waiting caller.
+fn check_payload_failure(fail: fn() -> !) {
+    struct Payload(Arc<AtomicUsize>, fn() -> !);
     impl Drop for Payload {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            panic!("payload");
+            (self.1)();
         }
     }
-    struct Fails(Arc<AtomicUsize>);
+    struct Fails(Arc<AtomicUsize>, fn() -> !);
     impl Wake for Fails {
         fn wake(self: Arc<Self>) {
-            std::panic::panic_any(Payload(Arc::clone(&self.0)));
+            std::panic::panic_any(Payload(Arc::clone(&self.0), self.1));
         }
     }
 
@@ -150,7 +170,7 @@ fn panicking_payload_preserves_original_failure() {
         .unwrap();
     let mut actor = runtime.take_only_queued_task();
     let drops = Arc::new(AtomicUsize::new(0));
-    let waker = Waker::from(Arc::new(Fails(Arc::clone(&drops))));
+    let waker = Waker::from(Arc::new(Fails(Arc::clone(&drops), fail)));
     let mut read = std::pin::pin!(store.read(|()| -> [u8; 1024] { panic!("read") }));
     assert!(
         read.as_mut()

@@ -213,6 +213,97 @@ impl Feature for ChildFeature {
 }
 
 #[test]
+fn fixed_leaves_rebuild_after_scope_leave_and_parent_path_absence() {
+    type Children<'a> = super::children::MountChildren<'a, State, RootAction, Row, RowAction>;
+
+    let driver = Driver::default();
+    let sites = Arc::new(Mutex::new(Vec::new()));
+    let installed = Arc::clone(&sites);
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::clone(&trace);
+    // Hide the parent path for one turn without removing its stored rows.
+    let owner = super::children::keyed(
+        OptionalPath::new(
+            |state: &State| (state.configuration != 1).then_some(state),
+            |state| (state.configuration != 1).then_some(state),
+        ),
+        |state| &state.rows,
+        |state| &mut state.rows,
+        0,
+        move |_, _, _| {
+            let installed = Arc::clone(&installed);
+            let entry = EntryMount::new(RowFeature(Arc::clone(&drops)));
+            let recipe = move |_: &Row, children: &mut Children<'_>| {
+                installed.lock().push(children.site().clone());
+            };
+            (entry, Some(recipe))
+        },
+    );
+    let store = Store::builder(
+        State {
+            rows: ["one", "two"]
+                .into_iter()
+                .map(|key| (key.to_owned(), Row { child: None }))
+                .collect(),
+            configuration: 0,
+        },
+        RootFeature,
+        Runtime::new(driver.clone()),
+    )
+    .with_mount(Box::new(owner))
+    .build()
+    .unwrap();
+    driver.turn();
+    let old = sites.lock()[1].clone();
+    let mut acquire = Box::pin(store.acquire(&old));
+    assert!(poll(acquire.as_mut()).is_pending());
+    driver.turn();
+    let Poll::Ready(Ok(Some(row))) = poll(acquire.as_mut()) else {
+        panic!("second leaf must be installed")
+    };
+
+    // The first reuse must check the entire interval before caching its hooks.
+    let mut leave = Box::pin(row.send(RowAction::Leave));
+    assert!(poll(leave.as_mut()).is_pending());
+    driver.turn();
+    assert!(matches!(poll(leave.as_mut()), Poll::Ready(Ok(_))));
+    assert_eq!(*trace.lock(), ["row drop"]);
+    assert_eq!(sites.lock().len(), 3);
+    assert!(sites.lock()[0].declaration.upgrade().is_some());
+    assert!(old.declaration.upgrade().is_none());
+
+    // A missing parent path uninstalls the leaves. On its return the same
+    // insertion stamps no longer prove that the declarations are installed.
+    let mut hide = Box::pin(store.send(RootAction::Refresh));
+    assert!(poll(hide.as_mut()).is_pending());
+    driver.turn();
+    assert!(matches!(poll(hide.as_mut()), Poll::Ready(Ok(_))));
+    assert_eq!(*trace.lock(), ["row drop"; 3]);
+    let mut absent = Box::pin(store.acquire(&sites.lock()[2]));
+    assert!(poll(absent.as_mut()).is_pending());
+    driver.turn();
+    assert!(matches!(poll(absent.as_mut()), Poll::Ready(Ok(None))));
+
+    let mut reveal = Box::pin(store.send(RootAction::Refresh));
+    assert!(poll(reveal.as_mut()).is_pending());
+    driver.turn();
+    assert!(matches!(poll(reveal.as_mut()), Poll::Ready(Ok(_))));
+    assert_eq!(sites.lock().len(), 5);
+    assert!(sites.lock()[0].declaration.upgrade().is_none());
+    assert!(sites.lock()[2].declaration.upgrade().is_none());
+    let mut fresh = Box::pin(store.acquire(&sites.lock()[4]));
+    assert!(poll(fresh.as_mut()).is_pending());
+    driver.turn();
+    assert!(matches!(poll(fresh.as_mut()), Poll::Ready(Ok(Some(_)))));
+    let mut shutdown = Box::pin(store.shutdown());
+    assert!(poll(shutdown.as_mut()).is_pending());
+    driver.turn();
+    assert!(matches!(poll(shutdown.as_mut()), Poll::Ready(Ok(()))));
+    driver.turn();
+    assert!(driver.0.lock().is_empty());
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one actor schedule keeps subtree discovery, retirement and successor ordering together"

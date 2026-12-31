@@ -847,6 +847,71 @@ fn rejected_delay_drops_its_capture_before_comparing_the_key() {
     assert!(lineage.is_finished());
 }
 
+/// The first key lookup during task preparation can cancel an otherwise live
+/// delay. Keep its capture until harvest, but never publish the wait.
+#[test]
+fn cancellation_during_delay_registration_retires_the_leaf_without_a_timer() {
+    struct Key(Arc<LineageState>);
+
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            Arc::as_ptr(&self.0).hash(state);
+        }
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.cancel();
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl Eq for Key {}
+
+    let mut host = counter_host();
+    let scope = host.scopes.root();
+    let lineage = LineageState::new(Arc::downgrade(&host.control));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let capture = CountDrop(Arc::clone(&drops));
+    let effect = crate::Effect::future(async move {
+        drop(capture);
+        Some(7)
+    })
+    .delay(std::time::Duration::from_secs(1))
+    .cancellable(Key(Arc::clone(&lineage)));
+
+    let mut launches = Launches::default();
+    host.parts().compile_effect(
+        effect,
+        WorkOrigin {
+            scope,
+            lineage: &mut Some(Arc::clone(&lineage)),
+            generations: &mut Vec::new(),
+            operations: &OperationAncestry::default(),
+            inherited_generations: 0,
+            group: None,
+        },
+        &mut launches,
+    );
+    lineage.finish_registration();
+    assert!(lineage.is_cancelled());
+    assert!(!lineage.is_finished());
+    let wait = *host
+        .task_groups
+        .keys()
+        .next()
+        .expect("delay retains its leaf");
+    assert!(!host.registry.task_is_running(wait));
+    assert!(host.timers.is_empty());
+    assert!(launches.into_iter().next().is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    assert!(host.collect().into_iter().next().is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(lineage.is_finished());
+    assert!(host.task_groups.is_empty());
+}
+
 /// A cancellation, child removal or replacement can invalidate an origin
 /// before registration or after the clock fires but before the actor resumes it.
 #[test]
