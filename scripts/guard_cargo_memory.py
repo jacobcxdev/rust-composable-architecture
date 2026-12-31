@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Run Cargo or canonical Mac qualification with a polling memory watchdog.
 
-The watchdog targets a 250 ms interval between samples. Physical footprint
+The watchdog normally waits 250 ms between samples. Physical footprint
 includes compressed memory. The default ceiling is eight GiB. Commands can
 select a lower integer GiB ceiling. The watchdog also stops on host memory
 pressure, or when estimated reclaimable host memory falls below four GiB.
+Only a bounded composition comparison can accept warning pressure. It uses a
+one-GiB ceiling, checks every 100 ms and requires five GiB free or reclaimable
+throughout. Critical or unknown pressure always stops the group.
 The estimate counts free and file-backed pages, without counting speculative
 pages twice. It is not a promise that all file-backed pages are immediately free.
 
@@ -239,11 +242,11 @@ def stop_group(process):
         time.sleep(0.05)
 
 
-def host_reason(sample, minimum):
-    """Reject unknown pressure, elevated pressure and insufficient host headroom."""
-    if sample["pressure"] not in (1, 2, 4):
+def host_reason(sample, minimum, *, bounded_composition=False):
+    """Apply the pressure and headroom checks before and during a command."""
+    if type(sample["pressure"]) is not int or sample["pressure"] not in (1, 2, 4):
         raise ValueError("the host memory pressure level is unknown")
-    if sample["pressure"] != 1:
+    if sample["pressure"] == 4 or (sample["pressure"] == 2 and not bounded_composition):
         return "memory-pressure"
     if not isinstance(sample["headroom_bytes"], int) or sample["headroom_bytes"] < 0:
         raise ValueError("the host memory estimate is invalid")
@@ -285,7 +288,7 @@ def require_guarded_group():
 
 def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_LIMIT,
                 reserve=HOST_RESERVE, stdout=None, stderr=None, observe=None, observe_interval=1,
-                admission_wait_seconds=0, readmit=None):
+                admission_wait_seconds=0, readmit=None, bounded_composition=False):
     """Own one process group while the main thread watches its memory.
 
     A controller may supply a bounded telemetry callback. It runs on one worker,
@@ -298,6 +301,10 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
         raise ValueError("the memory limit must be positive and at most eight GiB")
     if type(reserve) is not int or reserve <= 0:
         raise ValueError("the host memory reserve must be positive")
+    if bounded_composition and (memory_limit != GIB or reserve != HOST_RESERVE):
+        raise ValueError("bounded composition requires a one-GiB limit and the full host reserve")
+    interval = 0.1 if bounded_composition else INTERVAL
+    active_minimum = reserve + memory_limit if bounded_composition else reserve
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("the timeout must be finite and positive")
     if not math.isfinite(observe_interval) or observe_interval <= 0:
@@ -310,7 +317,7 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
         "recorded_at": datetime.now(timezone.utc).isoformat(), "returncode": 125,
         "reason": "measurement-error", "peak_footprint_bytes": 0, "peak_process_count": 0,
         "memory_limit_bytes": memory_limit, "host_reserve_bytes": reserve,
-        "sample_interval_seconds": INTERVAL, "cleanup_complete": True,
+        "sample_interval_seconds": interval, "cleanup_complete": True,
         "memory_watchdog_sha256": SOURCE_SHA256,
         "descendants_complete": False,
         "forced_cleanup": False,
@@ -356,7 +363,8 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
                 receipt["reason"] = "admission-timeout"
                 return receipt
             receipt["initial_host"] = probe.host()
-            reason = host_reason(receipt["initial_host"], memory_limit + reserve)
+            reason = host_reason(receipt["initial_host"], memory_limit + reserve,
+                                 bounded_composition=bounded_composition)
             if not reason:
                 if admission_wait_seconds:
                     admitted = time.monotonic()
@@ -376,6 +384,9 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
         if received_signal is not None:
             receipt.update(reason="signal", signal=received_signal, returncode=128 + received_signal)
             return receipt
+        if bounded_composition:
+            receipt.update(bounded_composition=True, peak_pressure=receipt["initial_host"]["pressure"],
+                           minimum_headroom_bytes=receipt["initial_host"]["headroom_bytes"])
         child_env = dict(env, RCA_MAC_MEMORY_GUARD_PID=str(os.getpid()),
                          RCA_MAC_MEMORY_GUARD_SHA256=SOURCE_SHA256)
         process = subprocess.Popen(command, cwd=cwd, env=child_env, stdout=stdout, stderr=stderr,
@@ -391,7 +402,12 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
                 receipt.update(reason="signal", signal=received_signal, returncode=128 + received_signal)
                 break
             receipt["last_host"] = probe.host()
-            reason = host_reason(receipt["last_host"], reserve)
+            reason = host_reason(receipt["last_host"], active_minimum,
+                                 bounded_composition=bounded_composition)
+            if bounded_composition:
+                receipt["peak_pressure"] = max(receipt["peak_pressure"], receipt["last_host"]["pressure"])
+                receipt["minimum_headroom_bytes"] = min(receipt["minimum_headroom_bytes"],
+                                                        receipt["last_host"]["headroom_bytes"])
             if reason:
                 receipt["reason"] = reason
                 break
@@ -440,7 +456,7 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
             if remaining is not None and remaining <= 0:
                 receipt["reason"] = "timeout"
                 break
-            time.sleep(INTERVAL if remaining is None else min(INTERVAL, remaining))
+            time.sleep(interval if remaining is None else min(interval, remaining))
     except (Exception, KeyboardInterrupt) as error:
         receipt.update(reason="measurement-error", error=f"{type(error).__name__}: {error}", returncode=125)
     finally:

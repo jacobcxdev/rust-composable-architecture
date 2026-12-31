@@ -125,7 +125,7 @@ It permits only one guarded build per user at a time.
 Every 250 milliseconds, it measures the owned process group's physical footprint, including compressed memory.
 Its default ceiling is eight GiB. For a bounded Cargo build, `--memory-limit-gib 4` selects a stricter four-GiB ceiling.
 The option accepts integers from one through eight. It does not change the four-GiB host reserve, pressure checks or cleanup.
-The watchdog stops the group at its selected ceiling, on elevated memory pressure, or below the host reserve.
+By default, the watchdog stops the group at its selected ceiling, on elevated memory pressure, or below the host reserve.
 Startup requires headroom for both the build budget and the host reserve.
 Missing measurements also stop the build.
 
@@ -141,6 +141,9 @@ The route accepts the same stricter `--memory-limit-gib` ceiling for the complet
 The default and maximum remain eight GiB. The host reserve remains four GiB.
 Both result files and the completion receipt must record the same selected ceiling.
 The composition controller also accepts this option for the complete Mac capture, including both comparison modes.
+For a [bounded composition comparison](docs/development/benchmarking.md#measure-on-macos), you can explicitly allow a memory warning.
+This requires a one-GiB ceiling and five GiB of estimated headroom throughout the comparison.
+It does not apply to ordinary builds, the runtime suite, or first-release checks.
 The [performance commands](docs/development/benchmarking.md#measure-on-macos) show the full invocation.
 
 Do not run a controller that creates separate process groups locally until each compiler process has equivalent protection.

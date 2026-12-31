@@ -134,6 +134,43 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result["command_returncode"], 0)
         self.assertFalse(result["forced_cleanup"])
 
+    def test_bounded_composition_records_warning_and_enforces_stricter_limits(self):
+        gib = self.guard.GIB
+        options = dict(memory_limit=gib, bounded_composition=True)
+        good = FakeProbe(pressure=2, headroom=5 * gib)
+        result = self.run_child("pass", probe=good, **options)
+        self.assertEqual((result["reason"], result["returncode"]), ("command-exited", 0))
+        self.assertEqual(result["minimum_headroom_bytes"], 5 * gib)
+        self.assertEqual(result["peak_pressure"], 2)
+        self.assertEqual(result["sample_interval_seconds"], 0.1)
+        for probe, reason in (
+            (FakeProbe(pressure=4), "memory-pressure"),
+            (FakeProbe(pressure=2, headroom=5 * gib - 1), "host-headroom"),
+            (FakeProbe(pressure=1, headroom=5 * gib - 1), "host-headroom"),
+            (FakeProbe(pressure=99), "measurement-error"),
+        ):
+            with self.subTest(reason=reason):
+                stopped = self.run_child(probe=probe, **options)
+                self.assertFalse(stopped["started"])
+                self.assertEqual(stopped["reason"], reason)
+                with patch.object(probe, "host", side_effect=[good.host(), probe.host()]):
+                    stopped = self.run_child(probe=probe, **options)
+                self.assertTrue(stopped["started"])
+                self.assertEqual(stopped["reason"], reason)
+                self.assertTrue(stopped["forced_cleanup"] and stopped["cleanup_complete"])
+        stopped = self.run_child(probe=FakeProbe(pressure=2, footprint=gib), **options)
+        self.assertEqual(stopped["reason"], "memory-limit")
+        self.assertTrue(stopped["cleanup_complete"])
+
+    def test_bounded_composition_cannot_relax_ordinary_cargo(self):
+        gib = self.guard.GIB
+        for changes in ({"memory_limit": 2 * gib}, {"reserve": 3 * gib}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.run_child(**({"memory_limit": gib, "bounded_composition": True} | changes))
+        ordinary = self.run_child(probe=FakeProbe(pressure=2), memory_limit=gib)
+        self.assertFalse(ordinary["started"])
+        self.assertEqual(ordinary["reason"], "memory-pressure")
+
     def test_owned_shell_check_rejects_absent_and_stale_markers(self):
         for environment in ({}, {"RCA_MAC_MEMORY_GUARD_PID": "999999999",
                                  "RCA_MAC_MEMORY_GUARD_SHA256": self.guard.SOURCE_SHA256}):
