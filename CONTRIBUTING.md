@@ -429,7 +429,7 @@ Keep results for different configurations separate: enabling a feature can chang
 | `core-reactions` | Changed reactions, reducer change callbacks, keyed collections, stack and shared-update tests with the rich Core features |
 | `core-fold-commands` | Folds, recipe commands, command ports, input gates and acquisition-admission tests with the rich Core features |
 | `core-observation-operations` | Observations, named operations, shared values, weak handles, captured graphs and owned snapshots with the rich Core features |
-| `core-terminal` | Clocks, debounce, throttle, Stores, effect-send ownership, lifecycle, errors and terminal unwind with the rich Core features |
+| `core-terminal` | Clocks, debounce, throttle, Stores, effect delivery, task completion, lifecycle, errors, and terminal unwind with the rich Core features |
 | `core-services` | Dependencies, application clients, issues, diagnostics, presentation and fallible effects with the rich Core features |
 | `sharing` | Standalone shared-value and key-cache unit tests without optional features |
 | `macros` | Macro unit and integration tests, plus compiler-stage profiles from direct calls and calls through both facades |

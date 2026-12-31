@@ -45,7 +45,7 @@ class CaptureCoverageTests(unittest.TestCase):
                 "action_receipt_lifetime", "named_operation_tasks", "keyed_batch_position",
                 "delayed_scope_retirement", "command_acquisition_admission",
                 "on_change", "debounce_throttle", "fold", "fold_input_gate", "fold_keyed", "issues",
-                "effect_send_lifetime",
+                "effect_send_lifetime", "effect_run_lifetime",
             },
             "rca-test": {
                 "dependency_defaults", "dependency_scope", "focused_receiving", "test_store",
@@ -590,7 +590,7 @@ class CaptureCoverageTests(unittest.TestCase):
 
     def test_terminal_group_selects_rich_unfiltered_integration_hosts(self):
         names = ("clock_fixtures", "store_actor", "local_store", "effects", "terminal_unwind",
-                 "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime")
+                 "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime", "effect_run_lifetime")
         self.assertIn("core-terminal", self.capture.TARGETS)
         self.assertEqual(self.capture.group_arguments("core-terminal"), [
             "-p", "rca-core", "--features", "diagnostics,futures-stream,local,test-util",
@@ -777,7 +777,7 @@ class CaptureCoverageTests(unittest.TestCase):
               "captured_graph", "owned_snapshot"]),
             ("core-terminal", "crates/rca-core", "rca_core", ["default", "diagnostics", "futures-stream", "local", "test-util"],
              ["clock_fixtures", "store_actor", "local_store", "effects", "terminal_unwind",
-              "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime"]),
+              "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime", "effect_run_lifetime"]),
             ("core-services", "crates/rca-core", "rca_core", ["default", "diagnostics", "futures-stream", "local", "test-util"],
              ["dependency_defaults", "dependency_preparation", "issue_operations", "issue_contexts",
               "diagnostics", "diagnostics_checkpoint", "presentation", "fallible_effect", "fallible_effect_lifecycle",
@@ -1007,7 +1007,7 @@ class CaptureCoverageTests(unittest.TestCase):
                        *[item for name in names[1:] for item in ("--test", name)]]
         if group == "core-terminal":
             names = ["clock_fixtures", "store_actor", "local_store", "effects", "terminal_unwind",
-                     "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime"]
+                     "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime", "effect_run_lifetime"]
             features = ["default", "diagnostics", "futures-stream", "local", "test-util"]
             options = ["-p", "rca-core", "--features", "diagnostics,futures-stream,local,test-util",
                        *[item for name in names for item in ("--test", name)]]

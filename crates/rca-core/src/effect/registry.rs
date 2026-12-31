@@ -1787,6 +1787,31 @@ mod tests {
         assert_eq!(control.epoch(), epoch + 1);
     }
 
+    /// Teardown can win while the runtime is polling the last sibling.
+    #[test]
+    fn teardown_during_the_first_poll_cannot_publish_a_second_outcome() {
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let lineage = LineageState::new(Arc::downgrade(&control));
+        let mut prepared = registry.prepare(scope, Arc::clone(&lineage), &[]);
+        prepared.initial = Some(Arc::new(AtomicBool::new(false)));
+        let guard = registry.register_runtime(prepared, ());
+        lineage.finish_registration();
+        let mut cancelled_at = None;
+        {
+            let mut task = std::pin::pin!(super::track_completion(async {
+                registry.invalidate_all();
+                cancelled_at = Some(control.epoch());
+            }, guard));
+            assert!(task.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        }
+        assert_eq!(cancelled_at, Some(control.epoch()), "completion sent another wake");
+        assert_eq!(registry.process_control().terminal[0].status, TaskStatus::Cancelled);
+        assert!(lineage.is_cancelled());
+        assert!(lineage.is_finished());
+    }
+
     /// No one can wake a newly parked future if abort ran inside its first poll.
     #[test]
     fn abort_during_pending_poll_does_not_require_another_wake() {

@@ -261,6 +261,50 @@ fn owned_merges_still_wake_on_the_first_completed_run() {
     }
 }
 
+/// A handoff drops the inherited key, not the named operation's completion lease.
+#[test]
+fn handed_off_runs_still_wake_the_actor_individually() {
+    let runtime = support::ManualRuntime::new();
+    let reducer = Reduce::new(|(): &mut (), start: &bool, _| {
+        if *start {
+            Effect::send(false).named("work", rca_core::OperationPolicy::Coexist)
+        } else {
+            Effect::merge((0..16).map(|_| Effect::run(|_| async {})))
+                .without_inherited_cancellation()
+        }
+    });
+    let store = Store::new((), reducer, runtime.runtime());
+    let mut actor = runtime.take_only_queued_task();
+    let receipt = store.try_send(true).unwrap();
+    let wakes = Arc::new(ActorWakes::default());
+    let actor_waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&actor_waker);
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    let task = receipt.finish().now_or_never().unwrap().unwrap();
+    let mut send = runtime.take_only_queued_task();
+    assert!(poll_run(&mut send).is_pending());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert!(poll_run(&mut send).is_ready());
+    let operation = store.operation("work");
+    let mut capture = std::pin::pin!(operation.capture());
+    assert!(capture.as_mut().poll(&mut cx).is_pending());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    let mut wait = std::pin::pin!(capture.now_or_never().unwrap().unwrap());
+    let mut runs = runtime.take_queued_tasks();
+    assert_eq!(runs.len(), 16);
+    wakes.0.store(0, Ordering::SeqCst);
+    assert!(poll_run(&mut runs[0]).is_ready());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert!(!task.is_finished());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    for run in &mut runs[1..] {
+        assert!(poll_run(run).is_ready());
+    }
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wait.now_or_never(), Some(Ok(())));
+    assert!(task.is_finished());
+}
+
 /// Counts destruction whether the factory runs or its stored capture is discarded.
 struct Capture(Arc<AtomicUsize>);
 

@@ -1383,7 +1383,9 @@ impl Reducer for Timers {
 #[test]
 fn large_timer_merges_keep_only_the_last_payload_for_each_key() {
     const KEYS: u16 = 256;
-    for cancel in [false, true] {
+    // A final unkeyed timer must keep the whole merge on the ordinary path.
+    for (cancel, unkeyed) in [(false, false), (true, false), (false, true)] {
+        let count = 2 * KEYS + u16::from(unkeyed);
         let runtime = VirtualRuntime::new();
         let held = Arc::new(());
         let witness = Arc::downgrade(&held);
@@ -1393,16 +1395,23 @@ fn large_timer_merges_keep_only_the_last_payload_for_each_key() {
                     state.push(*value);
                     return Effect::none();
                 }
-                Effect::merge((0..2 * KEYS).map(|value| {
-                    Effect::send_after(Duration::from_secs(1), Some((value, Arc::clone(&held))))
-                        .cancellable_in_flight(value % KEYS)
+                Effect::merge((0..count).map(|value| {
+                    let timer = Effect::send_after(
+                        Duration::from_secs(1),
+                        Some((value, Arc::clone(&held))),
+                    );
+                    if value == 2 * KEYS {
+                        timer
+                    } else {
+                        timer.cancellable_in_flight(value % KEYS)
+                    }
                 }))
             },
         );
         let store = Store::new(Vec::new(), reducer, runtime.runtime());
         futures_executor::block_on(async {
             let timers = store.send(None).await.expect("timer merge committed");
-            assert_eq!(witness.strong_count(), 1 + usize::from(KEYS));
+            assert_eq!(witness.strong_count(), 1 + usize::from(count - KEYS));
             assert!(!timers.is_finished());
 
             if cancel {
@@ -1415,7 +1424,7 @@ fn large_timer_merges_keep_only_the_last_payload_for_each_key() {
             let expected = if cancel {
                 Vec::new()
             } else {
-                (KEYS..2 * KEYS).collect()
+                (KEYS..count).collect()
             };
             assert_eq!(store.read(Clone::clone).await.unwrap(), expected);
             assert_eq!(
