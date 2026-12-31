@@ -1408,7 +1408,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         let previous = self.control_epoch;
         self.control_epoch = self.control.epoch();
         let mut check_handles = self.control_epoch != previous;
-        if !self.observations.is_empty() {
+        if self.observations.needs_cleanup(check_handles) {
             self.observations.remove_inactive();
             // Dropping a selector can release the last handle. Check the
             // counter again without taking the next control pass's work.
