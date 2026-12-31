@@ -463,6 +463,73 @@ fn receive_errors_distinguish_empty_from_closed() {
     assert!(closed.source().is_none());
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn second_sender_can_progress_while_the_first_stays_parked() {
+    let (s, r) = bounded(2);
+    s.try_send(3).unwrap();
+    s.try_send(7).unwrap();
+
+    let other = s.clone();
+    let mut first = std::pin::pin!(s.send(13));
+    let mut second = std::pin::pin!(other.send(42));
+    let (first_count, first_waker) = counting_waker();
+    let (second_count, second_waker) = counting_waker();
+    let mut cx = Context::from_waker(&second_waker);
+    assert!(first
+        .as_mut()
+        .poll(&mut Context::from_waker(&first_waker))
+        .is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(r.try_recv(), Ok(3));
+            assert_eq!(r.try_recv(), Ok(7));
+        });
+    });
+    assert!(first_count.0.load(Ordering::SeqCst) > 0);
+    assert!(second_count.0.load(Ordering::SeqCst) > 0);
+
+    // A wake schedules a poll. It does not enqueue the message.
+    assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert_eq!(r.try_recv(), Ok(42));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn second_receiver_can_progress_while_the_first_stays_parked() {
+    let (s, r) = bounded(2);
+    let other = r.clone();
+    let mut first = std::pin::pin!(r.recv());
+    let mut second = std::pin::pin!(other.recv());
+    let (first_count, first_waker) = counting_waker();
+    let (second_count, second_waker) = counting_waker();
+    let mut cx = Context::from_waker(&second_waker);
+    assert!(first
+        .as_mut()
+        .poll(&mut Context::from_waker(&first_waker))
+        .is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            s.try_send(3).unwrap();
+            s.try_send(7).unwrap();
+        });
+    });
+    assert!(first_count.0.load(Ordering::SeqCst) > 0);
+    assert!(second_count.0.load(Ordering::SeqCst) > 0);
+
+    // Even after both wakes, the queue stays full until a receiver runs.
+    assert_eq!(s.try_send(42), Err(async_channel::TrySendError::Full(42)));
+    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(3)));
+    assert_eq!(s.try_send(42), Ok(()));
+    assert_eq!(r.try_recv(), Ok(7));
+    assert_eq!(r.try_recv(), Ok(42));
+}
+
 #[test]
 fn cancelling_notified_send_hands_the_only_slot_to_another_waiter() {
     let (s, r) = bounded(1);

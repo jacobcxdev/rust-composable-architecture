@@ -21,6 +21,7 @@ RCA changed the package name, version, repository and description. The code exam
 - Subprocess tests pass boundary values to the helper. They check which values return and which abort. They do not construct a channel with an impossible endpoint count.
 - Weak endpoints use Rust 1.99's `try_update` to increase the count. The update closure and memory ordering remain the same. With `portable-atomic`, the fork uses the equivalent `fetch_update` operation.
 - New tests cover channel ownership, weak endpoints, closure and transport behaviour. The upstream sender-count assertions now read the sender count instead of the receiver count.
+- Two bounded-channel tests count wakes and poll the second waiter while the first stays parked. They no longer assume a thread will run within a fixed time.
 - For Cargo 1.100, the manifest states the existing crate-level lint policy. The lint settings did not change.
 - The `Sender::closed` documentation now covers explicit closure. Internal documentation explains endpoint ownership and retry state.
 - Polling a completed send future reports why its payload is no longer available.
