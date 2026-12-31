@@ -344,7 +344,11 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
         for number in STOP_SIGNALS:
             handlers[number] = signal.getsignal(number)
             signal.signal(number, request_stop)
-        lock = acquire_lock()
+        try:
+            lock = acquire_lock()
+        except BlockingIOError:
+            receipt.update(reason="guard-busy", error="another Cargo memory watchdog is active for this user")
+            return receipt
         deadline = started + min(admission_wait_seconds, timeout or admission_wait_seconds)
         while received_signal is None:
             elapsed = time.monotonic() - started
@@ -381,6 +385,7 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
             worker = threading.Thread(target=observe_active, name="rca-host-telemetry")
             worker.start()
             observer = worker
+        awaiting_exit = False
         while True:
             if received_signal is not None:
                 receipt.update(reason="signal", signal=received_signal, returncode=128 + received_signal)
@@ -405,8 +410,17 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
                     receipt["reason"] = "timeout"
                 break
             status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            if group["process_count"] == 0 and status is None:
-                raise ValueError("a live command has no measured process group")
+            if status is None and awaiting_exit:
+                raise ValueError("the command disappeared without an exit status")
+            if status is None and group["process_count"] == 0:
+                # macOS can remove the leader before waitid reports its exit.
+                # Allow one more guarded sample only if the PID is already gone.
+                try:
+                    os.getpgid(process.pid)
+                except ProcessLookupError:
+                    awaiting_exit = True
+                else:
+                    raise ValueError("a live command has no measured process group")
             if status is not None:
                 receipt["reason"] = "command-exited"
                 receipt["returncode"] = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
@@ -419,14 +433,14 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
                 receipt["descendants_complete"] = descendants["process_count"] == 0
                 if not receipt["descendants_complete"]:
                     receipt.update(reason="descendants-still-running", returncode=receipt["returncode"] or 125)
+                elif timeout is not None and time.monotonic() - started >= timeout:
+                    receipt.update(reason="timeout", returncode=125)
                 break
             remaining = None if timeout is None else timeout - (time.monotonic() - started)
             if remaining is not None and remaining <= 0:
                 receipt["reason"] = "timeout"
                 break
             time.sleep(INTERVAL if remaining is None else min(INTERVAL, remaining))
-    except BlockingIOError:
-        receipt.update(reason="guard-busy", error="another Cargo memory watchdog is active for this user")
     except (Exception, KeyboardInterrupt) as error:
         receipt.update(reason="measurement-error", error=f"{type(error).__name__}: {error}", returncode=125)
     finally:
@@ -436,6 +450,8 @@ def run_guarded(command, *, cwd, env, probe, timeout=3600, memory_limit=MEMORY_L
                 receipt["forced_cleanup"] = not receipt["descendants_complete"]
                 for number in handlers:
                     signal.signal(number, signal.SIG_IGN)
+                if received_signal is not None and receipt["reason"] == "command-exited":
+                    receipt.update(reason="signal", signal=received_signal, returncode=128 + received_signal)
                 try:
                     stop_group(process)
                     receipt["cleanup_complete"] = True

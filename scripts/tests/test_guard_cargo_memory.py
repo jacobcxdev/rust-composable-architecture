@@ -291,6 +291,62 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result["reason"], "measurement-error")
         self.assertTrue(result["cleanup_complete"])
 
+    def run_delayed_exit(self, code=0, *, on_exit=None):
+        """Hide a real child's exit status for one sample after its PID disappears."""
+        probe = FakeProbe()
+        probe.group = Mock(return_value={"footprint_bytes": 0, "process_count": 0})
+        waitid = os.waitid
+
+        def delayed_exit(kind, pid, flags):
+            if status.call_count == 1:
+                waitid(kind, pid, os.WEXITED | os.WNOWAIT)
+                return None
+            if on_exit is not None:
+                on_exit()
+            return waitid(kind, pid, flags)
+
+        with patch.object(os, "waitid", side_effect=delayed_exit) as status, \
+                patch.object(os, "getpgid", side_effect=ProcessLookupError):
+            return self.run_child(f"raise SystemExit({code})", probe=probe)
+
+    def test_disappearing_leader_still_needs_its_real_exit_status(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                result = self.run_delayed_exit(code)
+                self.assertEqual(result["reason"], "command-exited")
+                self.assertEqual(result["returncode"], code)
+                self.assertEqual(result["command_returncode"], code)
+                self.assertTrue(result["descendants_complete"])
+                self.assertFalse(result["forced_cleanup"])
+
+    def test_disappearance_without_an_exit_status_fails_closed(self):
+        probe = FakeProbe()
+        probe.group = Mock(return_value={"footprint_bytes": 0, "process_count": 0})
+        with patch.object(os, "waitid", return_value=None) as status, \
+                patch.object(os, "getpgid", side_effect=ProcessLookupError):
+            result = self.run_child(probe=probe)
+        self.assertEqual(status.call_count, 2)
+        self.assertEqual(result["reason"], "measurement-error")
+        self.assertTrue(result["forced_cleanup"])
+        self.assertTrue(result["cleanup_complete"])
+
+    def test_delayed_exit_cannot_hide_a_stop_signal(self):
+        result = self.run_delayed_exit(on_exit=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        self.assertEqual(result["reason"], "signal")
+        self.assertEqual(result["returncode"], 128 + signal.SIGTERM)
+
+    def test_delayed_exit_cannot_hide_a_timeout(self):
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = 0
+
+        def expire():
+            clock.monotonic.return_value = 2
+
+        with patch.object(self.guard, "time", clock):
+            result = self.run_delayed_exit(on_exit=expire)
+        self.assertEqual(result["reason"], "timeout")
+        self.assertNotEqual(result["returncode"], 0)
+
     def test_counts_footprint_not_resident_memory_for_every_group_member(self):
         probe = self.guard.MacProbe.__new__(self.guard.MacProbe)
         def list_pids(kind, pgid, pids, size):
@@ -400,7 +456,7 @@ class GuardTests(unittest.TestCase):
         class Probe(FakeProbe):
             def group(self, pgid):
                 if exited:
-                    raise OSError("final group unreadable")
+                    raise BlockingIOError("final group unreadable")
                 return super().group(pgid)
 
         with patch.object(self.guard.os, "waitid", side_effect=record_exit):
