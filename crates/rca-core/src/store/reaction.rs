@@ -211,10 +211,10 @@ impl<S, T> Frame<S, T> {
             .is_some_and(|(first, _)| *first == key)
         {
             self.next += 1;
-            self.captures[self.next - 1].1.take()?
+            self.captures[self.next - 1].1.take()
         } else {
-            self.take_out_of_order(key)?
-        };
+            self.take_out_of_order(key)
+        }?;
         // New incarnations run Initial hooks instead of consuming old captures.
         // Retained incarnations must still validate their captured authority.
         scopes.accepts(&saved.authority).then_some(saved)
@@ -226,8 +226,10 @@ impl<S, T> Frame<S, T> {
             return self.captures[index].1.take();
         }
         // Reversing a list needs no index either.
-        if self.next < self.captures.len() && self.captures.last()?.0 == key {
-            return self.captures.pop()?.1;
+        if self.next < self.captures.len()
+            && let Some((_, saved)) = self.captures.pop_if(|(last, _)| *last == key)
+        {
+            return saved;
         }
         while let Some((next, saved)) = self.captures.get_mut(self.next) {
             let index = self.next;
