@@ -1468,6 +1468,8 @@ def finish_pair_capture(capture, protocol, controller, env, monitor, *,
                                     subject_report, reports, baseline_path)
         return complete_pair_capture(capture, reports, windows=True)
     absolute = collect_mac_absolute(capture, controller, env, monitor, subject_report)
+    if mode == "reference-reference-aa":
+        capture["mac_reference"] = absolute.copy()
     absolute["subject_revision"] = absolute.pop("candidate_revision")
     absolute["mode"] = mode
     absolute["reference_only"] = mode == "reference-reference-aa"
@@ -1503,6 +1505,7 @@ def collect_mac_absolute(capture, controller, env, monitor, subject_report):
         controller["hashes"]["scripts/capture-composition-performance.sh"],
         subject["hashes"]["Cargo.lock"],
         timing_report=subject_report,
+        reference_report=capture.get("mac_reference"),
     )
     captured_environment = evidence._parse_key_values(raw / "environment.txt")
     if (
@@ -2196,10 +2199,15 @@ def qualify(output, staging, reference, mode, aa_evidence=None, *, platform_name
         else:
             execute_interleaved_pairs(protocol, captures, tools["cargo"], env, monitor, staging)
             passed = {}
-            for item in (tuple(reversed(modes)) if windows_complete else modes):
+            # Evaluate the independent release build first. The measured order is unchanged.
+            for item in (reversed(modes) if windows_complete or not windows else modes):
                 if windows_complete and item == "candidate-reference":
                     captures[item]["windows_baseline_sha256"] = captures[
                         "reference-reference-aa"]["windows_baseline_sha256"]
+                elif not windows and item == "candidate-reference":
+                    if not passed["reference-reference-aa"]:
+                        raise ValueError("failed independent reference comparison cannot set macOS limits")
+                    captures[item]["mac_reference"] = captures["reference-reference-aa"]["mac_reference"]
                 options = ({"windows_complete": complete_policy, "tools": tools,
                             "baseline_path": baseline_path} if windows_complete else {})
                 passed[item] = finish_pair_capture(captures[item], protocol, controller, env, monitor,
