@@ -20,6 +20,8 @@ This file records notable changes to RCA.
 - A caller can reuse the storage for a queued reply as soon as it takes the result.
   The Store never reuses the result itself.
 - Fixed a missed wake when a sender failed during admission. If a second wake panics during shutdown, guarded callbacks now preserve the original failure.
+- When a full queue has room again, a waiting sender can now enqueue its message before removing its listener.
+  The new `EventListener::is_notified` method in `rca-event-listener` checks whether that listener received a notification without consuming it.
 
 ### Child features
 

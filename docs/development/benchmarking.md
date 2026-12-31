@@ -315,18 +315,28 @@ python3 scripts/guard_cargo_memory.py \
 
 The [collector](../../scripts/qualify-performance.sh) checks the machine, power settings, tools, source, and inputs.
 For each workload it runs the candidate and reference in pairs. Half run the reference first and half run the candidate first.
-The [pair counts](../../scripts/native_performance_rows.jq) are fixed before measurement. Every workload also gets six separate allocation pairs.
+The [stopping rules](../../scripts/native_performance_rows.jq) are fixed before measurement. Every workload also gets six separate allocation pairs.
 
 | Normal pairs | Workloads |
 | --- | --- |
 | 192 | `independent_stores/multi/2`, `independent_stores/multi/8`, `payload/large_action`, `observation/fanout/8`, `observation/slow`, `action_task/finish`, `action_task/cancel`, `shutdown/graceful`, and `shutdown/abortive` |
 | 10 | The four shutdown workloads that measure peak memory |
-| 42 | All other workloads, including `deterministic/budget` |
+| 42 | `deterministic/budget` |
+| 42 or 192 | All other workloads in a comparison with a released reference |
 
-For the nine workloads with more variable tail latency, the evaluator uses ranks 37 and 60 of 96 pairs per order.
-These bounds are at least as conservative as ranks 6 and 16 of 21 pairs per order. The 1.10 limit is the same.
+For a workload with two possible counts, the controller checks ranks 5 and 17 of 21 pairs per order at pair 42.
+If the timing result is inconclusive and the CPU, task poll, and memory checks pass, the controller continues to 192 pairs.
+It keeps the original observations and alternates launch order in the same capture.
+It then checks ranks 37 and 60 of all 96 ratios per order. A second inconclusive result blocks qualification. There is no third check.
+CPU, task polls, and memory use only the original 42 pairs for these workloads.
+
+The nine fixed 192-pair workloads use ranks 37 and 60 once. The scheduler budget uses ranks 6 and 16 once.
+First-release controls keep their fixed counts and bounds. The 1.10 limit is unchanged.
+Assuming independent samples from the same distribution within each order, the two checks together have a one-sided error bound of 1.282% per order, below the original single check's 1.331%.
+Do not append pairs to an earlier capture or reinterpret it under the new rules.
+
 The scheduler-budget workload creates a fresh scheduler for each sample and runs it to its poll limit. Each process completes all 10,000 samples before the other process starts.
-It also collects the CPU profiles for four and eight concurrent producers. Open the two `.trace` files in Instruments. Open the JSON file listed under **Allocation** in the report in a local DHAT viewer. Do not run the underlying shell collector directly.
+The controller also collects CPU profiles for four and eight concurrent producers. Open the two `.trace` files in Instruments. Open the JSON file listed under **Allocation** in the report in a local DHAT viewer. Do not run the underlying shell collector directly.
 
 After the guard succeeds, replay the comparison from the same controller checkout:
 

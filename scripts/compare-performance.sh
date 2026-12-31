@@ -224,19 +224,21 @@ for result in "${baseline}" "${candidate}"; do
   fi
   jq -L "${script_dir}" -e '
     include "native_performance_rows";
-    def valid_memory:
+    def valid_counters:
       if $windows then
-        (.peak_working_set_bytes | type == "number" and . > 0)
+        .cpu_cycles > 0 and .task_wakes > 0
+        and (.peak_working_set_bytes | type == "number" and . > 0)
         and (.peak_commit_bytes | type == "number" and . > 0)
         and has("instructions_retired") and .instructions_retired == null
       else
-        .peak_resident_bytes > 0 and .peak_memory_footprint_bytes > 0
+        native_mac_valid_counters
       end;
     def expected_samples:
       .samples == 10000;
     def normal_overrides:
       if $windows then {"deterministic/budget": 10} else native_mac_pair_overrides end;
-    def expected_normal_repetitions: normal_overrides[.scenario] // 42;
+    def expected_normal_repetitions:
+      if $windows then normal_overrides[.scenario] // 42 else native_mac_required_pairs($mode) end;
     def expected_allocation_samples:
       if .scenario == "deterministic/budget" then .allocation_samples == 5
       elif (.scenario | endswith("/1000")) then .allocation_samples == 200
@@ -288,12 +290,8 @@ for result in "${baseline}" "${candidate}"; do
       and .candidate.throughput_per_second > 0
       and .reference.throughput_per_second > 0
       and (.candidate | valid_latency(true)) and (.reference | valid_latency(true))
-      and .candidate.cpu_cycles > 0
-      and .reference.cpu_cycles > 0
-      and .candidate.task_wakes > 0
-      and .reference.task_wakes > 0
-      and (.candidate | valid_memory)
-      and (.reference | valid_memory);
+      and (.candidate | valid_counters)
+      and (.reference | valid_counters);
     def valid_allocation:
       same_workload
       and (.candidate | valid_latency(true)) and (.reference | valid_latency(true))
@@ -317,7 +315,8 @@ for result in "${baseline}" "${candidate}"; do
     and (.recorded_at == .metadata.cohort.recorded_at)
     and (.runner == .metadata.cohort.runner)
     and (.metadata.method.aggregation == "geometric mean of order-stratified paired medians")
-    and .metadata.method.timing_decision == "ordered-median-bounds-v2"
+    and .metadata.method.timing_decision == (if $windows then "ordered-median-bounds-v2"
+      else native_mac_timing_method($mode) end)
     and .metadata.method.timing_rules_sha256 == $timing_rules_sha256
     and .metadata.method.normal_repetitions == 42
     and .metadata.method.normal_repetition_overrides == normal_overrides
@@ -351,20 +350,17 @@ for result in "${baseline}" "${candidate}"; do
       and (.allocation_repetitions == 6)
       and (.throughput_per_second > 0)
       and valid_latency(false)
-      and (.cpu_cycles > 0)
+      and valid_counters
       and (.allocations > 0)
       and (.allocation_samples > 0)
       and (.allocation_operations > 0)
       and (.allocated_bytes > 0)
-      and (.task_wakes > 0)
       and (.peak_bytes > 0)
-      and (if $windows then .instructions_retired == null else .instructions_retired > 0 end)
-      and valid_memory
-      and (.pairs.normal | length) == expected_normal_repetitions
+      and (.pairs.normal | length) == .normal_repetitions
       and (.pairs.allocation | length) == 6
-      and ([.pairs.normal[].repetition] == [range(1; expected_normal_repetitions + 1)])
+      and ([.pairs.normal[].repetition] == [range(1; .normal_repetitions + 1)])
       and ([.pairs.allocation[].repetition] == [1, 2, 3, 4, 5, 6])
-      and ([.pairs.normal[].order] == [range(1; expected_normal_repetitions + 1)
+      and ([.pairs.normal[].order] == [range(1; .normal_repetitions + 1)
         | if . % 2 == 1 then "reference-candidate" else "candidate-reference" end])
       and ([.pairs.allocation[].order] == [
         "reference-candidate", "candidate-reference",
@@ -389,6 +385,7 @@ for result in "${baseline}" "${candidate}"; do
     --arg runner "$(jq -r '.runner' "${result}")" \
     --argjson windows "${windows}" \
     --argjson expected_scenarios "${expected_scenarios}" \
+    --arg mode "${reference_mode}" \
     --arg timing_rules_sha256 "${timing_rules_sha256}" \
     "${result}" >/dev/null || {
     echo "invalid performance result schema: ${result}" >&2
@@ -554,7 +551,8 @@ jq -L "${script_dir}" -n \
               or $after.allocation_operations != $before.allocation_operations
               or $after.pairs != $before.pairs
             then error("candidate and reference workload evidence differs: \($before.scenario)")
-            else native_row_comparison_v2($after; $windows; $next; $mode == "first-release-enrolment")
+            elif $windows then native_row_comparison_v2($after; true; $next; $mode == "first-release-enrolment")
+            else $after | native_mac_comparison($next; $mode)
             end
         end
     ] as $comparisons

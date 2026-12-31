@@ -108,6 +108,54 @@ class NativeTimingDecisionTests(unittest.TestCase):
         self.evaluate("native_row_comparison_v2(.; true; null)", [observation(60)], valid=False)
         self.evaluate('native_timing_prefix("normal"; 0)', [observation(60)], valid=False)
 
+    def test_mac_two_looks_spend_no_more_error_than_the_original_single_look(self):
+        def observations(good):
+            values = [110] * good + [111] * (21 - good)
+            return row(values, values)
+
+        first = self.evaluate("native_mac_first_look", [observations(n) for n in (17, 16, 5, 4)])
+        self.assertEqual([r["decision"] for r in first], ["pass", "inconclusive", "inconclusive", "regression"])
+        bounds = first[0]["timing_bounds"]["p99_ratio"]
+        self.assertEqual((bounds["lower_rank"], bounds["upper_rank"]), (5, 17))
+
+        def continued(good):
+            # Both orders start inconclusive, with sixteen good and five slow pairs.
+            values = [110] * 16 + [111] * 5 + [110] * (good - 16) + [111] * (91 - good)
+            return dict(row(values, values), normal_repetitions=192)
+
+        results = self.evaluate('native_mac_comparison(null; "release-comparison")',
+                                [continued(n) for n in (60, 59, 37, 36)])
+        self.assertEqual([r["decision"] for r in results], ["pass", "inconclusive", "inconclusive", "regression"])
+        final = results[0]["timing_bounds"]["p99_ratio"]
+        self.assertEqual((final["lower_rank"], final["upper_rank"]), (37, 60))
+        # Exact one-sided binomial tails, compared at a common denominator.
+        spent = sum(comb(21, i) for i in range(bounds["lower_rank"])) * 2**75
+        spent += sum(comb(96, i) for i in range(final["lower_rank"]))
+        self.assertLessEqual(spent, sum(comb(21, i) for i in range(6)) * 2**75)
+
+    def test_mac_timing_uncertainty_cannot_dilute_a_failed_cost(self):
+        values = [100] * 16 + [120] * 5 + [100] * 75
+        for counter in ("cpu_cycles", "task_wakes", "peak_memory_footprint_bytes", "peak_resident_bytes"):
+            with self.subTest(counter=counter):
+                item = row(values, values)
+                for pair in item["pairs"]["normal"][:42]:
+                    pair["candidate"][counter] = 111
+                required, = self.evaluate('native_mac_required_pairs("release-comparison")', [item])
+                self.assertEqual(required, 42)
+                item["pairs"]["normal"] = item["pairs"]["normal"][:42]
+                result, = self.evaluate('native_mac_comparison(null; "release-comparison")', [item])
+                self.assertEqual(result["decision"], "regression")
+
+    def test_budget_and_first_release_keep_one_42_pair_look(self):
+        values = [100] * 16 + [120] * 5
+        for mode, scenario in (("first-release-enrolment", "query/multi"),
+                               ("release-comparison", "deterministic/budget")):
+            item = row(values, values, scenario=scenario)
+            result, = self.evaluate(f'native_mac_comparison(null; "{mode}")', [item])
+            self.assertEqual(result["decision"], "pass")
+            bounds = result["timing_bounds"]["p99_ratio"]
+            self.assertEqual((bounds["lower_rank"], bounds["upper_rank"]), (6, 16))
+
     def test_uncertainty_cannot_be_waived(self):
         item = row([111] * 5, [100] + [111] * 4)
         item["rationale_id"] = "reviewed"

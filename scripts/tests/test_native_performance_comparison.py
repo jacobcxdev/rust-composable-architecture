@@ -124,7 +124,7 @@ esac
             "cohort": cohort,
             "method": {
                 "aggregation": "geometric mean of order-stratified paired medians",
-                "timing_decision": "ordered-median-bounds-v2",
+                "timing_decision": "ordered-median-bounds-v2" if windows else "ordered-median-bounds-two-look-v3",
                 "timing_rules_sha256": digest((COMPARATOR.parent / "native_performance_rows.jq").read_bytes()),
                 "normal_repetitions": 42,
                 "normal_repetition_overrides": {"deterministic/budget": 10} if windows else {},
@@ -316,16 +316,134 @@ esac
         result = self.compare(*self.evidence(False))
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def mac_continuation(self, *, total=192, slow_prefix=10, slow_tail=0):
+        reference, candidate = self.evidence(False)
+        for document in (reference, candidate):
+            row = document["rows"][0]
+            pairs = row["pairs"]["normal"]
+            for number in range(43, total + 1):
+                pair = copy.deepcopy(pairs[(number - 1) % 2])
+                for entry in (pair, pair["reference"], pair["candidate"]):
+                    entry["repetition"] = number
+                pairs.append(pair)
+            row["normal_repetitions"] = total
+            for pair in pairs[:slow_prefix] + pairs[42:42 + slow_tail]:
+                pair["candidate"]["latency_ns"]["p99"] *= 2
+        return reference, candidate
+
+    def test_mac_continues_only_uncertain_timing_from_42_to_192(self):
+        # Five slow observations per order leave the 17th ratio above the limit.
+        result = self.compare(*self.mac_continuation())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads((self.root / "candidate-comparison.json").read_bytes())["comparisons"][0]
+        self.assertEqual(row["timing_bounds"]["p99_ratio"]["pairs_per_order"], 96)
+        self.assertEqual(row["first_look"]["inconclusive_metrics"], ["p99_ratio"])
+
+    def test_mac_collector_continues_in_order_and_keeps_original_cost_sample(self):
+        # Feed the actual collection loop one synthetic process result per launch.
+        script = (ROOT / "scripts/qualify-performance.sh").read_text()
+        plan = script[script.index("ordinary_pairs="):script.index("record_normal() {")]
+        loop = script[script.index("aggregate_normal() {"):script.index("expected_scenarios=$(jq")]
+        _, candidate = self.mac_continuation()
+        row = candidate["rows"][0]
+        for pair in row["pairs"]["normal"][42:]:
+            pair["candidate"]["cpu_cycles"] = 500
+        launches = []
+        for mode in ("normal", "allocation"):
+            for pair in row["pairs"][mode]:
+                for role in pair["order"].split("-"):
+                    sample = pair[role]
+                    launches.append(f"{role}-{mode} {sample['scenario']} {sample['samples']} "
+                                    f"{pair['repetition']} {pair['order']}|{json.dumps(sample)}")
+        setup = r'''
+set -eu
+temporary=$1
+scenarios=("$2")
+rows="$temporary/candidate"
+reference_rows="$temporary/reference"
+reference_mode=release-comparison
+runner=test-mac
+revision=candidate
+reference_revision=reference
+normal_executable=candidate-normal
+reference_normal_executable=reference-normal
+allocation_executable=candidate-allocation
+reference_allocation_executable=reference-allocation
+record_normal() {
+  IFS='|' read -r expected sample
+  [[ "$1 $2 $3 $6 $7" == "$expected" ]]
+  printf '%s\n' "$sample" >> "$5"
+}
+record_allocation() { record_normal "$@"; }
+'''
+        result = subprocess.run(["bash", "-c", setup + plan + loop, "capture-test", str(self.root), row["scenario"]],
+                                cwd=ROOT, input="\n".join(launches) + "\n", text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        captured = json.loads((self.root / "candidate").read_text())
+        self.assertEqual(captured["pairs"], row["pairs"])
+        self.assertEqual(captured["cpu_cycles"], 1000)
+
+    def test_mac_capture_validates_the_decision_before_publishing(self):
+        for total, slow, expected in ((42, 8, True), (42, 10, False), (192, 10, True), (192, 8, False),
+                                      (192, 34, False), (42, 34, True), (191, 10, False), (193, 10, False)):
+            with self.subTest(total=total, slow=slow):
+                _, candidate = self.mac_continuation(total=total, slow_prefix=slow)
+                result = self.validate_mac_capture(candidate)
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_mac_replay_rejects_wrong_stops_and_corrupted_continuations(self):
+        for total, slow in ((42, 10), (192, 8), (192, 34), (191, 10), (193, 10)):
+            with self.subTest(total=total, slow=slow):
+                result = self.compare(*self.mac_continuation(total=total, slow_prefix=slow))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid performance result schema", result.stderr)
+        for change in ("order", "duplicate", "prior-cost-failure"):
+            with self.subTest(change=change):
+                reference, candidate = self.mac_continuation()
+                for document in (reference, candidate):
+                    pairs = document["rows"][0]["pairs"]["normal"]
+                    if change == "order":
+                        pairs[-1]["candidate"]["order"] = pairs[-2]["order"]
+                    elif change == "duplicate":
+                        pairs[-1] = pairs[-3]
+                    else:
+                        for pair in pairs[:42]:
+                            pair["candidate"]["cpu_cycles"] *= 2
+                self.assertNotEqual(self.validate_mac_capture(candidate).returncode, 0)
+                result = self.compare(reference, candidate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid performance result schema", result.stderr)
+
+    def test_mac_capture_and_replay_validate_counters_even_outside_the_cost_sample(self):
+        for index, role, field, value in (
+            (42, "candidate", "cpu_cycles", "1000"),
+            (43, "reference", "task_wakes", {}),
+            (87, "reference", "peak_memory_footprint_bytes", []),
+            (191, "candidate", "peak_resident_bytes", float("inf")),
+            (191, "reference", "instructions_retired", None),
+            (0, "candidate", "instructions_retired", 0),
+        ):
+            with self.subTest(index=index, role=role, field=field):
+                reference, candidate = self.mac_continuation()
+                for document in (reference, candidate):
+                    sample = document["rows"][0]["pairs"]["normal"][index][role]
+                    if value is None:
+                        del sample[field]
+                    else:
+                        sample[field] = value
+                capture = self.validate_mac_capture(candidate)
+                replay = self.compare(reference, candidate)
+                self.assertNotEqual(capture.returncode, 0, capture.stderr)
+                self.assertNotEqual(replay.returncode, 0, replay.stderr)
+                self.assertIn("invalid performance result schema", replay.stderr)
+
     def test_uncertain_tail_blocks_release_on_either_side_of_limit(self):
         # Each order has both fast and slow launches. Changing the point
         # estimate alone must not turn uncertainty into a pass or a regression.
-        for slow_pairs in (18, 24):
+        for slow_pairs in (80, 110):
             with self.subTest(slow_pairs=slow_pairs):
-                reference, candidate = self.evidence(False)
+                reference, candidate = self.mac_continuation(slow_prefix=20, slow_tail=slow_pairs - 20)
                 row = candidate["rows"][0]
-                for pair in row["pairs"]["normal"][:slow_pairs]:
-                    pair["candidate"]["latency_ns"]["p99"] *= 2
-                reference["rows"][0]["pairs"] = copy.deepcopy(row["pairs"])
                 result = self.compare(reference, candidate)
                 self.assertNotEqual(result.returncode, 0)
                 report = json.loads((self.root / "candidate-comparison.json").read_bytes())
@@ -336,7 +454,8 @@ esac
                 self.assertIn("inconclusive", result.stderr)
 
     def test_refuses_unbound_or_changed_timing_method(self):
-        for field, value in (("timing_decision", None), ("timing_rules_sha256", "0" * 64)):
+        for field, value in (("timing_decision", None), ("timing_decision", "ordered-median-bounds-v2"),
+                             ("timing_rules_sha256", "0" * 64)):
             with self.subTest(field=field):
                 reference, candidate = self.evidence(False)
                 for record in (reference, candidate):
@@ -387,6 +506,7 @@ esac
             row["revision"] = CANDIDATE
         for data in (candidate, reference):
             data["reference_mode"] = "first-release-enrolment"
+            data["metadata"]["method"]["timing_decision"] = "ordered-median-bounds-v2"
             data["metadata"]["method"]["pair"]["reference_revision"] = CANDIDATE
             cohort = data["metadata"]["cohort"]
             cohort["reference_lock_sha256"] = cohort["candidate_lock_sha256"]
@@ -803,12 +923,20 @@ esac
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("invalid performance result schema", result.stderr)
 
-    def test_mac_capture_rejects_forged_shutdown_lifetime_before_publication(self):
+    def validate_mac_capture(self, candidate):
         script = (ROOT / "scripts/qualify-performance.sh").read_text()
         plan = script[script.index("ordinary_pairs="):script.index("record_normal() {")]
         start = script.index("validate_rows() {")
         function = script[start:script.index("\n}\n", start) + 3]
         scenarios = (self.root / "benches/performance/scenarios.txt").read_text().splitlines()
+        path = self.root / "capture-rows.jsonl"
+        path.write_text("\n".join(json.dumps(item) for item in candidate["rows"]))
+        return subprocess.run(["bash", "-c", plan + function + '\nvalidate_rows "$1"', "capture-test", str(path)],
+                              cwd=ROOT, env=dict(os.environ, expected_scenarios=json.dumps(scenarios),
+                                                 reference_mode=candidate["reference_mode"]),
+                              text=True, capture_output=True, check=False)
+
+    def test_mac_capture_rejects_forged_shutdown_lifetime_before_publication(self):
         for mutation in (None, "row", "normal", "allocation", "operations", "legacy"):
             with self.subTest(mutation=mutation):
                 _, candidate = self.evidence(False)
@@ -823,11 +951,7 @@ esac
                         pair["candidate"]["operations"] = pair["reference"]["operations"] = 500
                 elif mutation == "legacy":
                     next(item for item in candidate["rows"] if item["scenario"] == "shutdown/graceful")["shutdown_lifetime"] = None
-                path = self.root / "capture-rows.jsonl"
-                path.write_text("\n".join(json.dumps(item) for item in candidate["rows"]))
-                result = subprocess.run(["bash", "-c", plan + function + '\nvalidate_rows "$1"', "capture-test", str(path)],
-                                        cwd=ROOT, env=dict(os.environ, expected_scenarios=json.dumps(scenarios)),
-                                        text=True, capture_output=True, check=False)
+                result = self.validate_mac_capture(candidate)
                 self.assertEqual(result.returncode == 0, mutation is None, result.stderr)
 
     def test_reviewed_poll_tradeoff_does_not_accept_other_metrics(self):

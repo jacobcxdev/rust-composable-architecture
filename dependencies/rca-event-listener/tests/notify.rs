@@ -47,10 +47,14 @@ fn notification_snapshot_tracks_notification_propagation_and_drop() {
     let event = Event::new();
     let first = event.listen();
     let second = event.listen();
+    assert!(!first.is_notified());
     assert_eq!(event.notify(1), 1);
     assert!(event.is_notified());
+    assert!(first.is_notified());
+    assert!(!second.is_notified());
     drop(first);
     assert!(event.is_notified());
+    assert!(second.is_notified());
     drop(second);
     assert!(!event.is_notified());
 }
@@ -65,6 +69,7 @@ fn notification_snapshot_is_false_after_consumption_and_reuse() {
         assert_eq!(event.notify(1), 1);
         assert!(event.is_notified());
         assert!(is_notified(&mut listener));
+        assert!(!listener.is_notified());
         assert!(!event.is_notified());
     }
     assert_eq!(event.notify(1), 0);

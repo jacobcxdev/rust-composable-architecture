@@ -946,6 +946,36 @@ impl<T> fmt::Debug for EventListener<T> {
 }
 
 impl<T> EventListener<T> {
+    /// Returns whether this listener holds an unconsumed notification.
+    ///
+    /// Unlike [`Event::is_notified`], this checks only the selected listener.
+    /// It can return `true` before the event updates its count or wakes the task.
+    /// A positive result stays true until you consume the notification or drop
+    /// the listener. A negative result can change immediately. Poll the listener
+    /// to register a waker before waiting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use event_listener::{Event, Listener};
+    ///
+    /// let event = Event::new();
+    /// let first = event.listen();
+    /// let second = event.listen();
+    ///
+    /// event.notify(1);
+    /// assert!(first.is_notified());
+    /// assert!(!second.is_notified());
+    /// assert!(first.discard());
+    /// assert!(!second.is_notified());
+    /// ```
+    pub fn is_notified(&self) -> bool {
+        self.listener()
+            .listener
+            .as_ref()
+            .is_some_and(sys::Listener::is_notified)
+    }
+
     /// Borrows the pinned node without moving it or cloning its event reference.
     #[inline]
     fn listener(&self) -> &InnerListener<T, Arc<Inner<T>>> {
@@ -1417,7 +1447,7 @@ mod sync {
         /// which works as a guard and performs additional logic to track access scope.
         pub(crate) struct ConstPtr<T>(*mut T);
         impl<T> ConstPtr<T> {
-            /// Borrows the value while the caller holds the list lock.
+            /// Borrows the value without taking a lock.
             ///
             /// # Safety
             /// The pointer must remain valid, with no conflicting mutable access

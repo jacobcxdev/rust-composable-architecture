@@ -19,6 +19,7 @@ RCA changed the package name, version, repository and description.
 - The fork uses `arrayvec` 0.7.8 for bounded inline storage of deferred callbacks.
 - In `src/lib.rs` and `src/intrusive.rs`, the notifier releases its lock before it runs deferred waker operations. It drains deferred wakes even during a panic. This does not guarantee that a tag callback can call any notifier method before the callback returns.
 - The fork corrected notification counts and the value that marks an empty list. It also simplified private helpers and traits.
+- `EventListener::is_notified` checks whether one heap listener has a notification. It reads a flag without taking the list lock or consuming the notification.
 - Dropping a completed, discarded or expired listener no longer locks the list. A listener that still occupies a slot keeps its cancellation handoff and callback order.
 - `listener!` uses Rust's safe `pin!` macro to pin the slot on the stack before registration.
 - Only tests use the private `GenericNotify` and `TagProducer` helpers in `src/notify.rs`.

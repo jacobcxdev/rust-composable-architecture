@@ -83,6 +83,80 @@ impl Drop for AdvanceOnDrop {
     }
 }
 
+// The first wake arrives during registration, but a competing send takes the slot.
+#[test]
+fn sender_rearms_if_the_slot_is_taken_while_cloning_its_waker() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    thread_local! {
+        static ON_CLONE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+        static WOKEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // Cloning an Arc-backed Wake cannot run application code. A custom waker
+    // lets the actor make progress while the listener installs a new waker.
+    static CALLBACKS: RawWakerVTable = RawWakerVTable::new(
+        |_| {
+            if let Some(advance) = ON_CLONE.take() {
+                advance();
+            }
+            RawWaker::new(std::ptr::null(), &CALLBACKS)
+        },
+        |_| WOKEN.set(true),
+        |_| WOKEN.set(true),
+        |_| {},
+    );
+
+    let runtime = ManualRuntime::new();
+    let store = Store::builder(0, ByteCounter, runtime.runtime())
+        .mailbox_capacity(1)
+        .build()
+        .unwrap();
+    let actor = Rc::new(RefCell::new(runtime.take_only_queued_task()));
+    let drive = move || {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(actor.borrow_mut().as_mut().poll(&mut cx).is_pending());
+    };
+    let first = store.try_send(1).unwrap();
+    let old = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let mut waiting = std::pin::pin!(store.send(2));
+    let initial = Waker::from(Arc::clone(&old));
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&initial))
+            .is_pending()
+    );
+
+    let advance = drive.clone();
+    let competing = store.clone();
+    ON_CLONE.set(Some(Box::new(move || {
+        advance();
+        drop(competing.try_send(4).unwrap());
+    })));
+    // SAFETY: No callback reads or owns pointer data. All copies use the same
+    // static table. Each thread touches only its own callback and wake flag.
+    let changed = unsafe { Waker::new(std::ptr::null(), &CALLBACKS) };
+    let mut cx = Context::from_waker(&changed);
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    assert!(old.0.load(Ordering::Acquire));
+    assert!(!WOKEN.get());
+    drop(first);
+
+    drive();
+    assert!(WOKEN.take(), "the sender missed the next free slot");
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drive();
+    assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    let mut state = std::pin::pin!(store.read(|state| *state));
+    assert!(state.as_mut().poll(&mut cx).is_pending());
+    drive();
+    assert!(matches!(state.as_mut().poll(&mut cx), Poll::Ready(Ok(7))));
+}
+
 // Catches listener retirement unwinding after admission but before the actor wake.
 #[test]
 fn admitted_send_wakes_actor_before_panicking_waiter_cleanup() {

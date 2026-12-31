@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 
-use event_listener::Event;
+use event_listener::{Event, Listener as _};
 #[cfg(all(test, loom))]
 use loom::sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool};
 #[cfg(not(all(test, loom)))]
@@ -142,9 +142,19 @@ impl<T> Sender<T> {
         let mut message = Some(value);
         let mut listener: Option<event_listener::EventListener> = None;
         poll_fn(move |context| {
-            // Consume the wake before taking a slot, so admission cannot
-            // pass it to a second sender. On Full, check the listener again:
-            // replacing a waker can free and refill a slot during this poll.
+            // A notified listener cannot receive a second wake. Refill the
+            // queue before unlinking it. Discard this wake even if the actor
+            // callback panics: the next free slot has its own notification.
+            let mut spent = listener
+                .take_if(|waiting| message.is_some() && waiting.is_notified())
+                .map(|waiting| {
+                    std::mem::DropGuard::new(waiting, |waiting| {
+                        waiting.discard();
+                    })
+                });
+
+            // A spurious poll still needs to install its new waker before
+            // admission. Replacing a waker can free and refill the slot.
             if let Some(waiting) = listener.as_mut()
                 && message.is_some()
                 && Pin::new(waiting).poll(context).is_ready()
@@ -166,7 +176,10 @@ impl<T> Sender<T> {
                         drop(listener.take());
                         return Poll::Ready(Err(SendError(value)));
                     }
-                    Err(TrySendError::Full(value)) => message = Some(value),
+                    Err(TrySendError::Full(value)) => {
+                        drop(spent.take());
+                        message = Some(value);
+                    }
                 }
                 if let Some(waiting) = listener.as_mut() {
                     if Pin::new(waiting).poll(context).is_pending() {

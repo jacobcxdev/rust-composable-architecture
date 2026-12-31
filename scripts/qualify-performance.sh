@@ -533,7 +533,7 @@ record_allocation() {
 }
 
 aggregate_normal() {
-  jq -s '
+  jq -s --argjson cost_pairs "${cost_pairs}" '
     def median:
       sort as $values
       | ($values | length) as $count
@@ -542,17 +542,17 @@ aggregate_normal() {
         else
           (($values[$count / 2 - 1] + $values[$count / 2]) / 2)
         end;
-    . as $runs
+    . as $runs | .[:$cost_pairs] as $costs
     | $runs[0]
     | .throughput_per_second = ([$runs[].throughput_per_second] | median)
     | .latency_ns.p50 = ([$runs[].latency_ns.p50] | median)
     | .latency_ns.p95 = ([$runs[].latency_ns.p95] | median)
     | .latency_ns.p99 = ([$runs[].latency_ns.p99] | median)
-    | .task_wakes = ([$runs[].task_wakes] | median)
-    | .cpu_cycles = ([$runs[].cpu_cycles] | median)
-    | .instructions_retired = ([$runs[].instructions_retired] | median)
-    | .peak_resident_bytes = ([$runs[].peak_resident_bytes] | median)
-    | .peak_memory_footprint_bytes = ([$runs[].peak_memory_footprint_bytes] | median)
+    | .task_wakes = ([$costs[].task_wakes] | median)
+    | .cpu_cycles = ([$costs[].cpu_cycles] | median)
+    | .instructions_retired = ([$costs[].instructions_retired] | median)
+    | .peak_resident_bytes = ([$costs[].peak_resident_bytes] | median)
+    | .peak_memory_footprint_bytes = ([$costs[].peak_memory_footprint_bytes] | median)
   ' "$1" > "$2"
 }
 
@@ -608,6 +608,7 @@ scenario_index=0
 for scenario in "${scenarios[@]}"; do
   normal_repetitions=$(jq -r --arg scenario "${scenario}" --argjson ordinary "${ordinary_pairs}" \
     '.[$scenario] // $ordinary' <<< "${pair_overrides}")
+  cost_pairs=${normal_repetitions}
   samples=10000
   allocation_samples=1000
   case "${scenario}" in
@@ -645,6 +646,15 @@ for scenario in "${scenarios[@]}"; do
         "reference-normal-${scenario_index}-${repetition}" "${reference_normal_runs}" \
         "${repetition}" "${order}"
     fi
+    # Only the original 42-pair checkpoint can extend this loop. Never reset
+    # the repetition number, launch order, or either role's measurement file.
+    if ((repetition == ordinary_pairs && normal_repetitions == ordinary_pairs)); then
+      normal_repetitions=$(jq -L scripts -ern --arg mode "${reference_mode}" --arg scenario "${scenario}" \
+        --slurpfile candidate "${normal_runs}" --slurpfile reference "${reference_normal_runs}" '
+          include "native_performance_rows";
+          {scenario: $scenario, pairs: {normal: native_pairs($candidate; $reference)}}
+          | native_mac_required_pairs($mode)')
+    fi
   done
 
   for ((repetition = 1; repetition <= allocation_repetitions; repetition++)); do
@@ -676,35 +686,14 @@ for scenario in "${scenarios[@]}"; do
   aggregate_normal "${reference_normal_runs}" "${reference_normal_row}"
   aggregate_allocation "${reference_allocation_runs}" "${reference_allocation_row}"
   pairs=${temporary}/pairs-${scenario_index}.json
-  jq -n \
+  jq -L scripts -n \
     --slurpfile candidate_normal "${normal_runs}" \
     --slurpfile reference_normal "${reference_normal_runs}" \
     --slurpfile candidate_allocation "${allocation_runs}" \
     --slurpfile reference_allocation "${reference_allocation_runs}" '
-      if ($candidate_normal | length) != ($reference_normal | length)
-        or ($candidate_allocation | length) != ($reference_allocation | length)
-      then error("candidate and reference repetition counts differ")
-      else {
-        normal: [
-          range(0; $candidate_normal | length) as $index
-          | {
-              repetition: $candidate_normal[$index].repetition,
-              order: $candidate_normal[$index].order,
-              reference: $reference_normal[$index],
-              candidate: $candidate_normal[$index]
-            }
-        ],
-        allocation: [
-          range(0; $candidate_allocation | length) as $index
-          | {
-              repetition: $candidate_allocation[$index].repetition,
-              order: $candidate_allocation[$index].order,
-              reference: $reference_allocation[$index],
-              candidate: $candidate_allocation[$index]
-            }
-        ]
-      }
-      end
+      include "native_performance_rows";
+      {normal: native_pairs($candidate_normal; $reference_normal),
+       allocation: native_pairs($candidate_allocation; $reference_allocation)}
     ' > "${pairs}"
   append_row "${normal_row}" "${allocation_row}" "${pairs}" "${revision}" "${rows}"
   append_row "${reference_normal_row}" "${reference_allocation_row}" "${pairs}" \
@@ -716,8 +705,8 @@ done
 expected_scenarios=$(jq -R -s -c 'split("\n") | map(select(length > 0))' \
   benches/performance/scenarios.txt)
 validate_rows() {
-  jq -s -e --argjson expected_scenarios "${expected_scenarios}" \
-    --argjson pair_overrides "${pair_overrides}" --argjson ordinary_pairs "${ordinary_pairs}" '
+  jq -L scripts -s -e --argjson expected_scenarios "${expected_scenarios}" --arg mode "${reference_mode}" '
+  include "native_performance_rows";
   def expected_samples:
     .samples == 10000;
   def expected_allocation_samples:
@@ -764,14 +753,8 @@ validate_rows() {
     and .reference.latency_ns.p50 > 0
     and .candidate.latency_ns.p99 > 0
     and .reference.latency_ns.p99 > 0
-    and .candidate.cpu_cycles > 0
-    and .reference.cpu_cycles > 0
-    and .candidate.task_wakes > 0
-    and .reference.task_wakes > 0
-    and .candidate.peak_resident_bytes > 0
-    and .reference.peak_resident_bytes > 0
-    and .candidate.peak_memory_footprint_bytes > 0
-    and .reference.peak_memory_footprint_bytes > 0;
+    and (.candidate | native_mac_valid_counters)
+    and (.reference | native_mac_valid_counters);
   def valid_allocation:
     same_workload
     and (.candidate | valid_shutdown_lifetime) and (.reference | valid_shutdown_lifetime)
@@ -795,17 +778,13 @@ validate_rows() {
     and .latency_ns.p50 > 0
     and .latency_ns.p95 > 0
     and .latency_ns.p99 > 0
-    and .cpu_cycles > 0
+    and native_mac_valid_counters
     and .allocations > 0
     and .allocation_samples > 0
     and .allocation_operations > 0
     and .allocated_bytes > 0
-    and .task_wakes > 0
     and .peak_bytes > 0
-    and .instructions_retired > 0
-    and .peak_resident_bytes > 0
-    and .peak_memory_footprint_bytes > 0
-    and .normal_repetitions == ($pair_overrides[.scenario] // $ordinary_pairs)
+    and .normal_repetitions == native_mac_required_pairs($mode)
     and .allocation_repetitions == 6
     and (.pairs.normal | length) == .normal_repetitions
     and (.pairs.allocation | length) == 6
@@ -960,7 +939,7 @@ if [[ ! -d "${cpu_trace}" || ! -d "${contention_trace}" || ! -s "${heap_profile}
   exit 1
 fi
 
-normal_command='balanced paired qualification <scenario> <samples> (fixed workload pair count, both run orders)'
+normal_command='balanced paired qualification <scenario> <samples> (predeclared workload rules, both run orders)'
 allocation_command='balanced paired qualification-dhat <scenario> <samples> (6 repetitions, order-stratified paired ratio)'
 printf -v native_options_text ' %q' "${native_compilers[@]}"
 printf -v clean_build_text ' %q' "${clean_build_args[@]}"
@@ -972,7 +951,7 @@ jq -s '.' "${reference_rows}" > "${reference_rows_array}"
 result=${temporary}/result.json
 reference_result=${temporary}/reference-result.json
 stage=result_assembly
-jq -n \
+jq -L scripts -n \
   --slurpfile rows "${rows_array}" \
   --arg revision "${revision}" \
   --arg reference_revision "${reference_revision}" \
@@ -1031,6 +1010,7 @@ jq -n \
   --argjson binary_size "${binary_size}" \
   --argjson qualification_binary_size "${qualification_binary_size}" \
   --argjson idle_rss_bytes "${idle_rss_bytes}" '
+    include "native_performance_rows";
     {
       schema_version: 4,
       suite: "rca-performance-qualification",
@@ -1082,7 +1062,7 @@ jq -n \
         },
         method: {
           aggregation: "geometric mean of order-stratified paired medians",
-          timing_decision: "ordered-median-bounds-v2",
+          timing_decision: native_mac_timing_method($reference_mode),
           timing_rules_sha256: $timing_rules_sha256,
           normal_repetitions: $ordinary_pairs,
           normal_repetition_overrides: $pair_overrides,

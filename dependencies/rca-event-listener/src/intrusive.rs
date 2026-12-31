@@ -15,7 +15,7 @@
 #[cfg(test)]
 use crate::notify::GenericNotify;
 use crate::notify::{Internal, Notification};
-use crate::sync::atomic::Ordering;
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::cell::{Cell, UnsafeCell};
 use crate::{RegisterResult, State, Task, TaskRef};
 
@@ -258,6 +258,7 @@ impl<T> crate::Inner<T> {
             listener.as_mut().set(Some(Listener {
                 link: UnsafeCell::new(Link {
                     state: Cell::new(State::Created),
+                    notified: AtomicBool::new(false),
                     prev: Cell::new(inner.tail),
                     next: Cell::new(None),
                 }),
@@ -489,6 +490,7 @@ impl<T> Inner<T> {
         self.next = entry.next.get();
         let previous = entry.state.replace(State::Notified { additional, tag });
         self.notified += 1;
+        entry.notified.store(true, Ordering::Release);
         if let State::Task(task) = previous {
             tasks.push(task);
         }
@@ -506,15 +508,29 @@ pub(crate) struct Listener<T> {
     ///
     /// # Safety
     ///
-    /// Access requires the list lock, regardless of the selected backend.
+    /// The atomic notification flag can be read through a shared borrow.
+    /// All other fields require the list lock on every backend.
     link: UnsafeCell<Link<T>>,
 
     /// Linked nodes stay at one address until removal drops them in place.
     _pin: PhantomPinned,
 }
 
-/// Stores node state and neighbour addresses protected by the list lock.
+impl<T> Listener<T> {
+    /// Checks the flag without taking the list lock.
+    pub(crate) fn is_notified(&self) -> bool {
+        let link = self.link.get();
+        // SAFETY: The owner borrows the live node for the entire load. The list
+        // only accesses the same flag atomically and never moves a linked node.
+        unsafe { link.deref() }.notified.load(Ordering::Acquire)
+    }
+}
+
+/// Stores the notification flag and the fields protected by the list lock.
 struct Link<T> {
+    /// Set once, before releasing the list lock or waking this node's task.
+    notified: AtomicBool,
+
     /// The current state of the listener.
     state: Cell<State<T>>,
 
