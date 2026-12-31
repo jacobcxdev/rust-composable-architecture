@@ -239,7 +239,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual((root / "targets/compile-direct-01-subject/artifact").read_text(), "failed build output")
             self.assertEqual((root / "paired/subject/compile/direct/block-01.txt").read_text(), "compiler failed")
 
-    def qualify_runtime_retention(self, root, failed_mode=None):
+    def qualify_runtime_retention(self, root, failed_mode=None, *, mac_finish=None):
         """Use real publication and cleanup with tiny independently named products."""
         def prepare(protocol, _budget, mode, staging, targets, *_args):
             staging.mkdir()
@@ -250,7 +250,9 @@ class RunnerTests(unittest.TestCase):
                 path.write_bytes((mode + ":" + role).encode())
                 path.chmod(0o755)
             for name in runner.receipt_files(protocol):
-                if name != "metadata.json":
+                if name != "metadata.json" and not (
+                    mac_finish and name in {"comparison.json", "absolute.json", "complete.json"}
+                ):
                     runner.write_json(staging / name, {})
             return {"mode": mode, "staging": staging, "targets": targets,
                     "executables": executables, "metadata": {
@@ -265,7 +267,7 @@ class RunnerTests(unittest.TestCase):
                     else str(root / "reference"))
 
         with (
-            patch.object(runner.sys, "platform", "win32"),
+            patch.object(runner.sys, "platform", "darwin" if mac_finish else "win32"),
             patch.object(runner, "tool_environment", return_value=(
                 {}, {"cargo": sys.executable, "rustc": sys.executable})),
             patch.object(runner, "read", side_effect=read),
@@ -275,18 +277,66 @@ class RunnerTests(unittest.TestCase):
             patch.object(runner, "check_windows_compiler_telemetry", return_value={"path": sys.executable}),
             patch.object(runner, "windows_host", return_value={}),
             patch.object(runner, "WindowsMonitor"),
+            patch.object(runner, "canonical_host", return_value={}),
+            patch.object(runner, "check_capture_tool", return_value=None),
+            patch.object(runner, "HostMonitor", return_value=Mock(memory_limit_bytes=2 * 1024**3)),
             patch.object(runner, "prepare_pair_capture", side_effect=prepare),
             patch.object(evaluator, "validate_protocol_sources"),
             patch.object(runner, "execute_interleaved_pairs", side_effect=execute),
-            patch.object(runner, "finish_pair_capture", side_effect=lambda capture, *_args, **_kwargs:
-                         capture["mode"] != failed_mode),
+            patch.object(runner, "finish_pair_capture", side_effect=mac_finish or (
+                lambda capture, *_args, **_kwargs: capture["mode"] != failed_mode)),
             patch.object(runner, "validate_interleaved_capture", side_effect=lambda staging, _protocol:
                          evaluator._sha256(staging / "capture.json")),
             patch.object(runner, "check_host_unchanged"),
             patch.object(runner, "validate_aa_evidence"),
         ):
             return runner.qualify(root / "output", root / "staging", root / "reference",
-                                  "candidate-reference", platform_name="windows")
+                                  "candidate-reference", platform_name="macos" if mac_finish else "windows")
+
+    def test_mac_candidate_uses_its_own_independent_release_build(self):
+        finish = runner.finish_pair_capture
+        release = {"passed": True, "candidate_revision": REFERENCE}
+        candidate = {"passed": True, "candidate_revision": "1" * 40}
+
+        def finish_mac(capture, protocol, _controller, env, monitor):
+            mode = capture["mode"]
+            subject = REFERENCE if mode == "reference-reference-aa" else "1" * 40
+            roles = ({"subject": "reference-b", "control": "reference-a"} if subject == REFERENCE
+                     else {"subject": "candidate", "control": "reference"})
+            capture.update(roots={"subject": Path("/source")}, roles=roles,
+                           subject={"revision": subject, "hashes": {
+                               "Cargo.lock": "lock", "benches/compile/Cargo.lock": "fixture"}})
+            controller = {"hashes": {"scripts/capture-composition-performance.sh": "script"}}
+            return finish(capture, protocol, controller, env, monitor)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(runner, "capture_diagnostics"),
+            patch.object(runner, "verify_pair_products"),
+            patch.object(evaluator, "_load_protocol_metadata"),
+            patch.object(evaluator, "evaluate_protocol_paired", return_value=({}, {}, {"passed": True})),
+            patch.object(evaluator, "_parse_key_values", return_value={"fixture_lock_sha256": "fixture"}),
+            patch.object(evaluator, "evaluate_absolute", side_effect=[release.copy(), candidate]) as evaluate,
+        ):
+            self.assertEqual(self.qualify_runtime_retention(Path(tmp), mac_finish=finish_mac), 0)
+            control_call, candidate_call = evaluate.call_args_list
+            self.assertEqual(control_call.args[2], REFERENCE)
+            self.assertIsNone(control_call.kwargs.get("reference_report"))
+            self.assertEqual(candidate_call.args[2], "1" * 40)
+            self.assertEqual(candidate_call.kwargs["reference_report"], release)
+
+    def test_failed_mac_control_cannot_set_candidate_limits(self):
+        def fail_control(capture, *_args):
+            self.assertEqual(capture["mode"], "reference-reference-aa")
+            capture["mac_reference"] = {"passed": True}
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "independent reference"):
+                self.qualify_runtime_retention(root, mac_finish=fail_control)
+            self.assertFalse((root / "output").exists())
+            self.assertTrue((root / "staging/reference-reference-aa/builds/failed-runtime-products").is_dir())
 
     def test_failed_mode_retains_both_runtime_products_after_target_cleanup(self):
         for failed_mode in ("candidate-reference", "reference-reference-aa"):

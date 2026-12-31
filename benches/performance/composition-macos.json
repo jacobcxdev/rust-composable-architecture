@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "method_version": "composition-paired-v10",
+  "method_version": "composition-paired-v11",
   "status": "frozen-before-measurement",
   "runner": "macos-release",
   "minimum_macos_major": 27,
@@ -154,7 +154,7 @@
     "reference-reference-aa"
   ],
   "absolute_compatibility": {
-    "method": "Apply the fixed limits to the first twenty subject observations per timing row.",
+    "method": "For a release comparison, use only the independent reference-b build in this capture. Use the median of the first twenty observations for each timing, after validating all blocks. Multiply times by 1.10 and divide throughput by 1.10. Round each stripped size times 1.10 up to a whole byte. Keep all thirteen allocation limits fixed. Both paired comparisons and both sets of thirty-three checks must pass.",
     "runtime_observations_per_scenario": 20,
     "clean_compile_observations_per_fixture": 20,
     "diagnostic_full_transcripts": 10,

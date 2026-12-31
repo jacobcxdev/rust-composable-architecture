@@ -264,7 +264,7 @@ If the source identity does not match, measure the merged tree. If a measurement
 ### Supply the private runner profile
 
 The public rules specify the work, comparisons, allocation limits, and required measurements.
-A **runner profile** identifies the approved machine. The macOS profile also holds its measured timing, build, and size limits.
+A **runner profile** identifies the approved machine. For a release comparison, the previous release supplies the timing and size limits, not the profile.
 The macOS runtime, both composition suites, and the Windows support collector check the relevant profile.
 The Windows runtime collector instead records the machine. A final comparison matches its record to the other two Windows records.
 
@@ -289,9 +289,11 @@ If the two reference builds disagree, the run cannot tell you whether the candid
 Clean builds start from empty targets. An empty target does not clear the operating system's file cache.
 Measure the size of the stripped executable, not the unstripped build.
 
-The [complete Windows rules](../../benches/performance/composition-windows-complete.json) derive time and size limits from the reference measured in that run.
+On macOS and in a [complete Windows run](../../benches/performance/composition-windows-complete.json), use the previous published release.
+The controller sets limits from the second independent reference build (`reference-b`) in that same run. It never uses candidate results to set limits.
 Time cannot exceed the reference median times 1.10. Throughput cannot fall below the reference median divided by 1.10.
 For stripped executable size, the limit is the reference size times 1.10, rounded up to a whole byte.
+The thirteen allocation limits stay fixed for both builds.
 
 For either composition suite, use a fresh shell without compiler wrappers, profile overrides, or Cargo target settings.
 The [controller](../../scripts/composition_runner.py) rejects inherited settings such as `RUSTC`, `RUSTDOC`, and `RUSTFLAGS`.
@@ -357,7 +359,8 @@ The first command checks the required tool versions, including the checkout's [c
 The second guards preparation and measurement and runs both comparisons in one capture.
 Require `passed: true` in the combined `complete.json` and matching guard receipts.
 
-Each comparison starts with the same 20 paired blocks for every workload. The fixed absolute timing limits use only those first 20 subject observations.
+Each comparison starts with the same 20 paired blocks for every workload.
+After validating every block, the controller compares the median of the first 20 candidate observations with the limit from the first 20 `reference-b` observations.
 Cold builds, descendant cancellation, and concurrent senders stop there. Direct reduction, both scope cases, both combine arities, effect mapping, and keyed routing continue to 192 fresh process pairs each.
 The controller fixes the extra launch orders before measurement, using the same seed with labels 11 to 96 for each order. Neither the workload nor the arguments change.
 

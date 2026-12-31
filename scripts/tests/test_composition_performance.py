@@ -342,7 +342,7 @@ class PairedComparisonTests(unittest.TestCase):
             protocol, "candidate-reference"
         )
 
-        self.assertEqual(plan["method_version"], "composition-paired-v10")
+        self.assertEqual(plan["method_version"], "composition-paired-v11")
         self.assertEqual(plan["protocol_sha256"], composition_performance.RUST100_PROTOCOL_SHA256)
         self.assertEqual(len(plan["runtime"]), 192 * 7 + 20 * 2)
         self.assertEqual(len(plan["compile"]), 20 * 4)
@@ -670,7 +670,7 @@ class InterleavedProtocolTests(unittest.TestCase):
         self.assertEqual(len(reports[2]["rows"]), 14)
         self.assertTrue(reports[2]["passed"])
         self.assertEqual(reports[2]["metadata"]["capture_sha256"], "a" * 64)
-        self.assertEqual(reports[2]["method_version"], "composition-paired-v10")
+        self.assertEqual(reports[2]["method_version"], "composition-paired-v11")
 
 
 class CurrentMacProtocolTests(unittest.TestCase):
@@ -1543,21 +1543,14 @@ class AbsoluteBudgetTests(unittest.TestCase):
         root = pathlib.Path(temporary.name)
         cls.protocol = composition_performance.load_protocol(MAC_POLICY)
         rows = composition_performance.validate_budget_document(BUDGET)["rows"]
-        # Use fixture limits for the synthetic inputs, without an enrolled runner.
-        limits = {}
-        for row in rows:
-            if row["absolute_budget"] is not None:
-                continue
-            limits.setdefault(row["scenario"], {})[row["measured_statistic"]] = {
-                "median_of_process_medians": 200, "median_throughput_across_processes": 10,
-                "median_elapsed": 9, "stripped_file_size": 4096,
-            }[row["measured_statistic"]]
+        # A released reference needs the host identity, not private performance limits.
         host = {"architecture": "arm64", "machine_model": "Parser Fixture", "cpu_model": "Fixture CPU",
                 "logical_cpus": "4", "memory_bytes": "8589934592"}
-        profile = {"host": host, "absolute_budgets": limits, "composition_runner": "fixture-recorder"}
+        profile = {"host": host, "composition_runner": "fixture-recorder"}
         cls.enterClassContext(patch("runner_profile.load", side_effect={"macos": profile}.__getitem__))
-        cls.binary_limits = {name.split("/", 1)[1]: stats["stripped_file_size"]
-                             for name, stats in limits.items() if name.startswith("binary/")}
+        cls.release_sizes = {row["scenario"].split("/", 1)[1]: 4096 + index
+                             for index, row in enumerate(rows) if row["scenario"].startswith("binary/")}
+        cls.binary_limits = {name: (size * 11 + 9) // 10 for name, size in cls.release_sizes.items()}
         cls.allocations = composition_performance.validate_allocation_manifest(
             composition_performance.DEFAULT_ALLOCATION_MANIFEST
         )
@@ -1568,6 +1561,7 @@ class AbsoluteBudgetTests(unittest.TestCase):
         metadata = {
             "mode": "reference-reference-aa", "subject_role": "reference-b", "control_role": "reference-a",
             "reference_kind": "release-comparison", "subject_revision": REFERENCE, "control_revision": REFERENCE, "os_version": "27.0",
+            "control_lock_sha256": "4" * 64,
             "os_build": "test-build", "capture_sha256": "a" * 64, "memory_watchdog_sha256": WATCHDOG_SHA256,
             "memory_limit_bytes": 8 * 1024**3, "zero_host_sha256": cls.zero_hash,
             "workload_provenance": {"subject": provenance, "control": provenance},
@@ -1605,17 +1599,80 @@ class AbsoluteBudgetTests(unittest.TestCase):
         self.capture = self.raw.parent / "absolute-capture.txt"
         self.capture.write_text("completed absolute capture\n")
         write_memory_receipt(self.capture)
+        self.write_environment(measured_revision=REFERENCE)
+        write_product_inputs(self.raw, self.allocations, self.release_sizes)
+        self.reference = composition_performance.evaluate_absolute(
+            BUDGET, self.raw, REFERENCE, timing_report=self.timing
+        )
         self.write_environment()
         write_product_inputs(self.raw, self.allocations, self.binary_limits)
 
     def write_environment(self, **changes):
-        values = {**self.environment, **changes}
+        values = {**self.environment, "measured_revision": "1" * 40, **changes}
         (self.raw / "environment.txt").write_text("".join(f"{key}={value}\n" for key, value in values.items()))
 
     def evaluate(self, **changes):
+        reference = changes.pop("reference", self.reference)
+        metadata = {**self.timing["metadata"], "mode": "candidate-reference",
+                    "subject_role": "candidate", "control_role": "reference", "subject_revision": "1" * 40}
+        candidate = {**self.timing, "metadata": metadata, "mode": metadata["mode"],
+                     "revision": metadata["subject_revision"], "role": "candidate", **changes}
         return composition_performance.evaluate_absolute(
-            BUDGET, self.raw, REFERENCE, timing_report={**self.timing, **changes}
+            BUDGET, self.raw, "1" * 40, timing_report=candidate, reference_report=reference,
         )
+
+    def test_reference_sets_only_time_and_size_limits_in_the_same_capture(self):
+        report = self.evaluate()
+        self.assertEqual(report["reference_revision"], REFERENCE)
+        self.assertEqual(report["capture_sha256"], self.timing["metadata"]["capture_sha256"])
+        rules = composition_performance.validate_budget_document(BUDGET)["rows"]
+        for rule, old, current in zip(rules, self.reference["rows"], report["rows"], strict=True):
+            measured = old["measured_value"]
+            if rule["scenario"].startswith("allocation/"):
+                expected = rule["absolute_budget"]
+            elif rule["scenario"].startswith("binary/"):
+                expected = self.binary_limits[rule["scenario"].split("/", 1)[1]]
+            elif rule["measured_statistic"] == "median_throughput_across_processes":
+                expected = measured / 1.10
+            else:
+                expected = measured * 1.10
+            self.assertEqual(old["absolute_budget"], expected)
+            self.assertEqual(current["absolute_budget"], expected)
+
+    def test_rejects_missing_failed_wrong_or_incomplete_reference(self):
+        reference = self.reference
+        rows = reference["rows"]
+        for other in (None, self.evaluate(), {**reference, "passed": False},
+                      {**reference, "capture_sha256": "f" * 64},
+                      {**reference, "capture": {**reference["capture"], "root_lock_sha256": "e" * 64}},
+                      {**reference, "capture": {**reference["capture"], "os_build": "another-build"}},
+                      {**reference, "timing_method": "another-method"},
+                      {**reference, "toolchain": "another-toolchain"},
+                      {**reference, "runner": "another-runner"},
+                      {**reference, "reference_kind": "first-release-enrolment"},
+                      {**reference, "candidate_revision": "1" * 40},
+                      {**reference, "rows": rows[:-1]},
+                      {**reference, "rows": [rows[1], *rows[1:]]},
+                      {**reference, "rows": [{**rows[0], "absolute_budget": 99999}, *rows[1:]]}):
+            difference = [key for key in other or {} if other[key] != reference[key]]
+            with self.subTest(difference=difference), self.assertRaisesRegex(ValueError, "reference"):
+                self.evaluate(reference=other)
+
+    def test_all_fourteen_time_limits_accept_the_boundary_but_not_the_next_worse_value(self):
+        times = {(row["scenario"], row["measured_statistic"]): row["absolute_budget"]
+                 for row in self.reference["rows"] if row["scenario"].startswith(("runtime/", "compile/"))}
+        self.assertEqual(len(times), 14)
+        for outside in (False, True):
+            timings = []
+            for row in self.timing["rows"]:
+                key = row["scenario"], row["measured_statistic"]
+                worse = 0 if key[1] == "median_throughput_across_processes" else math.inf
+                value = math.nextafter(times[key], worse) if outside else times[key]
+                timings.append({**row, "process_values": [
+                    {**sample, "value": value} for sample in row["process_values"]]})
+            failed = self.evaluate(rows=timings)["failed_budgets"]
+            self.assertEqual({(row["scenario"], row["measured_statistic"]) for row in failed},
+                             set(times) if outside else set())
 
     def test_all_limits_accept_exact_binary_boundaries_and_use_subject_timings(self):
         absolute = self.evaluate()
@@ -1675,7 +1732,7 @@ class AbsoluteBudgetTests(unittest.TestCase):
     def test_rejects_missing_wrong_or_detached_timing_report(self):
         with self.assertRaises(ValueError):
             composition_performance.evaluate_absolute(BUDGET, self.raw, REFERENCE)
-        for change in ({"protocol_sha256": "0" * 64}, {"revision": "1" * 40},
+        for change in ({"protocol_sha256": "0" * 64}, {"revision": REFERENCE},
                        {"role": self.timing["metadata"]["control_role"]},
                        {"rows": self.timing["rows"][:-1]},
                        {"rows": [*self.timing["rows"], self.timing["rows"][0]]}):

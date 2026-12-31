@@ -25,7 +25,7 @@ RUST100_TOOL_VERSIONS = {
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "rustdoc": "rustdoc 1.100.1 (20ddd0171 2026-11-25)",
 }
-RUST100_METHOD = "composition-paired-v10"
+RUST100_METHOD = "composition-paired-v11"
 MAC_PRECISION_WORKLOADS = frozenset({
     "runtime/direct/1", "runtime/nonmatching_scope/16", "runtime/matching_scope/16",
     "runtime/combine_arity/4", "runtime/combine_arity/12", "runtime/effect_map_depth/16",
@@ -37,7 +37,7 @@ TWO_LOOK_METHOD = "two-look-seven-twelve-v2"
 DEPTH_WORKLOAD = "runtime/effect_map_depth/16"
 DEPTH_ORDER_OBSERVATIONS = 32
 DEPTH_UPPER_RANK = 23
-RUST100_PROTOCOL_SHA256 = "a7ae339de43ea2c92692987f62f20da70c70805a3a142cb0b3d51605f0703e0d"
+RUST100_PROTOCOL_SHA256 = "7a215f951a6ed18d238bf3c4ea796b25b904a1cc715c9397ad6d4877548405ae"
 WINDOWS_V6_PROTOCOL_SHA256 = "b10fde7cdb13ab65b929524e9a030fcff83be434d0aa5edc7f9031d97cb2d0c3"
 REGRESSION_LIMIT = 1.10
 FIRST_RELEASE_MEMORY_ADMISSION_SECONDS = 300
@@ -1804,6 +1804,52 @@ def evaluate_mac_resources(budget_path, raw_directory, subject, staged, protocol
             "passed": not failed, "failed_budgets": failed}
 
 
+def release_limit(rule, value, regression_limit):
+    """Use the same inclusive limits on both hosts. Never scale allocation budgets."""
+    if rule["scenario"].startswith("allocation/"):
+        return rule["absolute_budget"]
+    if rule["scenario"].startswith("binary/"):
+        # Round up once, in whole bytes, even at an exact boundary.
+        return (value * 11 + 9) // 10
+    if _direction(rule) == "minimum":
+        return value / regression_limit
+    return value * regression_limit
+
+
+def _mac_reference_limits(reference, metadata, rules):
+    """Use only the independent release build measured alongside this candidate."""
+    if (not isinstance(reference, dict)
+            or reference.get("mode") != "reference-reference-aa"
+            or reference.get("candidate_revision") != metadata["control_revision"]
+            or reference.get("reference_revision") != metadata["control_revision"]
+            or reference.get("reference_kind") != metadata["reference_kind"]
+            or reference.get("runner") != RUNNER
+            or reference.get("timing_method") != RUST100_METHOD + "-subject-arm"
+            or reference.get("toolchain") != expected_toolchain({"method_version": RUST100_METHOD})
+            or not isinstance(reference.get("capture"), dict)
+            or reference["capture"].get("root_lock_sha256") != metadata.get("control_lock_sha256")
+            or any(reference["capture"].get(key) != metadata[key] for key in ("os_version", "os_build"))
+            or reference.get("capture_sha256") != metadata["capture_sha256"]
+            or reference.get("passed") is not True
+            or reference.get("failed_budgets") != []
+            or not isinstance(reference.get("rows"), list)
+            or len(reference["rows"]) != len(rules)):
+        raise ValueError("missing or mismatched macOS reference report")
+    for rule, row in zip(rules, reference["rows"], strict=True):
+        if (not isinstance(row, dict) or row.get("passed") is not True
+                or any(row.get(key) != rule[key] for key in ("scenario", "measured_statistic", "units"))):
+            raise ValueError("macOS reference row differs from the budget table")
+        value = row.get("measured_value")
+        if (type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                or (not rule["scenario"].startswith("allocation/") and value == 0)
+                or (rule["scenario"].startswith("binary/") and type(value) is not int)):
+            raise ValueError("invalid macOS reference measurement")
+        limit = release_limit(rule, value, REGRESSION_LIMIT)
+        if row.get("absolute_budget") != limit or not _passes(value, limit, _direction(rule)):
+            raise ValueError("macOS reference limit differs from the measured release")
+        rule["absolute_budget"] = limit
+
+
 def evaluate_absolute(
     budget_path: pathlib.Path,
     raw_directory: pathlib.Path,
@@ -1812,14 +1858,12 @@ def evaluate_absolute(
     root_lock_sha256: str | None = None,
     allocation_manifest: pathlib.Path = DEFAULT_ALLOCATION_MANIFEST,
     timing_report: dict[str, Any] | None = None,
+    *,
+    reference_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if timing_report is None or not is_current_mac_protocol(timing_report):
         raise ValueError("absolute budgets require a paired macOS timing report or a first-release candidate report")
     document = validate_budget_document(budget_path)
-    limits = runner_profile.load("macos")["absolute_budgets"]
-    for row in document["rows"]:
-        if row["absolute_budget"] is None:
-            row["absolute_budget"] = limits[row["scenario"]][row["measured_statistic"]]
     revision = expected_revision
     if timing_report.get("revision") != revision:
         raise ValueError("absolute timing report revision mismatch")
@@ -1829,6 +1873,17 @@ def evaluate_absolute(
     _validate_protocol_pair_metadata(paired_host, timing_report["method_version"], allow_absolute=True)
     if paired_host["subject_revision"] != revision or timing_report.get("role") != paired_host["subject_role"]:
         raise ValueError("absolute timing report must use the matching subject arm")
+    mode = paired_host["mode"]
+    if mode == "candidate-reference":
+        _mac_reference_limits(reference_report, paired_host, document["rows"])
+    elif reference_report is not None:
+        raise ValueError("only a candidate can consume a macOS reference report")
+    elif mode == "first-release-absolute":
+        # Preserve the historical no-reference replay path.
+        limits = runner_profile.load("macos")["absolute_budgets"]
+        for row in document["rows"]:
+            if row["absolute_budget"] is None:
+                row["absolute_budget"] = limits[row["scenario"]][row["measured_statistic"]]
     validate_memory_watchdog_receipt(
         raw_directory.parent / "absolute-capture.txt", paired_host["memory_watchdog_sha256"],
         paired_host["memory_limit_bytes"],
@@ -1876,12 +1931,14 @@ def evaluate_absolute(
             if statistic != "stripped_file_size":
                 raise ValueError(f"unsupported binary budget row: {scenario}")
             try:
-                value = float(binary_rows[name]["bytes"])
+                value = binary_rows[name]["bytes"]
             except KeyError as error:
                 raise ValueError(f"missing binary budget row: {scenario}") from error
         else:
             raise ValueError(f"unsupported budget category: {category}")
 
+        if mode == "reference-reference-aa":
+            budget_row["absolute_budget"] = release_limit(budget_row, value, REGRESSION_LIMIT)
         direction = _direction(budget_row)
         result = {
             "scenario": scenario,
@@ -1892,7 +1949,7 @@ def evaluate_absolute(
             "direction": direction,
             "measured_value": value,
             "absolute_budget": budget_row["absolute_budget"],
-            "passed": _passes(value, float(budget_row["absolute_budget"]), direction),
+            "passed": _passes(value, budget_row["absolute_budget"], direction),
         }
         if category == "allocation" and name in {
             "direct_warmed_synchronous", "required_scope_warmed_synchronous",
@@ -1921,6 +1978,8 @@ def evaluate_absolute(
         "schema_version": 1,
         "suite": "rca-composition-absolute-budgets",
         "timing_method": timing_report["method_version"] + "-subject-arm",
+        "mode": mode,
+        "capture_sha256": paired_host["capture_sha256"],
         "candidate_revision": revision,
         "reference_revision": paired_host.get("control_revision"),
         "reference_kind": paired_host["reference_kind"],

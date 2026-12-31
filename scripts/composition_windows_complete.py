@@ -137,15 +137,7 @@ def _reference_rows(policy, budget_rows, values):
     for row in budget_rows:
         value = values[row["scenario"], row["measured_statistic"]]
         direction = evidence._direction(row)
-        if row["scenario"].startswith("allocation/"):
-            limit = row["absolute_budget"]
-        elif row["scenario"].startswith("binary/"):
-            # Integer arithmetic avoids rounding an exact byte boundary up twice.
-            limit = (value * 11 + 9) // 10
-        elif direction == "minimum":
-            limit = value / policy["regression_limit"]
-        else:
-            limit = value * policy["regression_limit"]
+        limit = evidence.release_limit(row, value, policy["regression_limit"])
         rows.append({"scenario": row["scenario"], "measured_statistic": row["measured_statistic"],
                      "units": row["units"], "direction": direction, "reference_value": value,
                      "absolute_budget": limit})
