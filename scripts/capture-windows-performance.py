@@ -52,7 +52,6 @@ SHUTDOWN_LIVE_LIMITS = {
     "shutdown/abortive/burst/8": 8,
     "shutdown/abortive/burst/64": 64,
 }
-RANK_PROTOCOL = "windows-native-rank-experiment-v2"
 SHORT_BUDGET_PROTOCOL = "windows-native-rank-short-budget-v3"
 TIMING_DECISION = "ordered-median-bounds-v2"
 CONTROL_FAILURE = "same-source measurement failed: repeatability control exceeded"
@@ -552,7 +551,8 @@ def check_completed_row(jq, rules, path, *, same_source):
         raise ValueError(f"completed row did not pass: {result.stdout.strip()}")
 
 
-def check_prefix(jq, rules, scenario, mode, pairs, normal_repetitions, index, output, *, same_source, short_budget=False):
+def check_prefix(jq, rules, scenario, mode, pairs, normal_repetitions, index, output, *,
+                 same_source, short_budget=False, rank=None):
     """Stop on a terminal non-pass; otherwise say whether more pairs can affect the decision."""
     planned = {"normal": normal_repetitions, "allocation": 6}
     observed = {mode: len(data) for mode, data in pairs.items()}
@@ -562,6 +562,8 @@ def check_prefix(jq, rules, scenario, mode, pairs, normal_repetitions, index, ou
                          "candidate-reference": limit // 2 - observed[key] // 2}
                    for key, limit in planned.items()}
     evaluator = "native_prefix_check(.mode; .missing)" if short_budget else "native_timing_prefix(.mode; .missing; .control)"
+    if rank is not None:
+        evaluator = rank.TIMING_PREFIX + "windows_rank_prefix(.mode; .missing; .control)"
     comparison = subprocess.run([
         jq, "-c", rules + "\n" + evaluator,
     ], input=json.dumps({"scenario": scenario, "mode": mode, "missing": missing[mode], "control": same_source,
@@ -578,6 +580,9 @@ def check_prefix(jq, rules, scenario, mode, pairs, normal_repetitions, index, ou
         decision = verdict["decision"]
         if decision in ("pass", "continue"):
             return decision == "continue"
+        if (decision == "inconclusive" and rank is not None and not same_source
+                and mode == "normal" and observed[mode] == 42):
+            return True
         if decision not in ("regression", "inconclusive"):
             raise ValueError(f"invalid timing decision: {decision}")
     hashes = {}
@@ -599,7 +604,7 @@ def check_prefix(jq, rules, scenario, mode, pairs, normal_repetitions, index, ou
         proof.update(method="zero-filled order-stratified paired medians", lower_bounds=verdict["lower_bounds"])
         write_json(output / "prefix-rejection.json", proof)
     else:
-        proof.update(method=TIMING_DECISION, verdict=verdict)
+        proof.update(method=rank.TIMING_DECISION if rank is not None else TIMING_DECISION, verdict=verdict)
         write_json(output / "prefix-decision.json", proof)
     display = {**verdict, "decision": CONTROL_FAILURE} if same_source and decision == "regression" else verdict
     raise PrefixStopped("reject" if decision == "regression" else decision, f"{scenario}: {display}")
@@ -734,13 +739,17 @@ def capture(binaries, metadata_path, output, timeout, *, keep_going=False, jq=No
     with (output / "source-build.json").open("xb") as stream:
         stream.write(source_bytes)
     inputs = {"metadata": metadata, "scenarios": scenarios, "timeout_seconds": timeout}
+    rank = None
     if not short_budget:
         metadata["method"].update(timing_decision=TIMING_DECISION, timing_rules_sha256=verified_rules_digest(rules))
     if experimental_rank:
         rank_evidence = load_rank_evidence()
         if short_budget:
             metadata["method"]["normal_sample_overrides"] = {"deterministic/budget": 1024}
-        inputs.update(protocol=SHORT_BUDGET_PROTOCOL if short_budget else RANK_PROTOCOL,
+        else:
+            rank = rank_evidence
+            metadata["method"]["timing_decision"] = rank.TIMING_DECISION
+        inputs.update(protocol=SHORT_BUDGET_PROTOCOL if short_budget else rank.PROTOCOL,
                       rank_rules_sha256=verified_rules_digest(rules),
                       rank_verifier_sha256=sha256(Path(rank_evidence.__file__)))
     write_json(output / "inputs.json", inputs)
@@ -764,7 +773,9 @@ def capture(binaries, metadata_path, output, timeout, *, keep_going=False, jq=No
             for mode, repetitions, samples in (("normal", normal_repetitions, normal_samples),
                                                ("allocation", 6, allocation_samples(scenario))):
                 monitor = jq
-                for repetition in range(1, repetitions + 1):
+                extendable = rank is not None and not same_source and mode == "normal" and repetitions == 42
+                maximum = 192 if extendable else repetitions
+                for repetition in range(1, maximum + 1):
                     order = "reference-candidate" if repetition % 2 else "candidate-reference"
                     pair = {"repetition": repetition, "order": order}
                     for role in order.split("-"):
@@ -794,12 +805,15 @@ def capture(binaries, metadata_path, output, timeout, *, keep_going=False, jq=No
                     # One real pair in each order suffices for an ungated mode.
                     # Otherwise unseen launches can move the median until a majority
                     # is observed. Its confidence bounds need at least as much data.
+                    if repetitions < repetition < maximum:
+                        continue  # Only one further decision, using all 192 pairs.
                     if (monitor and (short_budget or repetition % 2 == 0)
                             and (repetition > repetitions // 2 or (experimental_rank and repetition == 2))
                             and (experimental_rank or not (mode == "allocation" and repetition == repetitions))):
                         try:
                             monitor = check_prefix(jq, rules, scenario, mode, pairs, normal_repetitions,
-                                                   index, output, same_source=same_source, short_budget=short_budget)
+                                                   index, output, same_source=same_source, short_budget=short_budget,
+                                                   rank=rank)
                         except PrefixStopped as stopped:
                             if not experimental_rank:
                                 raise
@@ -807,6 +821,8 @@ def capture(binaries, metadata_path, output, timeout, *, keep_going=False, jq=No
                             break
                         if experimental_rank and not monitor:
                             break
+                        if extendable and repetition == repetitions:
+                            normal_repetitions = maximum
                 if decision != "pass":
                     break
             if experimental_rank:
