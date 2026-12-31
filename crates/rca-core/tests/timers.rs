@@ -1458,6 +1458,40 @@ impl RuntimeDriver for ParkedDriver {
     }
 }
 
+/// A timer admitted before startup must commit before the first loan. Cancelling
+/// it must release the host sleep and let the caller borrow again without a tick.
+#[test]
+fn caller_drains_the_initial_timer_and_its_cancellation_before_lending() {
+    use futures_util::FutureExt as _;
+
+    let runtime = VirtualRuntime::new();
+    let (driver, receiver, _) = parked(&runtime);
+    let builder = Store::builder(Vec::new(), TimerReducer, driver);
+    // Observing root installation makes the actor retain the admitted head
+    // across the callback, even though the mailbox now appears idle.
+    #[cfg(feature = "diagnostics")]
+    let builder = builder.with_lifecycle_diagnostics(|event| {
+        if let rca_core::diagnostics::LifecycleKind::Installed { .. } = event.kind() {
+            assert_eq!(event.last_committed_version(), 0);
+        }
+    });
+    let caller = builder.build_for_caller().unwrap();
+    let mut host = receiver.try_recv().unwrap();
+    let receipt = caller.handle().try_send(TimerAction::ScheduleFar).unwrap();
+    assert!(host.as_mut().now_or_never().is_none());
+    let timer = receipt.finish().now_or_never().unwrap().unwrap();
+    assert_eq!(runtime.active_sleeps(), 1);
+
+    timer.cancel();
+    assert!(!timer.is_finished());
+    assert!(host.as_mut().now_or_never().is_none());
+    timer.finish().now_or_never().unwrap();
+    assert_eq!(runtime.active_sleeps(), 0);
+    assert!(caller.read(Vec::is_empty).now_or_never().unwrap().unwrap());
+    drop(caller);
+    host.now_or_never().unwrap();
+}
+
 #[test]
 fn dropping_the_last_owner_in_a_child_interval_rejects_the_tick() {
     use futures_util::FutureExt as _;
@@ -2929,6 +2963,59 @@ fn final_owner_drop_rejects_gated_mailbox_effect_with_active_timer() {
     assert_eq!(Arc::strong_count(&payload), 1);
     assert_eq!(Arc::strong_count(&timer_payload), 1);
     assert!(queued.lock().unwrap().is_empty());
+}
+
+/// Skipping both actions in one batch finishes only the one-shot. The next
+/// interval tick still arrives at its original fixed-rate deadline.
+#[cfg(feature = "test-util")]
+#[test]
+fn skipped_timer_batch_preserves_the_interval_without_committing() {
+    use futures_util::FutureExt as _;
+
+    let runtime = VirtualRuntime::new();
+    let (driver, receiver, _) = parked(&runtime);
+    let gate = rca_core::testing::AssertionGate::new();
+    let store = Store::builder(Vec::new(), TimerReducer, driver)
+        .assertion_gate(gate.clone())
+        .build()
+        .unwrap();
+    let mut actor = receiver.try_recv().unwrap();
+    let once = store.try_send(TimerAction::ScheduleOne).unwrap();
+    let interval = store.try_send(TimerAction::StartInterval).unwrap();
+    assert!(actor.as_mut().now_or_never().is_none());
+    let once = once.finish().now_or_never().unwrap().unwrap();
+    let interval = interval.finish().now_or_never().unwrap().unwrap();
+
+    // A late first tick distinguishes a fixed rate from rescheduling from now.
+    runtime.advance_to(MonotonicInstant::from_elapsed(Duration::from_millis(1_500)));
+    for action in [TimerAction::Timer, TimerAction::Tick] {
+        assert!(actor.as_mut().now_or_never().is_none());
+        assert_eq!(gate.inspect_pending(|pending| *pending), Some(action));
+        assert!(gate.skip_pending());
+    }
+    assert!(actor.as_mut().now_or_never().is_none());
+    assert!(!gate.has_pending());
+    assert!(once.is_finished());
+    assert!(!once.is_cancelled());
+    assert!(!interval.is_finished());
+    assert!(!interval.is_cancelled());
+    let next = MonotonicInstant::from_elapsed(Duration::from_secs(2));
+    let snapshot = gate.latest_snapshot().unwrap();
+    assert_eq!(snapshot.commit_version, 2);
+    assert_eq!(snapshot.timer_deadlines, [next]);
+
+    runtime.advance_to(next);
+    assert!(actor.as_mut().now_or_never().is_none());
+    let tick = gate.inspect_pending(|action| *action);
+    assert_eq!(tick, Some(TimerAction::Tick));
+    assert!(gate.release_pending());
+    let mut shutdown = std::pin::pin!(store.shutdown_into_state());
+    assert!(shutdown.as_mut().now_or_never().is_none());
+    actor.now_or_never().unwrap();
+    let state = shutdown.now_or_never().unwrap().unwrap();
+    assert_eq!(state, [TimerAction::Tick]);
+    assert!(interval.is_finished());
+    assert_eq!(runtime.active_sleeps(), 0);
 }
 
 /// Gated one-shot and interval delivery both release observations on owner loss.
