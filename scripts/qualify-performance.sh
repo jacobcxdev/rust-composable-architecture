@@ -472,9 +472,7 @@ reference_rows=${temporary}/reference-rows.jsonl
 : > "${reference_rows}"
 stage=qualification-matrix
 ordinary_pairs=42
-# These four rows measure peak memory, not timing. Keep the long scheduler
-# workload at its established sample budget; uncertainty is not a pass.
-short_pairs='{"shutdown/abortive/live/1":10,"shutdown/abortive/live/8":10,"shutdown/abortive/burst/8":10,"shutdown/abortive/burst/64":10,"deterministic/budget":10}'
+pair_overrides=$(jq -cen -L scripts 'include "native_performance_rows"; native_mac_pair_overrides')
 allocation_repetitions=6
 
 record_normal() {
@@ -609,7 +607,7 @@ append_row() {
 scenario_index=0
 for scenario in "${scenarios[@]}"; do
   normal_repetitions=$(jq -r --arg scenario "${scenario}" --argjson ordinary "${ordinary_pairs}" \
-    '.[$scenario] // $ordinary' <<< "${short_pairs}")
+    '.[$scenario] // $ordinary' <<< "${pair_overrides}")
   samples=10000
   allocation_samples=1000
   case "${scenario}" in
@@ -719,7 +717,7 @@ expected_scenarios=$(jq -R -s -c 'split("\n") | map(select(length > 0))' \
   benches/performance/scenarios.txt)
 validate_rows() {
   jq -s -e --argjson expected_scenarios "${expected_scenarios}" \
-    --argjson short_pairs "${short_pairs}" --argjson ordinary_pairs "${ordinary_pairs}" '
+    --argjson pair_overrides "${pair_overrides}" --argjson ordinary_pairs "${ordinary_pairs}" '
   def expected_samples:
     .samples == 10000;
   def expected_allocation_samples:
@@ -807,7 +805,7 @@ validate_rows() {
     and .instructions_retired > 0
     and .peak_resident_bytes > 0
     and .peak_memory_footprint_bytes > 0
-    and .normal_repetitions == ($short_pairs[.scenario] // $ordinary_pairs)
+    and .normal_repetitions == ($pair_overrides[.scenario] // $ordinary_pairs)
     and .allocation_repetitions == 6
     and (.pairs.normal | length) == .normal_repetitions
     and (.pairs.allocation | length) == 6
@@ -997,7 +995,7 @@ jq -n \
   --arg qualification_script_sha256 "${qualification_script_sha256}" \
   --arg timing_rules_sha256 "${timing_rules_sha256}" \
   --argjson ordinary_pairs "${ordinary_pairs}" \
-  --argjson short_pairs "${short_pairs}" \
+  --argjson pair_overrides "${pair_overrides}" \
   --arg memory_watchdog_sha256 "${memory_watchdog_sha256}" \
   --arg memory_watchdog_receipt "${memory_watchdog_receipt}" \
   --argjson memory_limit_bytes "${memory_limit_bytes}" \
@@ -1087,7 +1085,7 @@ jq -n \
           timing_decision: "ordered-median-bounds-v2",
           timing_rules_sha256: $timing_rules_sha256,
           normal_repetitions: $ordinary_pairs,
-          normal_repetition_overrides: $short_pairs,
+          normal_repetition_overrides: $pair_overrides,
           allocation_repetitions: 6,
           pair: {
             reference_revision: $reference_revision,

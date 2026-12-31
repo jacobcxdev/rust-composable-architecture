@@ -315,7 +315,16 @@ python3 scripts/guard_cargo_memory.py \
 
 The [collector](../../scripts/qualify-performance.sh) checks the machine, power settings, tools, source, and inputs.
 For each workload it runs the candidate and reference in pairs. Half run the reference first and half run the candidate first.
-It takes 42 normal pairs for most workloads, and ten for the long scheduler-budget workload and the four shutdown workloads that measure peak memory. It takes six separate allocation pairs for every workload.
+The [pair counts](../../scripts/native_performance_rows.jq) are fixed before measurement. Every workload also gets six separate allocation pairs.
+
+| Normal pairs | Workloads |
+| --- | --- |
+| 192 | `independent_stores/multi/2`, `independent_stores/multi/8`, `payload/large_action`, `observation/fanout/8`, `observation/slow`, `action_task/finish`, `action_task/cancel`, `shutdown/graceful`, and `shutdown/abortive` |
+| 10 | The four shutdown workloads that measure peak memory |
+| 42 | All other workloads, including `deterministic/budget` |
+
+For the nine workloads with more variable tail latency, the evaluator uses ranks 37 and 60 of 96 pairs per order.
+These bounds are at least as conservative as ranks 6 and 16 of 21 pairs per order. The 1.10 limit is the same.
 The scheduler-budget workload creates a fresh scheduler for each sample and runs it to its poll limit. Each process completes all 10,000 samples before the other process starts.
 It also collects the CPU profiles for four and eight concurrent producers. Open the two `.trace` files in Instruments. Open the JSON file listed under **Allocation** in the report in a local DHAT viewer. Do not run the underlying shell collector directly.
 
