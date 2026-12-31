@@ -2,7 +2,7 @@
 
 This file records notable changes to RCA.
 
-## Unreleased
+## 0.1.2
 
 ### Store and effects
 
@@ -15,6 +15,8 @@ This file records notable changes to RCA.
   An equal ordinary ID still matches in the same scope. Children keep separate cancellation lifetimes.
 - Reduced the work needed to register delayed effects, deliver replies, and track completion.
   A single finite wait can run without building a timer index.
+- A caller can reuse the storage for a queued reply as soon as it takes the result.
+  The Store never reuses the result itself.
 - Fixed a missed wake when a sender failed during admission. If a second wake panics during shutdown, guarded callbacks now preserve the original failure.
 
 ### Child features
@@ -22,6 +24,8 @@ This file records notable changes to RCA.
 - Reduced [keyed collection](docs/usage/composition.md) storage for idle children and skipped repeated checks of unchanged rows.
   Moving a child preserves its work. Removing it and reusing its ID still rejects replies from the old child.
 - Reused information about mounted children across edits. An unchanged set of children no longer needs a fresh list for each action.
+- A replacement child's actions now carry its own ID, even when it compares equal to the old one.
+  Changing a removed ID no longer hides the replacement or ends a sibling's work.
 
 These changes require no migration, new Cargo features, or newer Rust compiler.
 
