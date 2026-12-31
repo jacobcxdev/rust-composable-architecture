@@ -949,10 +949,13 @@ capture_time_profile() {
   grep -q '<end-reason>Time limit reached</end-reason>' "${toc}"
 }
 
+# Keep both workloads running for the whole three-second sample. Fast
+# four-producer runs can finish 100,000 batches before Instruments stops.
+profile_batches=400000
 capture_time_profile "${cpu_trace}" "${normal_executable}" \
-  external_commit/multi/4_producers/saturated 100000
+  external_commit/multi/4_producers/saturated "${profile_batches}"
 capture_time_profile "${contention_trace}" "${normal_executable}" \
-  external_commit/multi/8_producers/saturated 100000
+  external_commit/multi/8_producers/saturated "${profile_batches}"
 
 if [[ ! -d "${cpu_trace}" || ! -d "${contention_trace}" || ! -s "${heap_profile}" ]]; then
   echo "profiler evidence was not produced" >&2
