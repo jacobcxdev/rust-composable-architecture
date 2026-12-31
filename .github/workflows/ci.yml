@@ -938,6 +938,7 @@ jobs:
               env:
                   RUSTFLAGS: --cfg loom
               run: |
+                  cargo test --locked -p rca-event-listener --features loom --test racing_loom
                   cargo test -p rca-core --test loom --release
                   cargo test -p rca-core --lib control_wake_tests --release
                   cargo test -p rca-core --lib finish_loom_tests --release
@@ -972,6 +973,7 @@ jobs:
             - name: Run library and documentation tests under Miri
               if: matrix.suite == 'library'
               run: |
+                  MIRIFLAGS="-Zmiri-strict-provenance" rustup run nightly-2026-11-13 cargo miri test --locked -p rca-event-listener --test notify -- notification_snapshot
                   rustup run nightly-2026-11-13 cargo miri test --locked -p rca-dependencies -p rca-sharing
                   rustup run nightly-2026-11-13 cargo miri test --locked -p rca-core --lib
                   rustup run nightly-2026-11-13 cargo miri test --locked -p rca-core --doc

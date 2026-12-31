@@ -21,8 +21,8 @@ RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 LOOM_MAX_BRANCHES=10000 rustup run
 
 For Miri, use a separate Linux job with the same memory limit and an external
 timeout. Install the `miri` component of `nightly-2026-11-13` there. The macOS
-guard does not support Miri. CI uses this nightly for `rca-core`; those tests
-do not run the listener fork's own suite.
+guard does not support Miri. CI runs the notification snapshot tests under
+Miri alongside the `rca-core` tests. Use the command below for the full suite.
 
 ```sh
 MIRIFLAGS="-Zmiri-strict-provenance" rustup run nightly-2026-11-13 cargo miri test --locked -p rca-event-listener --tests -- --test-threads=1
@@ -75,6 +75,9 @@ expiry and handoff to blocking waiters, including on the critical-section backen
 The notification tests distinguish a minimum total from a request for
 additional deliveries. They cover outstanding notifications, nested wrappers,
 tag generation, cancellation and a panic partway through tagging.
+They also distinguish a notification for one listener from a notification
+for any listener on the event. A Loom model checks that an observed notification
+publishes earlier writes before the listener takes the list lock.
 The basic count test also runs without the `std` feature. Passing these tests
 does not show which lines ran for each generic type or backend.
 For that, use coverage counters from the exact source under test.

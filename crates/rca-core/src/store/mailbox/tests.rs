@@ -515,6 +515,90 @@ fn notified_sender_rearms_when_another_producer_takes_capacity() {
     });
 }
 
+// A sender that wins a race can itself receive the next slot's notification.
+#[test]
+fn dequeue_during_admission_leaves_the_next_slot_for_a_waiter() {
+    model(|| {
+        let (sender, receiver) = bounded(NonZeroUsize::new(1).unwrap());
+        sender.try_send(0).unwrap();
+        let mut first = Box::pin(sender.send(1, || {}));
+        let (first_waker, _) = counted_waker();
+        let (second_waker, old_signals) = counted_waker();
+        let (replacement, new_signals) = counted_waker();
+        let (last_waker, signals) = counted_waker();
+        let mut second = Box::pin(sender.send(2, || {
+            // The first sender is still asleep. This dequeue notifies the
+            // second sender before its successful poll has returned.
+            assert_eq!(receiver.try_recv().unwrap(), 2);
+        }));
+        let mut last = Box::pin(sender.send(3, || {}));
+        assert!(poll(first.as_mut(), &first_waker).is_pending());
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        assert!(poll(last.as_mut(), &last_waker).is_pending());
+        assert_eq!(receiver.try_recv().unwrap(), 0);
+        assert!(matches!(
+            poll(second.as_mut(), &replacement),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+        assert_eq!(old_signals.load(Ordering::SeqCst), 0);
+        assert_eq!(new_signals.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            poll(last.as_mut(), &last_waker),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(receiver.try_recv().unwrap(), 3);
+    });
+}
+
+// The callback opens one slot. Only the next sender should hear about it.
+#[test]
+fn notified_sender_does_not_duplicate_a_reentrant_dequeue() {
+    model(|| {
+        let (sender, receiver) = bounded(NonZeroUsize::new(1).unwrap());
+        sender.try_send(0).unwrap();
+        let mut first = Box::pin(sender.send(1, || assert_eq!(receiver.try_recv().unwrap(), 1)));
+        let mut second = Box::pin(sender.send(2, || {}));
+        let mut last = Box::pin(sender.send(3, || {}));
+        let (second_waker, next) = counted_waker();
+        let (last_waker, extra) = counted_waker();
+        assert!(poll(first.as_mut(), Waker::noop()).is_pending());
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        assert!(poll(last.as_mut(), &last_waker).is_pending());
+        assert_eq!(receiver.try_recv().unwrap(), 0);
+        assert!(matches!(
+            poll(first.as_mut(), Waker::noop()),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(next.load(Ordering::SeqCst), 1);
+        assert_eq!(extra.load(Ordering::SeqCst), 0);
+    });
+}
+
+// A wake used to fill the slot must not survive a panicking admission callback.
+#[test]
+fn failed_callback_does_not_pass_on_a_consumed_wake() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    model(|| {
+        let (sender, receiver) = bounded(NonZeroUsize::new(1).unwrap());
+        sender.try_send(0).unwrap();
+        let mut first = Box::pin(sender.send(1, || panic!("after admission")));
+        let mut second = Box::pin(sender.send(2, || {}));
+        let (second_waker, signals) = counted_waker();
+        assert!(poll(first.as_mut(), Waker::noop()).is_pending());
+        assert!(poll(second.as_mut(), &second_waker).is_pending());
+        assert_eq!(receiver.try_recv().unwrap(), 0);
+        let error = catch_unwind(AssertUnwindSafe(|| poll(first.as_mut(), Waker::noop())))
+            .expect_err("the admission callback panicked");
+        assert_eq!(error.downcast_ref::<&str>(), Some(&"after admission"));
+        drop(first);
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
+        assert_eq!(receiver.try_recv().unwrap(), 1);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+    });
+}
+
 // A failed poll must not consume a new capacity signal on a later poll.
 #[test]
 fn failed_admission_callback_leaves_the_next_slot_for_a_waiter() {

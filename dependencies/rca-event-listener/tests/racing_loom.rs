@@ -105,6 +105,41 @@ fn initial_registration_races_notification() {
 }
 
 #[test]
+fn observed_wake_survives_until_its_listener_discards_it() {
+    use event_listener::Listener as _;
+
+    model(
+        "observed_wake_survives_until_its_listener_discards_it",
+        || {
+            let event = Arc::new(Event::new());
+            let first = event.listen();
+            let second = event.listen();
+            let notifying = Arc::clone(&event);
+            let published = Arc::new(AtomicBool::new(false));
+            let marker = Arc::clone(&published);
+            let thread = loom::thread::spawn(move || {
+                marker.store(true, Ordering::Relaxed);
+                // The normal notification fence would also publish the marker.
+                assert_eq!(notifying.notify_relaxed(1), 1);
+            });
+            if first.is_notified() {
+                // Check before taking the list lock or joining the notifier.
+                assert!(published.load(Ordering::Relaxed));
+                assert!(first.discard());
+                thread.join().unwrap();
+            } else {
+                thread.join().unwrap();
+                assert!(first.is_notified());
+                assert!(first.discard());
+            }
+            assert!(!second.is_notified());
+            assert_eq!(event.notify(1), 1);
+            assert!(second.discard());
+        },
+    );
+}
+
+#[test]
 fn replacement_registration_races_notification() {
     model("replacement_registration_races_notification", || {
         let event = Arc::new(Event::new());
