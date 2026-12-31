@@ -1,7 +1,7 @@
 # Shared numerical gates only. Release acceptance also needs full cohort validation.
 def native_regression_limit: 1.10;
 
-# Fix the launch count before capture. No row can request extra pairs at replay.
+# Fixed-count rows never enter the macOS two-look decision.
 def native_mac_pair_overrides:
   {"shutdown/abortive/live/1": 10, "shutdown/abortive/live/8": 10,
    "shutdown/abortive/burst/8": 10, "shutdown/abortive/burst/64": 10,
@@ -9,6 +9,24 @@ def native_mac_pair_overrides:
    "payload/large_action": 192, "observation/fanout/8": 192, "observation/slow": 192,
    "action_task/finish": 192, "action_task/cancel": 192,
    "shutdown/graceful": 192, "shutdown/abortive": 192};
+
+def native_mac_timing_method($mode):
+  if $mode == "release-comparison" then "ordered-median-bounds-two-look-v3"
+  else "ordered-median-bounds-v2" end;
+def native_mac_two_look($mode):
+  $mode == "release-comparison" and .scenario != "deterministic/budget"
+  and native_mac_pair_overrides[.scenario] == null;
+
+# Validate every normal process, including those used only for timing.
+def native_mac_valid_counters:
+  [.cpu_cycles, .task_wakes, .instructions_retired, .peak_resident_bytes, .peak_memory_footprint_bytes]
+  | all(.[]; type == "number" and isfinite and . > 0);
+
+def native_pairs($candidate; $reference):
+  if ($candidate | length) != ($reference | length) then error("candidate and reference repetition counts differ")
+  else [range(0; $candidate | length) as $i |
+    {repetition: $candidate[$i].repetition, order: $candidate[$i].order,
+     candidate: $candidate[$i], reference: $reference[$i]}] end;
 
 def median:
   sort as $values
@@ -53,9 +71,10 @@ def accepted($candidate; $comparison):
 
 # Bounds substitute limits for the missing ratios in each order. The completed
 # comparator never pads either order.
-def native_row_with_unseen($after; $windows; $candidate; $unseen):
+def native_row_with_unseen($after; $windows; $candidate; $unseen; $timing_extension):
   ($after | .pairs |= with_entries(. as $mode | .value =
     {observed: $mode.value, unseen: $unseen[$mode.key]})) as $after
+  | ($after.pairs.normal | if $timing_extension then .observed |= .[:42] else . end) as $costs
   | {
     scenario: $after.scenario,
     median_ratio: stratified_ratio($after.pairs.normal;
@@ -68,17 +87,17 @@ def native_row_with_unseen($after; $windows; $candidate; $unseen):
       .candidate.allocations / .reference.allocations),
     allocated_bytes_ratio: stratified_ratio($after.pairs.allocation;
       .candidate.allocated_bytes / .reference.allocated_bytes),
-    peak_memory_ratio: stratified_ratio($after.pairs.normal;
+    peak_memory_ratio: stratified_ratio($costs;
       if $windows then .candidate.peak_commit_bytes / .reference.peak_commit_bytes
       else .candidate.peak_memory_footprint_bytes / .reference.peak_memory_footprint_bytes end),
-    resident_memory_ratio: stratified_ratio($after.pairs.normal;
+    resident_memory_ratio: stratified_ratio($costs;
       if $windows then .candidate.peak_working_set_bytes / .reference.peak_working_set_bytes
       else .candidate.peak_resident_bytes / .reference.peak_resident_bytes end),
     peak_live_heap_ratio: stratified_ratio($after.pairs.allocation;
       .candidate.peak_bytes / .reference.peak_bytes),
-    cpu_cycles_ratio: stratified_ratio($after.pairs.normal;
+    cpu_cycles_ratio: stratified_ratio($costs;
       .candidate.cpu_cycles / .reference.cpu_cycles),
-    task_wakes_ratio: stratified_ratio($after.pairs.normal;
+    task_wakes_ratio: stratified_ratio($costs;
       .candidate.task_wakes / .reference.task_wakes),
     rationale_id: ($after.rationale_id // null)
   }
@@ -89,6 +108,9 @@ def native_row_with_unseen($after; $windows; $candidate; $unseen):
     ]
   | .regressed = (.regressed_metrics | length > 0)
   | .accepted = (if .regressed then accepted($candidate; .) else false end);
+
+def native_row_with_unseen($after; $windows; $candidate; $unseen):
+  native_row_with_unseen($after; $windows; $candidate; $unseen; false);
 
 def native_row_comparison($after; $windows; $candidate):
   native_row_with_unseen($after; $windows; $candidate; {normal: [], allocation: []});
@@ -135,7 +157,7 @@ def native_lower_rank($n):
     | .rank
   else error("expected 5 to 21 independent launch pairs in each order") end;
 
-def native_timing_bounds($pairs; $padding; $metric; $extended):
+def native_timing_bounds($pairs; $padding; $metric; $look):
   def ratios($order):
     ([$pairs[] | select(.order == $order) | native_timing_ratio($metric)]
      + ($padding | if type == "array" then . else .[$order] end)) | sort;
@@ -144,7 +166,9 @@ def native_timing_bounds($pairs; $padding; $metric; $extended):
   | if ($ba | length) != $n then error("timing decision requires balanced planned orders") else . end
   # Rank 37 is the largest with a one-sided binomial tail no greater
   # than rank 6 of 21 (0.00922 versus 0.01330). Rank 38 exceeds it.
-  | (if $extended then
+  | (if $look == "first" then
+       if $n == 21 then 5 else error("expected 21 independent launch pairs in each order") end
+     elif $look == "extended" then
        if $n == 96 then 37 else error("expected 96 independent launch pairs in each order") end
      else native_lower_rank($n) end) as $k
   | [$ab[$k-1], $ba[$k-1]] as $low | [$ab[$n-$k], $ba[$n-$k]] as $high
@@ -155,13 +179,14 @@ def native_timing_bounds($pairs; $padding; $metric; $extended):
      lower: (if $n == 5 then $low | min else ($low[0] * $low[1]) | sqrt end),
      upper: (if $n == 5 then $high | max else ($high[0] * $high[1]) | sqrt end)};
 
-def native_row_v2($row; $windows; $candidate; $unseen; $test_timing; $same_source):
+def native_row_v2($row; $windows; $candidate; $unseen; $test_timing; $same_source; $look):
   if ($same_source | type) != "boolean" then error("expected verified same-source status") else . end
-  | native_row_with_unseen($row; $windows; $candidate; $unseen)
+  | native_row_with_unseen($row; $windows; $candidate; $unseen; $look == "extended")
   | .timing_bounds = (if $test_timing then
-      (($windows | not) and native_mac_pair_overrides[$row.scenario] == 192) as $extended
+      (if ($windows | not) and native_mac_pair_overrides[$row.scenario] == 192
+       then "extended" else $look end) as $rank_plan
       | [.gated_metrics[] as $m | select(native_timing_metrics | index($m))
-         | {key: $m, value: native_timing_bounds($row.pairs.normal; $unseen.normal; $m; $extended)}] | from_entries
+         | {key: $m, value: native_timing_bounds($row.pairs.normal; $unseen.normal; $m; $rank_plan)}] | from_entries
     else {} end)
   # When both roles have the same source, apparent speedups can expose an
   # unstable comparison too. Keep the old one-sided gates for other costs.
@@ -181,9 +206,30 @@ def native_row_v2($row; $windows; $candidate; $unseen; $test_timing; $same_sourc
       elif .inconclusive_metrics != [] then "inconclusive" else "pass" end);
 
 def native_row_comparison_v2($after; $windows; $candidate; $same_source):
-  native_row_v2($after; $windows; $candidate; {normal: [], allocation: []}; true; $same_source);
+  native_row_v2($after; $windows; $candidate; {normal: [], allocation: []}; true; $same_source; "fixed");
 def native_row_comparison_v2($after; $windows; $candidate):
   native_row_comparison_v2($after; $windows; $candidate; false);
+
+# Decide from the original normal pairs alone, before collecting allocations.
+# Per order the two one-sided binomial tails sum to 0.012816 or less,
+# below the original single-look rank-six tail of 0.013302.
+def native_mac_first_look:
+  {scenario, pairs: {normal: .pairs.normal[:42], allocation: []}} as $prefix
+  | native_row_v2($prefix; false; null; {normal: [], allocation: [0]}; true; false; "first")
+  | {decision, timing_bounds, regressed_metrics, inconclusive_metrics, median_ratio, p99_ratio, throughput_ratio};
+
+def native_mac_required_pairs($mode):
+  if native_mac_two_look($mode) and (native_mac_first_look.decision == "inconclusive")
+  then 192 else native_mac_pair_overrides[.scenario] // 42 end;
+
+def native_mac_comparison($candidate; $mode):
+  if native_mac_two_look($mode) then
+    . as $row
+    | if .normal_repetitions == 192 then
+        native_row_v2($row; false; $candidate; {normal: [], allocation: []}; true; false; "extended")
+        | .first_look = ($row | native_mac_first_look)
+      else native_row_v2($row; false; $candidate; {normal: [], allocation: []}; true; false; "first") end
+  else native_row_comparison_v2(.; false; $candidate; $mode == "first-release-enrolment") end;
 
 # At any prefix, fill all remaining planned ranks first with zero, then with
 # infinity. End early only if EVERY possible completion gives the same verdict.
@@ -198,7 +244,7 @@ def native_timing_prefix($mode; $missing_per_order; $same_source):
     then . else error("invalid remaining pair count") end
   | def bound(limit):
       ({normal: [0], allocation: [0]} | .[$mode] = ($missing_per_order | native_order_padding(limit))) as $unseen
-      | native_row_v2($row; true; null; $unseen; $mode == "normal"; $same_source);
+      | native_row_v2($row; true; null; $unseen; $mode == "normal"; $same_source; "fixed");
   bound(0) as $low
   | (if $counts == [0, 0] then $low else bound(infinite) end) as $high
   | ($low.regressed_metrics - $low.below_control_metrics) as $above
