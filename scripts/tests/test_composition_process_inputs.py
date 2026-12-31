@@ -30,13 +30,13 @@ class ProcessInputTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         evaluator.validate_divan_transcript(path)
 
-    def test_every_order_needs_ten_labelled_observations_per_role(self):
+    def test_short_runtime_needs_96_labelled_observations_per_order_and_role(self):
         policy = evaluator.load_protocol(
             Path(__file__).resolve().parents[2] / "benches/performance/composition-macos.json")
         with tempfile.TemporaryDirectory() as directory:
             subject, control = (Path(directory) / role for role in ("subject", "control"))
             for role in (subject, control):
-                for block in range(1, 21):
+                for block in range(1, 193):
                     write_isolated_observation(role, "direct/1", block, block)
                     write_memory_receipt(role / "runtime/direct__1" / f"block-{block:02d}.txt")
 
@@ -46,13 +46,17 @@ class ProcessInputTests(unittest.TestCase):
 
             pairs = read_pairs()
             self.assertEqual(Counter(pair["order"] for pair in pairs),
-                             {"subject-control": 10, "control-subject": 10})
+                             {"subject-control": 96, "control-subject": 96})
             for role in ("subject", "control"):
-                self.assertEqual([pair[role] for pair in pairs], list(range(1, 21)))
-                self.assertEqual(len({pair[f"{role}_transcript"] for pair in pairs}), 20)
+                self.assertEqual([pair[role] for pair in pairs], list(range(1, 193)))
+                self.assertEqual(len({pair[f"{role}_transcript"] for pair in pairs}), 192)
 
-            # An extra transcript cannot replace the missing twentieth label.
-            last = subject / "runtime/direct__1/block-20.txt"
-            last.rename(last.with_name("block-21.txt"))
+            last = subject / "runtime/direct__1/block-192.txt"
+            extra = last.with_name("block-193.txt")
+            extra.write_text(last.read_text())
+            with self.assertRaisesRegex(ValueError, "evidence set is incomplete"):
+                read_pairs()
+            extra.unlink()
+            last.unlink()
             with self.assertRaisesRegex(ValueError, "evidence set is incomplete"):
                 read_pairs()

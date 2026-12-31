@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "method_version": "composition-paired-v9",
+  "method_version": "composition-paired-v10",
   "status": "frozen-before-measurement",
   "runner": "macos-release",
   "minimum_macos_major": 27,
@@ -36,6 +36,26 @@
   },
   "runtime": {
     "pairs_per_order_stratum": 10,
+    "precision": {
+      "schedule": "After the original twenty blocks, append the same seeded sort of labels 11 through 96 in each order for these workloads in both modes.",
+      "workloads": [
+        "runtime/direct/1",
+        "runtime/nonmatching_scope/16",
+        "runtime/combine_arity/4",
+        "runtime/keyed_matching_route/100000",
+        "runtime/effect_map_depth/16",
+        "runtime/matching_scope/16",
+        "runtime/combine_arity/12"
+      ],
+      "confidence": {
+        "upper_bound": "geometric-mean-of-order-stratum-rank-60-ratios",
+        "observations_per_stratum": 96,
+        "lower_order_statistic_rank": 37,
+        "upper_order_statistic_rank": 60,
+        "per_stratum_coverage": 0.9907833235342687,
+        "finite_sample_joint_coverage": 0.9815666470685375
+      }
+    },
     "diagnostic_processes_per_binary": 1,
     "diagnostic_timing_rows": 153,
     "isolated_timing_rows": 1,
@@ -134,7 +154,7 @@
     "reference-reference-aa"
   ],
   "absolute_compatibility": {
-    "method": "Apply the fixed limits to twenty subject observations per timing row.",
+    "method": "Apply the fixed limits to the first twenty subject observations per timing row.",
     "runtime_observations_per_scenario": 20,
     "clean_compile_observations_per_fixture": 20,
     "diagnostic_full_transcripts": 10,

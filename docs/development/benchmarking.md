@@ -345,7 +345,19 @@ scripts/qualify-composition-performance.sh --mode candidate-reference "$output" 
 
 The first command checks the required tool versions, including the checkout's [cargo-bloat installation](../../CONTRIBUTING.md#coverage-evidence).
 The second guards preparation and measurement and runs both comparisons in one capture.
-It records all twenty paired blocks. Require `passed: true` in the combined `complete.json` and matching guard receipts.
+Require `passed: true` in the combined `complete.json` and matching guard receipts.
+
+Each comparison starts with the same 20 paired blocks for every workload. The fixed absolute timing limits use only those first 20 subject observations.
+Cold builds, descendant cancellation, and concurrent senders stop there. Direct reduction, both scope cases, both combine arities, effect mapping, and keyed routing continue to 192 fresh process pairs each.
+The controller fixes the extra launch orders before measurement, using the same seed with labels 11 to 96 for each order. Neither the workload nor the arguments change.
+
+For the seven short workloads, the evaluator uses ranks 37 and 60 of 96 ratios per launch order instead of ranks 2 and 9 of 10.
+It still takes the geometric mean across orders and applies the 1.10 limit, in both directions for the independent reference comparison.
+Assuming independent, identically distributed observations within each order and continuous positive ratios, the joint coverage of each one-sided bound is at least 98.15%, up from 97.85%.
+Both comparisons require every scheduled pair, even if the first 20 would pass.
+
+Before and after each command, the controller reads macOS CPU counters twice, once on each side of the process, temperature, and load checks.
+It records both readings and the share of time the CPUs were busy. This measures background load, not the command's CPU time.
 
 If macOS reports an elevated temperature before a command, the controller waits up to one minute for a normal reading.
 It records each reading and does not start the command while the temperature is elevated.

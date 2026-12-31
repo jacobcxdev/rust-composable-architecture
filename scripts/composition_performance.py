@@ -25,13 +25,19 @@ RUST100_TOOL_VERSIONS = {
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "rustdoc": "rustdoc 1.100.1 (20ddd0171 2026-11-25)",
 }
-RUST100_METHOD = "composition-paired-v9"
+RUST100_METHOD = "composition-paired-v10"
+MAC_PRECISION_WORKLOADS = frozenset({
+    "runtime/direct/1", "runtime/nonmatching_scope/16", "runtime/matching_scope/16",
+    "runtime/combine_arity/4", "runtime/combine_arity/12", "runtime/effect_map_depth/16",
+    "runtime/keyed_matching_route/100000",
+})
+MAC_ORDER_OBSERVATIONS = 96
 WINDOWS_V6_METHOD = "composition-windows-paired-v6"
 TWO_LOOK_METHOD = "two-look-seven-twelve-v2"
 DEPTH_WORKLOAD = "runtime/effect_map_depth/16"
 DEPTH_ORDER_OBSERVATIONS = 32
 DEPTH_UPPER_RANK = 23
-RUST100_PROTOCOL_SHA256 = "cbf8fbec14b408a8cdefb55151e30f1f89f42f036789ebe00ea559c27ecb74aa"
+RUST100_PROTOCOL_SHA256 = "a7ae339de43ea2c92692987f62f20da70c70805a3a142cb0b3d51605f0703e0d"
 WINDOWS_V6_PROTOCOL_SHA256 = "b10fde7cdb13ab65b929524e9a030fcff83be434d0aa5edc7f9031d97cb2d0c3"
 REGRESSION_LIMIT = 1.10
 FIRST_RELEASE_MEMORY_ADMISSION_SECONDS = 300
@@ -186,6 +192,19 @@ def load_protocol(path: pathlib.Path) -> dict[str, Any]:
         raise ValueError("composition protocol confidence is insufficient")
 
     runtime = document.get("runtime", {})
+    if is_current_mac_protocol(document):
+        precision = runtime["precision"]
+        ranks = precision["confidence"]
+        n = MAC_ORDER_OBSERVATIONS
+        tail = sum(math.comb(n, i) for i in range(37)) / 2**n
+        if (set(precision["workloads"]) != MAC_PRECISION_WORKLOADS
+                or ranks["observations_per_stratum"] != n
+                or ranks["lower_order_statistic_rank"] != 37
+                or ranks["upper_order_statistic_rank"] != 60
+                or ranks["per_stratum_coverage"] != 1 - tail
+                or ranks["finite_sample_joint_coverage"] != 1 - 2 * tail
+                or 1 - 2 * tail < joint_coverage):
+            raise ValueError("macOS short-runtime precision policy is invalid")
     if is_windows_protocol(document):
         if runtime.get("isolated_divan_arguments") != WINDOWS_V5_ISOLATED_DIVAN_ARGUMENTS:
             raise ValueError("Windows isolated sampling arguments differ from the frozen policy")
@@ -231,13 +250,22 @@ def load_protocol(path: pathlib.Path) -> dict[str, Any]:
     return document
 
 
-def timing_block_cap(workload: str, *, two_look: bool = False, depth_precision: bool = False) -> int:
+def timing_block_cap(workload: str, *, protocol: dict[str, Any] | None = None,
+                     two_look: bool = False, depth_precision: bool = False) -> int:
     """Return how many paired blocks this workload's chosen method allows."""
     if depth_precision and two_look:
         raise ValueError("depth precision and two-look timing are separate methods")
+    if protocol is not None and is_current_mac_protocol(protocol) and workload in MAC_PRECISION_WORKLOADS:
+        return 2 * MAC_ORDER_OBSERVATIONS
     if depth_precision and workload == DEPTH_WORKLOAD:
         return 2 * DEPTH_ORDER_OBSERVATIONS
     return 24 if two_look else 20
+
+
+def _workload_confidence(protocol: dict[str, Any], workload: str) -> dict[str, Any]:
+    if is_current_mac_protocol(protocol) and workload in MAC_PRECISION_WORKLOADS:
+        return {**protocol["confidence"], **protocol["runtime"]["precision"]["confidence"]}
+    return protocol["confidence"]
 
 
 def interleaved_mode_order(protocol: dict[str, Any], block: int, *, two_look: bool = False,
@@ -248,8 +276,8 @@ def interleaved_mode_order(protocol: dict[str, Any], block: int, *, two_look: bo
         raise ValueError("composition interleaving policy is invalid")
     if depth_precision and not is_windows_protocol(protocol):
         raise ValueError("depth precision requires Windows v6")
-    last = timing_block_cap(DEPTH_WORKLOAD, two_look=two_look and is_windows_protocol(protocol),
-                            depth_precision=depth_precision)
+    last = (2 * MAC_ORDER_OBSERVATIONS if is_current_mac_protocol(protocol)
+            else timing_block_cap(DEPTH_WORKLOAD, two_look=two_look, depth_precision=depth_precision))
     if type(block) is not int or not 1 <= block <= last:
         raise ValueError(f"composition interleaving block must be between 1 and {last}")
     modes = _INTERLEAVING["odd_block_modes" if block % 2 else "even_block_modes"]
@@ -296,6 +324,8 @@ def timing_schedule(protocol: dict[str, Any], *, two_look: bool = False, depth_p
         # seven of each order, and the first twenty still have ten of each.
         schedule[13], schedule[14] = schedule[14], schedule[13]
         schedule.extend(("control-subject", "subject-control", "subject-control", "control-subject"))
+    elif is_current_mac_protocol(protocol):
+        schedule.extend(_seeded_orders(protocol["randomisation"]["seed"], range(11, MAC_ORDER_OBSERVATIONS + 1)))
     return schedule
 
 
@@ -312,12 +342,13 @@ def measurement_plan(protocol: dict[str, Any], mode: str, *, two_look: bool = Fa
     runtime = []
     compile_rows = []
     options = {"two_look": two_look, "depth_precision": depth_precision}
-    for block, order in enumerate(timing_schedule(protocol, **options), start=1):
+    schedule = timing_schedule(protocol, **options)
+    for block, order in enumerate(schedule, start=1):
         semantic_order = order.split("-")
         roles = [semantic_roles[role] for role in semantic_order]
         recorded_order = "-".join(roles)
         for scenario in protocol["runtime"]["gated_scenarios"]:
-            if block > timing_block_cap("runtime/" + scenario, **options):
+            if block > timing_block_cap("runtime/" + scenario, protocol=protocol, **options):
                 continue
             runtime.append(
                 {
@@ -367,8 +398,11 @@ def measurement_plan(protocol: dict[str, Any], mode: str, *, two_look: bool = Fa
     if is_interleaved_protocol(protocol):
         interleaved_mode_order(protocol, 1)
         plan["interleaving"] = protocol["interleaving"]
-        if depth_precision:
-            plan["interleaving"] = {**plan["interleaving"], "blocks": 2 * DEPTH_ORDER_OBSERVATIONS}
+        if depth_precision or is_current_mac_protocol(protocol):
+            plan["interleaving"] = {**plan["interleaving"], "blocks": len(schedule)}
+        if is_current_mac_protocol(protocol):
+            plan["workload_confidence"] = {key: _workload_confidence(protocol, key)
+                                           for key in protocol["runtime"]["precision"]["workloads"]}
     if is_current_protocol(protocol):
         plan["toolchain"] = expected_toolchain(protocol)
     if is_windows_protocol(protocol):
@@ -1104,7 +1138,7 @@ def evaluate_protocol_paired(
     """Evaluate isolated runtime and contemporaneous clean-compile pairs."""
     _validate_protocol_pair_metadata(metadata, protocol["method_version"])
     same_source = metadata["subject_revision"] == metadata["control_revision"]
-    _validate_measurement_plan(plan_path, protocol, metadata["mode"])
+    plan = _validate_measurement_plan(plan_path, protocol, metadata["mode"])
     if is_current_mac_protocol(protocol):
         for role in ("subject", "control"):
             for suffix in ("", "-list"):
@@ -1138,7 +1172,8 @@ def evaluate_protocol_paired(
                     "control": _runtime_value(budget_row, {scenario: pair["control"]}),
                 }
             )
-        statistics_result = paired_ratio_statistics(converted, direction, protocol, same_source=same_source)
+        statistics_result = paired_ratio_statistics(converted, direction, protocol, same_source=same_source,
+                                                    workload=budget_row["scenario"])
         identity = {
             "scenario": budget_row["scenario"],
             "measured_statistic": budget_row["measured_statistic"],
@@ -1283,6 +1318,8 @@ def evaluate_protocol_paired(
         ],
         "passed": all(row["passed"] for row in comparisons),
     }
+    if is_current_mac_protocol(protocol):
+        comparison["workload_confidence"] = plan["workload_confidence"]
     return subject_report, control_report, comparison
 
 
@@ -1810,11 +1847,14 @@ def evaluate_absolute(
         if identity in timing_rows:
             raise ValueError("duplicate absolute timing row")
         values = row["process_values"]
-        if len(values) != 20 or [value["block"] for value in values] != list(range(1, 21)):
-            raise ValueError("absolute timing requires twenty ordered observations")
+        count = (20 if paired_host["mode"] == "first-release-absolute"
+                 else timing_block_cap(row["scenario"], protocol=timing_report))
+        if len(values) != count or [value["block"] for value in values] != list(range(1, count + 1)):
+            raise ValueError(f"absolute timing requires {count} ordered observations")
         if any(type(value["value"]) not in (int, float) or not math.isfinite(value["value"]) or value["value"] <= 0 for value in values):
             raise ValueError("absolute timing values must be finite and positive")
-        timing_rows[identity] = row
+        # Validate the whole paired report before taking the original absolute sample.
+        timing_rows[identity] = {**row, "process_values": values[:20]}
     expected = {(row["scenario"], row["measured_statistic"]) for row in document["rows"] if row["scenario"].startswith(("runtime/", "compile/"))}
     if set(timing_rows) != expected:
         raise ValueError("absolute timing row set is incomplete")
@@ -1911,10 +1951,12 @@ def evaluate_absolute(
 
 
 def _paired_schedule(protocol: dict[str, Any], block_count: int | None, *, two_look: bool = False,
-                     depth_precision: bool = False, workload: str = DEPTH_WORKLOAD) -> list[str]:
+                     depth_precision: bool = False, workload: str = "") -> list[str]:
     """Keep final evaluation complete while admitting an explicit collection prefix."""
     schedule = timing_schedule(protocol, two_look=two_look, depth_precision=depth_precision)
-    schedule = schedule[:timing_block_cap(workload, two_look=two_look, depth_precision=depth_precision)]
+    if depth_precision and not workload:
+        workload = DEPTH_WORKLOAD
+    schedule = schedule[:timing_block_cap(workload, protocol=protocol, two_look=two_look, depth_precision=depth_precision)]
     if block_count is not None:
         if type(block_count) is not int or not 1 <= block_count <= len(schedule):
             raise ValueError("paired prefix block count is invalid")
@@ -1922,9 +1964,11 @@ def _paired_schedule(protocol: dict[str, Any], block_count: int | None, *, two_l
     return schedule
 
 
-def _paired_ratios(repetitions, direction, protocol, block_count=None, *, two_look=False, depth_precision=False):
+def _paired_ratios(repetitions, direction, protocol, block_count=None, *, two_look=False, depth_precision=False,
+                   workload=""):
     """Validate the same order and value contracts for final and prefix ratios."""
-    schedule = _paired_schedule(protocol, block_count, two_look=two_look, depth_precision=depth_precision)
+    schedule = _paired_schedule(protocol, block_count, two_look=two_look, depth_precision=depth_precision,
+                                workload=workload)
     if len(repetitions) != len(schedule):
         expected = "twenty" if block_count is None and len(schedule) == 20 else str(len(schedule))
         raise ValueError(f"paired observations require {expected} seeded blocks")
@@ -2008,12 +2052,14 @@ def paired_ratio_statistics(
     protocol: dict[str, Any],
     *,
     same_source: bool = False,
+    workload: str = "",
 ) -> dict[str, Any]:
     """Test the slowdown limit, or both limits for independent builds of the same source."""
-    ratios_by_order = _paired_ratios(repetitions, direction, protocol)
+    ratios_by_order = _paired_ratios(repetitions, direction, protocol, workload=workload)
 
-    observations = protocol["confidence"]["observations_per_stratum"]
-    upper_rank = protocol["confidence"]["upper_order_statistic_rank"]
+    confidence = _workload_confidence(protocol, workload)
+    observations = confidence["observations_per_stratum"]
+    upper_rank = confidence["upper_order_statistic_rank"]
     if any(len(values) != observations for values in ratios_by_order.values()):
         raise ValueError("paired order strata are not balanced")
     medians = {
@@ -2040,10 +2086,8 @@ def paired_ratio_statistics(
         "point_estimate": point_estimate,
         "lower_confidence_bound": lower_confidence_bound,
         "upper_confidence_bound": upper_confidence_bound,
-        "confidence_level": protocol["confidence"]["target_one_sided"],
-        "finite_sample_joint_coverage": protocol["confidence"][
-            "finite_sample_joint_coverage"
-        ],
+        "confidence_level": confidence["target_one_sided"],
+        "finite_sample_joint_coverage": confidence["finite_sample_joint_coverage"],
         "order_stratum_medians": medians,
         "order_stratum_lower_bounds": lower_bounds,
         "order_stratum_upper_bounds": upper_bounds,
