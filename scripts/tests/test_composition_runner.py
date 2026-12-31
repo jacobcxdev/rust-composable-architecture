@@ -114,6 +114,65 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(runner.main(), 1)
                 tools.assert_not_called()
 
+    def test_guard_memory_warning_requires_explicit_single_gib_mac_comparison(self):
+        for options, valid in (([], False), (["--memory-limit-gib", "2"], False),
+                               (["--memory-limit-gib", "1", "--platform", "windows"], False),
+                               (["--memory-limit-gib", "1"], True)):
+            argv = ["composition_runner.py", "--allow-memory-warning", *options, "output", "reference"]
+            with self.subTest(options=options), patch.object(sys, "argv", argv), \
+                    patch.object(runner, "output_paths", return_value=(Path("output"), Path("staging"))), \
+                    patch.object(runner, "machine_lock", return_value=nullcontext()), \
+                    patch.object(runner, "qualify", return_value=0) as qualify:
+                self.assertEqual(runner.main(), 0 if valid else 1)
+                if valid:
+                    self.assertIs(qualify.call_args.kwargs["bounded_composition"], True)
+                    self.assertEqual(qualify.call_args.kwargs["memory_limit_bytes"], 1024**3)
+                else:
+                    qualify.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "the macOS guard requires POSIX")
+    def test_guard_bounded_composition_receipt_rejects_missing_or_mixed_protection(self):
+        import guard_cargo_memory as guard
+        from test_guard_cargo_memory import FakeProbe
+
+        cap = 1024**3
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            destination = root / "timed.txt"
+            monitor = runner.HostMonitor(root, {"quiescence": {"process_monitor_interval_seconds": 1}},
+                                         memory_limit_bytes=cap, bounded_composition=True)
+            with patch.object(monitor, "idle"), patch.object(monitor, "sample"), \
+                    patch.object(guard, "MacProbe", return_value=FakeProbe(pressure=2)):
+                monitor.run(["/usr/bin/true"], destination, root, {"CARGO_BUILD_JOBS": "1"}, timed=False)
+            path = destination.with_suffix(".memory.json")
+            valid = json.loads(path.read_text())
+            args = (destination, guard.SOURCE_SHA256, cap)
+            evaluator.validate_memory_watchdog_receipt(*args, bounded_composition=True)
+            with self.assertRaisesRegex(ValueError, "watchdog"):
+                evaluator.validate_memory_watchdog_receipt(*args)
+            for key, value in (("minimum_headroom_bytes", 5 * cap - 1), ("peak_pressure", 4),
+                               ("peak_pressure", True), ("sample_interval_seconds", 0.25),
+                               ("initial_host", {"pressure": 2, "headroom_bytes": 5 * cap - 1}),
+                               ("last_host", {"pressure": 4, "headroom_bytes": 5 * cap}),
+                               ("peak_pressure", 1), ("minimum_headroom_bytes", 33 * cap),
+                               ("bounded_composition", False), ("peak_footprint_bytes", cap)):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "watchdog"):
+                    path.write_text(json.dumps({**valid, key: value}))
+                    evaluator.validate_memory_watchdog_receipt(*args, bounded_composition=True)
+
+    def test_guard_memory_warning_cannot_apply_to_first_enrolment_or_parallel_jobs(self):
+        with patch.object(sys, "platform", "darwin"), patch.object(runner, "tool_environment") as tools:
+            self.reference.return_value = {"mode": "first-release-enrolment"}
+            for reference in (None, Path("same-source")):
+                with self.subTest(reference=reference), self.assertRaisesRegex(ValueError, "release comparison"):
+                    runner.qualify(None, None, reference, "candidate-reference",
+                                   memory_limit_bytes=1024**3, bounded_composition=True)
+            tools.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "one Cargo job"):
+            runner.guarded_mac_command([], None, cwd=None, env={"CARGO_BUILD_JOBS": "2"},
+                                       timeout=5, stdout=None, stderr=None,
+                                       memory_limit_bytes=1024**3, bounded_composition=True)
+
     def test_selected_mac_cap_reaches_every_command_category(self):
         import guard_cargo_memory as guard
         receipt = dict(reason="command-exited", returncode=0, command_returncode=0,
@@ -1653,6 +1712,9 @@ class RunnerTests(unittest.TestCase):
                         metadata_path.write_text(json.dumps(altered))
                         with self.subTest(mode=mode, cap=wrong), self.assertRaisesRegex(ValueError, "ceilings"):
                             runner.validate_interleaved_capture(directory, protocol)
+                    replace_json(metadata_path, {**metadata, "bounded_composition": True})
+                    with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "ceilings"):
+                        runner.validate_interleaved_capture(directory, protocol)
                     replace_json(metadata_path, metadata)
             for bad in (rows[:-1], rows[:2] + rows[4:6] + rows[2:4] + rows[6:],
                         [{**row, "capture_sha256": "0" * 64} for row in rows],
@@ -1734,6 +1796,7 @@ class RunnerTests(unittest.TestCase):
 
         class Monitor:
             memory_limit_bytes = 2 * 1024**3
+            bounded_composition = False
 
             def run(self, _command, destination, _cwd, _env):
                 destination.parent.mkdir(parents=True, exist_ok=True)

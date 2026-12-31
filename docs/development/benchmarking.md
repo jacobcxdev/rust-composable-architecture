@@ -359,6 +359,21 @@ The first command checks the required tool versions, including the checkout's [c
 The second guards preparation and measurement and runs both comparisons in one capture.
 Require `passed: true` in the combined `complete.json` and matching guard receipts.
 
+By default, a macOS memory warning stops the comparison.
+If previous measurements show that each command and its children fit within one GiB, you can opt into a bounded comparison.
+Keep the same inputs and use a new output directory:
+
+```sh
+scripts/qualify-composition-performance.sh --mode candidate-reference \
+  --memory-limit-gib 1 --allow-memory-warning "$output" "$referenceCheckout"
+```
+
+This option requires a published reference and one Cargo job. It applies to both comparisons, including preparation and diagnostics.
+The watchdog waits 100 milliseconds between checks. It stops on critical or unknown pressure, at one GiB of measured process memory, or below five GiB of estimated host headroom.
+It records the highest pressure and lowest headroom it observed. Memory can grow between checks, and the estimate includes file-backed pages that may not be immediately available.
+This is not a hard memory cap. Use an isolated machine for an unfamiliar build.
+The option changes neither the workloads nor the pass criteria. A stopped run remains incomplete.
+
 Each comparison starts with the same 20 paired blocks for every workload.
 After validating every block, the controller compares the median of the first 20 candidate observations with the limit from the first 20 `reference-b` observations.
 Cold builds, descendant cancellation, and concurrent senders stop there. Direct reduction, both scope cases, both combine arities, effect mapping, and keyed routing continue to 192 fresh process pairs each.

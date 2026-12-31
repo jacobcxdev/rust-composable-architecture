@@ -344,6 +344,7 @@ def validate_aa_evidence(value, protocol, controller, host, *, capture=None,
         path / "diagnostics", ("reference-b", "reference-a"), protocol,
         metadata.get("memory_watchdog_sha256"),
         metadata.get("memory_limit_bytes"),
+        bounded_composition=metadata.get("bounded_composition", False),
     )
     if windows:
         if windows_complete is not None:
@@ -612,12 +613,15 @@ def stop_owned_process(process):
 
 def guarded_mac_command(command, destination, *, cwd, env, timeout, stdout, stderr,
                         observe=None, observe_interval=1, memory_limit_bytes=8 * 1024**3,
-                        admission_wait_seconds=0, readmit=None):
+                        admission_wait_seconds=0, readmit=None, bounded_composition=False):
     """Keep one owner for the measured group and retain its memory-safety receipt."""
+    evidence.validate_mac_memory_limit(memory_limit_bytes)
+    if bounded_composition and env.get("CARGO_BUILD_JOBS") != "1":
+        raise ValueError("bounded composition requires one Cargo job")
+
     # Keep POSIX-only imports out of the Windows controller.
     import guard_cargo_memory as guard
 
-    evidence.validate_mac_memory_limit(memory_limit_bytes)
     if evidence._sha256(Path(guard.__file__)) != guard.SOURCE_SHA256:
         raise ValueError("the loaded memory watchdog source changed")
     try:
@@ -630,6 +634,7 @@ def guarded_mac_command(command, destination, *, cwd, env, timeout, stdout, stde
             command, cwd=cwd, env=env, probe=probe, timeout=timeout,
             stdout=stdout, stderr=stderr, observe=observe, observe_interval=observe_interval,
             memory_limit=memory_limit_bytes, admission_wait_seconds=admission_wait_seconds, readmit=readmit,
+            bounded_composition=bounded_composition,
         )
     if evidence._sha256(Path(guard.__file__)) != guard.SOURCE_SHA256:
         receipt.update(reason="watchdog-source-changed", returncode=125)
@@ -686,11 +691,13 @@ def busy_percent(before, after):
 
 
 class HostMonitor:
-    def __init__(self, directory, protocol, *, memory_limit_bytes=8 * 1024**3, first_release=False):
+    def __init__(self, directory, protocol, *, memory_limit_bytes=8 * 1024**3, first_release=False,
+                 bounded_composition=False):
         self.directory = directory
         self.protocol = protocol
         self.memory_limit_bytes = evidence.validate_mac_memory_limit(memory_limit_bytes)
         self.first_release = first_release
+        self.bounded_composition = bounded_composition
         self.process_deadline = None
         self.directory.mkdir(parents=True, exist_ok=True)
 
@@ -842,6 +849,7 @@ class HostMonitor:
                     observe=lambda: self.sample(f"during:{destination.name}", active=True),
                     observe_interval=self.protocol["quiescence"]["process_monitor_interval_seconds"],
                     memory_limit_bytes=self.memory_limit_bytes,
+                    bounded_composition=self.bounded_composition,
                     **({"admission_wait_seconds": evidence.FIRST_RELEASE_MEMORY_ADMISSION_SECONDS,
                         "readmit": lambda until: self.idle(f"readmit:{destination.name}", admission_deadline=until)}
                        if self.first_release else {}),
@@ -1324,6 +1332,11 @@ def prepare_pair_capture(protocol, budget, mode, staging, targets, reference, co
                  if measured_subject is not None else {})
     staging.mkdir()
     targets.mkdir()
+    protection = {}
+    if evidence.is_current_mac_protocol(protocol):
+        protection["memory_limit_bytes"] = monitor.memory_limit_bytes
+        if monitor.bounded_composition:
+            protection["bounded_composition"] = True
     write_json(staging / "inputs.json", {
         "mode": mode, "reference_kind": reference_kind, "recorded_at": now(), "controller": controller,
         "subject": subject, **({} if absolute_only else {"control": control}), "host": host, "input_hashes": hashes,
@@ -1331,8 +1344,7 @@ def prepare_pair_capture(protocol, budget, mode, staging, targets, reference, co
         **({"measured_subject": measured_subject} if measured_subject is not None else {}),
         "tools": {name: {"path": path, "sha256": evidence._sha256(Path(path))}
                   for name, path in tools.items()},
-        **({"memory_limit_bytes": monitor.memory_limit_bytes}
-           if evidence.is_current_mac_protocol(protocol) else {}),
+        **protection,
     })
     with (staging / "protocol.json").open("xb") as copied_protocol:
         copied_protocol.write(protocol_path(protocol).read_bytes())
@@ -1389,8 +1401,7 @@ def prepare_pair_capture(protocol, budget, mode, staging, targets, reference, co
         **revisions,
         "subject_lock_sha256": subject["hashes"]["Cargo.lock"],
         "qualification_script_sha256": evidence._sha256(Path(__file__)),
-        **({"memory_watchdog_sha256": evidence._sha256(ROOT / "scripts/guard_cargo_memory.py"),
-            "memory_limit_bytes": monitor.memory_limit_bytes}
+        **({"memory_watchdog_sha256": evidence._sha256(ROOT / "scripts/guard_cargo_memory.py"), **protection}
            if evidence.is_current_mac_protocol(protocol) else {}),
         "evaluator_script_sha256": evidence._sha256(
             ROOT / "scripts/composition_performance.py"
@@ -1439,6 +1450,7 @@ def capture_diagnostics(capture, protocol, env, monitor):
         staging / "diagnostics", tuple(roles.values()), protocol,
         metadata.get("memory_watchdog_sha256"),
         metadata.get("memory_limit_bytes"),
+        bounded_composition=metadata.get("bounded_composition", False),
     )
 
 
@@ -1826,6 +1838,7 @@ def validate_interleaved_capture(directory, protocol):
         if evidence.is_current_mac_protocol(protocol) and any(
                 type(record.get("memory_limit_bytes")) is not int
                 or record["memory_limit_bytes"] != manifest["memory_limit_bytes"]
+                or record.get("bounded_composition", False) is not manifest.get("bounded_composition", False)
                 for record in (inputs, metadata)):
             raise ValueError("interleaved capture memory ceilings differ")
     rows = [json.loads(line) for line in (directory / "blocks.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -2039,6 +2052,7 @@ def capture_first_release_resources(staging, output, protocol, controller, host,
 
 def qualify(output, staging, reference, mode, aa_evidence=None, *, platform_name="macos",
             windows_complete=False, memory_limit_bytes=8 * 1024**3, experimental_rank=False,
+            bounded_composition=False,
             subject=None, expected_controller=None, expected_subject=None, single_look=False, two_look=False):
     native_release_reference.require_current_selection()
     if mode != "candidate-reference" or aa_evidence is not None:
@@ -2059,6 +2073,9 @@ def qualify(output, staging, reference, mode, aa_evidence=None, *, platform_name
         raise ValueError("canonical qualification requires arm64 macOS")
     selection = native_release_reference.composition_reference()
     first_mac = mac_absolute_only(selection, reference, windows=windows)
+    if bounded_composition and (windows or selection["mode"] != "release-comparison"
+                                or memory_limit_bytes != 1024**3):
+        raise ValueError("warning pressure requires a one-GiB Mac release comparison")
     if first_mac and "CARGO_BUILD_BUILD_DIR" in os.environ:
         raise ValueError("an external Cargo build directory is not permitted in first-release qualification")
     if reference is None and not first_mac:
@@ -2139,7 +2156,8 @@ def qualify(output, staging, reference, mode, aa_evidence=None, *, platform_name
                               compiler_telemetry=tools["compiler_telemetry"],
                               **({"experimental_rank": True} if experimental_rank else {}),
                               **({"complete": True} if windows_complete else {})) if windows
-               else HostMonitor(staging / "telemetry", protocol, memory_limit_bytes=memory_limit_bytes, first_release=first_mac))
+               else HostMonitor(staging / "telemetry", protocol, memory_limit_bytes=memory_limit_bytes,
+                                first_release=first_mac, bounded_composition=bounded_composition))
     monitor.idle("initial", sustained=True)
     env.update(CARGO_PROFILE_BENCH_DEBUG="false", CARGO_PROFILE_BENCH_LTO="false",
                CARGO_PROFILE_BENCH_STRIP="true")
@@ -2175,6 +2193,7 @@ def qualify(output, staging, reference, mode, aa_evidence=None, *, platform_name
                          for block in range(1, len(evidence.timing_schedule(protocol, **schedule_options)) + 1)
                          for item in evidence.interleaved_mode_order(protocol, block, **schedule_options)],
             **({"memory_limit_bytes": monitor.memory_limit_bytes} if not windows else {}),
+            **({"bounded_composition": True} if bounded_composition else {}),
         })
         capture_hash = evidence._sha256(staging / "capture.json")
         for capture in captures.values():
@@ -2288,6 +2307,8 @@ def main():
     parser.add_argument("--expected-subject", metavar="COMMIT", help="externally pinned full measured product commit")
     parser.add_argument("--memory-limit-gib", type=int, choices=range(1, 9),
                         help="Mac qualification ceiling in GiB, from 1 to 8; default: 8")
+    parser.add_argument("--allow-memory-warning", action="store_true",
+                        help="allow warning pressure only for Mac release comparisons with --memory-limit-gib 1")
     parser.add_argument(
         "--mode",
         choices=(
@@ -2306,6 +2327,8 @@ def main():
     parser.add_argument("reference", nargs="?")
     args = parser.parse_args()
     try:
+        if args.allow_memory_warning and args.memory_limit_gib != 1:
+            raise ValueError("--allow-memory-warning requires --memory-limit-gib 1")
         if args.verify_first_release_absolute:
             if any((args.output, args.reference, args.windows_complete, args.aa_evidence, args.experimental_rank,
                     args.verify_experimental_rank, args.experimental_single_look, args.experimental_two_look,
@@ -2425,7 +2448,8 @@ def main():
                 **look,
                 **({"subject": args.subject, "expected_controller": args.expected_controller,
                     "expected_subject": args.expected_subject} if args.experimental_rank else {}),
-                **({"memory_limit_bytes": (args.memory_limit_gib or 8) * 1024**3}
+                **({"memory_limit_bytes": (args.memory_limit_gib or 8) * 1024**3,
+                    "bounded_composition": args.allow_memory_warning}
                    if args.platform == "macos" else {}),
             )
     except (ValueError, OSError, subprocess.SubprocessError) as error:
