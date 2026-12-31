@@ -139,6 +139,16 @@ pub(super) enum Tracking<Id> {
     Packed(DeferredEntries<Id>),
 }
 
+impl<Id> Tracking<Id> {
+    /// Only packed snapshots retain reservations outside the ID index.
+    fn packed_mut(&mut self) -> Option<&mut DeferredEntries<Id>> {
+        match self {
+            Self::Packed(entries) => Some(entries),
+            Self::Installed | Self::Indexed => None,
+        }
+    }
+}
+
 /// Selects a lifetime without lending the snapshot across a callback.
 pub(super) enum Route<Id> {
     /// A child whose lifetime already has a registry record.
@@ -199,16 +209,18 @@ impl<Id: Clone> DeferredEntries<Id> {
             .checked_sub(previous)
             .and_then(|n| usize::try_from(n).ok())
             && count < states.len()
-            && let Some(page) = states.entries.get_range(states.len() - count - 1..)
-            && page
+        {
+            let page = &states.entries[states.len() - count - 1..];
+            if page
                 .values()
                 .map(|entry| entry.revision)
                 .eq(previous..=last)
-        {
-            for (index, (id, entry)) in page.iter().enumerate().skip(1) {
-                self.push(id, entry.revision, page.len() - index, scopes);
+            {
+                for (index, (id, entry)) in page.iter().enumerate().skip(1) {
+                    self.push(id, entry.revision, page.len() - index, scopes);
+                }
+                return true;
             }
-            return true;
         }
 
         // A gap can also come from an edit on another clone. Honour it
@@ -245,7 +257,8 @@ impl<Id: Clone> DeferredEntries<Id> {
         let block = &mut self.rows[position];
         let token = block.at(offset).token;
         block.remove(offset);
-        if block.ids.is_empty() && last != 0 {
+        // Removing the final row uses clear, which keeps one reusable block.
+        if block.ids.is_empty() {
             self.rows.remove(position);
         }
         context.leave_entry(token);
@@ -310,7 +323,7 @@ impl<Id: Eq + Hash + Clone + Send + Sync + 'static> KeyedSnapshot<Id> {
         collection: ScopeToken,
         previous: &CollectionStamp,
     ) -> bool {
-        let Tracking::Packed(entries) = &mut self.tracking else {
+        let Some(entries) = self.tracking.packed_mut() else {
             return false;
         };
         if states.is_empty() {
@@ -368,9 +381,10 @@ impl<Id: Eq + Hash + Clone + Send + Sync + 'static> KeyedSnapshot<Id> {
     /// Reuses the ordinary ID index when positions diverge. Indexing does not
     /// require installing dormant scopes, even after an arbitrary bulk edit.
     fn index(&mut self) {
-        let Tracking::Packed(entries) = &mut self.tracking else {
-            return;
-        };
+        let entries = self
+            .tracking
+            .packed_mut()
+            .expect("only packed snapshots need an index");
         let count = entries.rows.iter().map(|block| block.ids.len()).sum();
         self.entries.reserve_exact(count);
         for (id, Installation { revision, token }) in entries.rows.drain(..).flat_map(Block::drain)
@@ -400,12 +414,13 @@ impl<Id> DeferredEntries<Id> {
     }
 
     /// Check the public position first, then the original run after a move.
-    /// If a block has shrunk, its successors still need no new index.
+    /// The index comes from the reconciled state or the matching removal.
+    /// A move can change which row occupies it, but the position still exists.
     fn position(&self, mut index: usize, revision: u64) -> Option<(usize, usize)> {
         if let Some(location) = self.hint(index, revision) {
             return Some(location);
         }
-        let first = self.rows.front()?.first.revision;
+        let first = self.rows[0].first.revision;
         if let Some(original) = revision
             .checked_sub(first)
             .and_then(|n| usize::try_from(n).ok())
@@ -413,13 +428,16 @@ impl<Id> DeferredEntries<Id> {
         {
             return Some(location);
         }
-        for (position, block) in self.rows.iter().enumerate() {
+        let mut blocks = self.rows.iter().enumerate();
+        loop {
+            let (position, block) = blocks
+                .next()
+                .expect("the snapshot contains the selected row");
             if index < block.ids.len() {
                 return (block.at(index).revision == revision).then_some((position, index));
             }
             index -= block.ids.len();
         }
-        None
     }
 }
 

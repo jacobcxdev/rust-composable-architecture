@@ -205,6 +205,10 @@ Removal can preserve order or swap in the last entry.
 The collection itself does not require `Id: Clone` or `State: Clone`.
 If an ID already exists, `try_insert` returns the unused ID and state in `DuplicateId`.
 
+Choose an ID that stays stable, such as a document number. Put editable data, such as the title, in the row.
+If you write your own ID type, do not change how it compares or hashes while any collection holds it.
+To change a row's ID, remove the row and insert it again. Even if the IDs compare equal, the new child's effects use the new ID.
+
 If you know how many rows to expect, start with `KeyedState::with_capacity(count)`.
 This avoids repeated growth while loading the rows. It does not limit how many you can add.
 If you no longer need spare space after a large change, `shrink_to_fit` can release it.

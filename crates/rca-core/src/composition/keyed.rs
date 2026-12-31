@@ -27,6 +27,8 @@ use crate::{Effect, KeyedActionPath, KeyedStatePath, ReduceContext, Reducer};
 mod codec;
 mod deferred;
 #[cfg(test)]
+ordinary_test_items! { mod detached_id_tests; }
+#[cfg(test)]
 ordinary_test_items! { mod retirement_tests; }
 mod operations;
 #[doc(inline)]
@@ -136,8 +138,6 @@ enum Edit {
         from: u64,
         /// Otherwise its snapshot must match the structure before removal.
         before_removal: u64,
-        /// Identifies the exact child that left, independent of its old position.
-        insertion: u64,
     },
     /// Same children in a different order.
     Reorder(u64),
@@ -627,12 +627,9 @@ where
                 entry.insert_hashed_nocheck(hash, id, Entry { revision, state });
                 let previous = self.structure.revision;
                 let edit = match self.structure.edit {
-                    Edit::Remove {
-                        from, insertion, ..
-                    } => Edit::AppendAfterRemoval {
+                    Edit::Remove { from, .. } => Edit::AppendAfterRemoval {
                         from: previous,
                         before_removal: from,
-                        insertion,
                     },
                     _ => Edit::Append(previous),
                 };
@@ -1119,20 +1116,71 @@ impl ActiveEntry {
             seen_epoch: epoch,
         }
     }
+}
 
-    /// Marks live membership and retires a changed insertion before replacement.
+impl<Id: Eq + Hash + Clone + 'static> KeyedSnapshot<Id> {
+    /// Keeps a surviving insertion, or retires it before mounting its replacement.
     fn refresh(
         &mut self,
+        mut index: usize,
+        id: &Id,
         stamp: BorrowedEntryStamp<'_>,
         same_lineage: bool,
-        epoch: u64,
         node: Option<&ScopeNodeId>,
         context: &mut ReduceContext<'_>,
     ) {
-        self.seen_epoch = epoch;
-        if !same_lineage || self.revision != stamp.revision {
-            context.leave_entry(self.token);
-            *self = Self::new(stamp, epoch, node, context);
+        loop {
+            let active = &mut self.entries[index];
+            if same_lineage && active.revision == stamp.revision {
+                active.seen_epoch = self.epoch;
+                return;
+            }
+            context.leave_entry(active.token);
+            if deferred::eligible::<Id>() {
+                // Equal built-in scalars have identical values and stable hashes.
+                *active = ActiveEntry::new(stamp, self.epoch, node, context);
+                return;
+            }
+
+            // After removal, a shared ID may change its hash or even become
+            // equal to a surviving sibling. Remove it by position, then look
+            // up the current ID again before assigning a new lifetime.
+            let (mut cached, _) = self
+                .entries
+                .swap_remove_index(index)
+                .expect("the matched entry is still present");
+            let hash = self.entries.hasher().hash_one(id);
+            match self
+                .entries
+                .raw_entry_mut_v1()
+                .from_key_hashed_nocheck(hash, id)
+            {
+                RawEntryMut::Occupied(next) => {
+                    // Restore retirement order and follow the matching slot
+                    // through the move. A detached ID could change again, so
+                    // do not call the user's equality function a second time.
+                    let next = next.index();
+                    let last = self.entries.len() - 1;
+                    self.entries.move_index(index.min(last), last);
+                    index = if next == index {
+                        last
+                    } else {
+                        next - usize::from(next > index)
+                    };
+                }
+                RawEntryMut::Vacant(slot) => {
+                    // Pending effects must keep their own copy of the old ID.
+                    if let Some(owned) = Arc::get_mut(&mut cached) {
+                        *owned = id.clone();
+                    } else {
+                        cached = Arc::new(id.clone());
+                    }
+                    let active = ActiveEntry::new(stamp, self.epoch, node, context);
+                    slot.insert_hashed_nocheck(hash, cached, active);
+                    self.entries.swap_indices(index, self.entries.len() - 1);
+                    return;
+                }
+            }
         }
     }
 }
@@ -1355,28 +1403,27 @@ fn reconcile_one_edit<Id: Eq + Hash + Clone + Send + Sync + 'static, ChildState>
             revision: from,
         })
     };
+    let appended = || {
+        states
+            .entry_stamps()
+            .next_back()
+            .expect("an append records the newly inserted final entry")
+    };
     match states.structure.edit {
         Edit::Append(from) | Edit::AppendAfterRemoval { from, .. } if follows(from) => {
-            if let Some((id, stamp)) = states.entry_stamps().next_back() {
-                context.with_scope(structural_token, |context| {
-                    reconcile_entry(id, stamp, true, context, snapshot, node);
-                });
-                return true;
-            }
+            let (id, stamp) = appended();
+            context.with_scope(structural_token, |context| {
+                reconcile_entry(id, stamp, true, context, snapshot, node);
+            });
+            return true;
         }
-        Edit::AppendAfterRemoval {
-            before_removal,
-            insertion,
-            ..
-        } if follows(before_removal) => {
-            // A matching ID alone cannot authorise reuse. Retire the old
-            // lifetime before mounting the replacement, just as a full scan does.
-            if let Some((id, stamp)) = states.entry_stamps().next_back()
-                && let Some(active) = snapshot.entries.get_mut(id)
-                && active.revision == insertion
-            {
+        Edit::AppendAfterRemoval { before_removal, .. } if follows(before_removal) => {
+            // The snapshot matches the exact pre-removal membership. An append
+            // cannot duplicate a survivor, so only the removed ID can match.
+            let (id, stamp) = appended();
+            if let Some(index) = snapshot.entries.get_index_of(id) {
                 context.with_scope(structural_token, |context| {
-                    active.refresh(stamp, true, snapshot.epoch, node, context);
+                    snapshot.refresh(index, id, stamp, true, node, context);
                 });
                 return true;
             }
@@ -1388,10 +1435,12 @@ fn reconcile_one_edit<Id: Eq + Hash + Clone + Send + Sync + 'static, ChildState>
             index,
             insertion,
         } if follows(from) => {
-            // A move or swap can leave the cache in a different order.
-            if let Some((_, active)) = snapshot.entries.get_index(index)
-                && active.revision == insertion
-            {
+            // A move or swap can change the cache order, but not its length.
+            let (_, active) = snapshot
+                .entries
+                .get_index(index)
+                .expect("the pre-removal snapshot contains every former position");
+            if active.revision == insertion {
                 context.leave_entry(active.token);
                 snapshot.entries.shift_remove_index(index);
                 return true;
@@ -1412,35 +1461,32 @@ fn reconcile_entry<Id: Eq + Hash + Clone + Send + Sync + 'static>(
     entry_node: Option<&ScopeNodeId>,
 ) {
     let epoch = snapshot.epoch;
-    if snapshot.entries.len() <= 1 {
-        // IndexMap skips hashing for empty and singleton lookups.
-        if let Some(active) = snapshot.entries.get_mut(id) {
-            active.refresh(stamp, same_lineage, epoch, entry_node, context);
-        } else {
-            let active = ActiveEntry::new(stamp, epoch, entry_node, context);
-            let previous = snapshot.entries.insert(Arc::new(id.clone()), active);
-            debug_assert!(
-                previous.is_none(),
-                "missing active ID checked before insertion"
-            );
+    if snapshot.entries.is_empty() {
+        let active = ActiveEntry::new(stamp, epoch, entry_node, context);
+        snapshot.entries.insert(Arc::new(id.clone()), active);
+        return;
+    }
+    // Preserve the hash-free singleton hit. On a miss, reserve the vacant
+    // slot before cloning: Clone can change an already removed key.
+    if snapshot.entries.len() == 1
+        && let Some(index) = snapshot.entries.get_index_of(id)
+    {
+        snapshot.refresh(index, id, stamp, same_lineage, entry_node, context);
+        return;
+    }
+    let hash = snapshot.entries.hasher().hash_one(id);
+    match snapshot
+        .entries
+        .raw_entry_mut_v1()
+        .from_key_hashed_nocheck(hash, id)
+    {
+        RawEntryMut::Occupied(entry) => {
+            let index = entry.index();
+            snapshot.refresh(index, id, stamp, same_lineage, entry_node, context);
         }
-    } else {
-        // Larger lookups already hash; retain that hash for a cold insertion.
-        let hash = snapshot.entries.hasher().hash_one(id);
-        match snapshot
-            .entries
-            .raw_entry_mut_v1()
-            .from_key_hashed_nocheck(hash, id)
-        {
-            RawEntryMut::Occupied(entry) => {
-                entry
-                    .into_mut()
-                    .refresh(stamp, same_lineage, epoch, entry_node, context);
-            }
-            RawEntryMut::Vacant(entry) => {
-                let active = ActiveEntry::new(stamp, epoch, entry_node, context);
-                entry.insert_hashed_nocheck(hash, Arc::new(id.clone()), active);
-            }
+        RawEntryMut::Vacant(entry) => {
+            let active = ActiveEntry::new(stamp, epoch, entry_node, context);
+            entry.insert_hashed_nocheck(hash, Arc::new(id.clone()), active);
         }
     }
 }
@@ -2471,6 +2517,41 @@ mod tests {
         assert_eq!(scopes.leave(third).len(), 1);
         assert!(scopes.is_current(first));
         assert_eq!(scopes.leave(first).len(), 1);
+    }
+
+    #[test]
+    fn an_equal_replacement_reuses_only_an_exclusive_id_slot() {
+        let first = PanicCloneId::stable(1);
+        let mut rows = KeyedState::from_iter([(first.clone(), ())]);
+        let mut lifecycle = KeyedLifecycle::new();
+        let mut dependencies = DependencyValues::new();
+        let (_owner, mut scopes) = ScopeRegistry::for_test();
+        let mut transitions = crate::store::scope::ScopeTransitionBatch::default();
+        let mut context = ReduceContext::new(
+            &mut dependencies, MonotonicInstant::ZERO, &mut scopes, &mut transitions,
+        );
+        let select = |snapshot: &KeyedSnapshot<PanicCloneId>| snapshot.active(&first).unwrap().0;
+        let (_, retained) = lifecycle.reconcile_with(&rows, &mut context, select);
+
+        // A pending effect still holds the old ID. Replacing the row must not
+        // mutate that ID or ask it to clone itself.
+        rows.remove(&first).unwrap();
+        first.panic_on_clone.store(true, Ordering::Relaxed);
+        let second = PanicCloneId::stable(1);
+        rows.insert(second.clone(), ());
+        let (_, current) = lifecycle.reconcile_with(&rows, &mut context, select);
+        assert!(Arc::ptr_eq(&retained.panic_on_clone, &first.panic_on_clone));
+        assert!(Arc::ptr_eq(&current.panic_on_clone, &second.panic_on_clone));
+        let slot = Arc::as_ptr(&current);
+        drop(current);
+
+        // With no outstanding effect the cache owns this slot exclusively.
+        rows.remove(&second).unwrap();
+        let third = PanicCloneId::stable(1);
+        rows.insert(third.clone(), ());
+        let (_, current) = lifecycle.reconcile_with(&rows, &mut context, select);
+        assert_eq!(Arc::as_ptr(&current), slot);
+        assert!(Arc::ptr_eq(&current.panic_on_clone, &third.panic_on_clone));
     }
 
     #[test]
