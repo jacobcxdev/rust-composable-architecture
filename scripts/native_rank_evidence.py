@@ -8,13 +8,47 @@ import re
 import subprocess
 
 
-PROTOCOL = "windows-native-rank-experiment-v2"
+PROTOCOL = "windows-native-rank-experiment-v3"
+TIMING_DECISION = "ordered-median-bounds-two-look-v3"
 SHORT_BUDGET_PROTOCOL = "windows-native-rank-short-budget-v3"
 RESULT = "experimental-rank-result.json"
 SHORT_BUDGET_RESULT = "experimental-short-budget-result.json"
 RULES = Path(__file__).with_name("native_performance_rows.jq")
 RULE_BYTES = RULES.read_bytes()
 VERIFIER_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+# Capture and replay use the same Windows schedule, signed with this verifier.
+# Keep the original rejection at rank six. To pass at the first look, require
+# rank 17 instead of 16, reserving error probability for the second look.
+TIMING_PREFIX = '''
+def windows_rank_prefix($mode; $missing; $control):
+  def timing($look):
+    . as $row
+    | native_row_v2($row; true; null;
+        {normal: ($missing | native_order_padding(infinite)), allocation: [0]}; true; false; $look)
+    | . as $r
+    | {decision, limit: native_regression_limit, inconclusive_metrics,
+       timing_bounds: (.timing_bounds | with_entries(.value.estimate = $r[.key]))}
+      + (if $r.decision == "regression" then
+           {lower_bounds: ([$r.regressed_metrics[] as $m
+             | {key: $m, value: ($r.timing_bounds[$m].lower // $r[$m])}] | from_entries)}
+         else {} end);
+  if $mode != "normal" or $control or .scenario == "deterministic/budget" then
+    native_timing_prefix($mode; $missing; $control)
+  elif (.pairs.normal | length) == 192 then timing("extended")
+  else native_timing_prefix($mode; $missing; false) as $fixed
+    | if $missing > 0 then
+        if $fixed.decision != "pass" or timing("first").decision == "pass" then $fixed
+        else {decision:"continue"} end
+      else timing("first") as $first
+        | (if $fixed.decision == "regression" then $fixed + {timing_bounds:$first.timing_bounds}
+           else $first end)
+        | .timing_bounds |= with_entries(. as $m | $fixed.timing_bounds[$m.key] as $old
+            | .value.lower = $old.lower | .value.lower_rank = $old.lower_rank)
+      end
+  end;
+'''
 
 
 def _digest(data):
@@ -28,10 +62,11 @@ def _same(left, right):
 
 def row_bounds(jq, scenario, pairs, planned, *, short_budget=False, timing_bounds=False, same_source=False):
     """Use both real order strata and the full comparison's metric directions."""
-    query = RULE_BYTES.decode("utf-8") + '''
+    query = RULE_BYTES.decode("utf-8") + TIMING_PREFIX + '''
       . as $row
       | def missing($mode; $data):
-          ($row.planned[$mode] / 2) as $target
+          (if $mode == "normal" and $row.planned.normal == 192 and ($data | length) <= 42
+           then 21 else $row.planned[$mode] / 2 end) as $target
           | if $row.short_budget then
               ["reference-candidate", "candidate-reference"]
               | map(. as $order | {key: ., value: ($target - ([$data[] | select(.order == $order)] | length))})
@@ -39,7 +74,7 @@ def row_bounds(jq, scenario, pairs, planned, *, short_budget=False, timing_bound
             else $target - ($data|length)/2 end;
       def bound(limit):
         ($row.pairs | with_entries(.value = (missing(.key; .value) | native_order_padding(limit)))) as $unseen
-        | native_row_with_unseen($row; true; null; $unseen)
+        | native_row_with_unseen($row; true; null; $unseen; $row.planned.normal == 192)
         | . as $result | [.gated_metrics[] | {key: ., value: ($result[.] | if isinfinite then null else . end)}]
         | from_entries;
       def look($mode; $drop):
@@ -47,10 +82,14 @@ def row_bounds(jq, scenario, pairs, planned, *, short_budget=False, timing_bound
         | if ([$data[].order] | unique | length) < 2 then
               if $row.timing_bounds then {decision:"continue"} else {monitor:true} end
           else ($row | .pairs = ({normal:[], allocation:[]} | .[$mode]=$data))
-          | if $row.timing_bounds then native_timing_prefix($mode; missing($mode; $data); $row.control)
+          | if $row.timing_bounds then windows_rank_prefix($mode; missing($mode; $data); $row.control)
             else native_prefix_check($mode; missing($mode; $data)) end end;
+      def checks($mode):
+        if $mode == "normal" and $row.planned.normal == 192 then
+          {current:look($mode;0), first:look($mode;192-42), previous:look($mode;192-40)}
+        else {current:look($mode;0), previous:look($mode;if $row.short_budget then 1 else 2 end)} end;
       [bound(0), bound(infinite), native_regression_limit,
-       (["normal","allocation"] | map(. as $m | {key:$m, value:{current:look($m;0),previous:look($m;if $row.short_budget then 1 else 2 end)}})
+       (["normal","allocation"] | map(. as $m | {key:$m, value:checks($m)})
                                 | from_entries)]'''
     run = subprocess.run([str(jq), "-c", query],
                          input=json.dumps({"scenario": scenario, "pairs": pairs, "planned": planned,
@@ -157,8 +196,8 @@ def _check_cohort(capture, cohort, source, source_hash):
 def _inputs(output, capture, short_budget=False):
     data = (output / "inputs.json").read_bytes()
     inputs = json.loads(data)
-    if inputs.get("protocol") == "windows-native-rank-experiment-v1":
-        raise ValueError("legacy point-estimate receipt: replay using its original controller; it cannot qualify this method")
+    if inputs.get("protocol") in ("windows-native-rank-experiment-v1", "windows-native-rank-experiment-v2"):
+        raise ValueError("legacy receipt: replay using its original controller; it cannot qualify this method")
     source_bytes = (output / "source-build.json").read_bytes()
     source = json.loads(source_bytes)
     capture.validate_metadata(source)
@@ -177,7 +216,7 @@ def _inputs(output, capture, short_budget=False):
             or any(meta[field] != cohort[field] for field in ("compiler", "cargo", "rustc_commit"))
             or meta["configuration"] != capture.CONFIGURATION
             or method["aggregation"] != "geometric mean of order-stratified paired medians"
-            or (not short_budget and (method.get("timing_decision") != capture.TIMING_DECISION
+            or (not short_budget and (method.get("timing_decision") != TIMING_DECISION
                                       or method.get("timing_rules_sha256") != _digest(RULE_BYTES)))
             or not _same(method["normal_repetitions"], 42)
             or not _same(method["allocation_repetitions"], 6)
@@ -229,9 +268,15 @@ def build_rank_result(output, capture, jq, *, short_budget=False):
     for index, scenario in enumerate(scenarios):
         hashes = {}
         planned = {"normal": 10 if scenario == "deterministic/budget" else 42, "allocation": 6}
+        extendable = not short_budget and not same_source and planned["normal"] == 42
+        maxima = dict(planned, normal=192) if extendable else planned
         pairs = {mode: _pairs(raw, capture, scenario, index, mode, maximum, hashes, short_budget)
-                 for mode, maximum in planned.items()}
+                 for mode, maximum in maxima.items()}
         observed = {mode: len(data) for mode, data in pairs.items()}
+        if observed["normal"] > 42:
+            if observed["normal"] != 192:
+                raise ValueError(f"incomplete timing extension: {scenario}")
+            planned = maxima
         rejected = proof is not None and index == proof["row_index"]
         required = ("normal",) if rejected and proof["mode"] == "normal" else planned.keys()
         if any(observed[mode] < 2 for mode in required):
@@ -244,6 +289,13 @@ def build_rank_result(output, capture, jq, *, short_budget=False):
                 raise ValueError(f"observations continued beyond a decisive prefix: {scenario}/{mode}")
         row = {"scenario": scenario, "observed_pairs": observed, "planned_pairs": planned,
                "raw_sha256": _seal(hashes)}
+        if extendable:
+            if observed["normal"] == 192:
+                row["first_look"] = modes["normal"]["first"]
+                if row["first_look"]["decision"] != "inconclusive":
+                    raise ValueError(f"timing extension after a decisive result: {scenario}")
+            elif modes["normal"]["current"]["decision"] == "inconclusive":
+                raise ValueError(f"missing timing extension: {scenario}")
         if short_budget:
             row.update(lower_bounds=lower, upper_bounds=upper)
         else:
@@ -271,7 +323,7 @@ def build_rank_result(output, capture, jq, *, short_budget=False):
                 decision = "reject"
                 normal_pass = modes["normal"]["current"] == {"monitor": False}
             else:
-                expected_proof.update(method=capture.TIMING_DECISION, verdict=verdict)
+                expected_proof.update(method=TIMING_DECISION, verdict=verdict)
                 stopped = verdict["decision"] in ("regression", "inconclusive")
                 decision = "reject" if verdict["decision"] == "regression" else verdict["decision"]
                 normal_pass = modes["normal"]["current"]["decision"] == "pass"

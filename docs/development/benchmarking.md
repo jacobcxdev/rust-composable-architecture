@@ -412,7 +412,17 @@ python -B scripts/capture-windows-performance.py --verify-experimental-rank $nat
 
 The full runtime comparison requires all [54 workloads](../../benches/performance/scenarios.txt). A conclusive rejection stops the capture, so a failed result need not contain later workloads.
 For each workload, the collector can stop sampling once the remaining permitted observations cannot change the decision.
-The limits are 42 normal pairs, ten pairs for the scheduler-budget workload, and six pairs for allocations.
+For comparisons with a previous release, start with 42 normal pairs. The scheduler budget keeps its ten pairs. Allocations keep their six.
+For the other workloads, sort the timing ratios in each launch order. At 42 pairs, rank 6 of 21 still sets the lower bound for rejection.
+Passing requires the stricter upper bound at rank 17 rather than 16. These bounds use the same 1.10 limit.
+
+Only if timing is inconclusive and the other normal checks pass, continue the same capture to 192 pairs.
+Keep the first 42 pairs for CPU, task polls, and memory. Use all 192 for timing, with ranks 37 and 60 of 96 per order.
+There is no intermediate decision or third check. Do not extend an old capture, a rejection, or a same-source control.
+Replay checks the original decision before it accepts the extra pairs.
+
+With independent samples from the same distribution in each order, the two checks together bound the risk of a false pass
+at 1.282% per order, below the previous 1.331%. Keeping the original rejection rule gives a separate false rejection bound of 2.252% per order.
 Require `numerical_decision: pass`. A successful replay of a failing result is not a pass.
 
 **Composition.** Set `subject` and `referenceCheckout` to the clean candidate and reference checkout paths. Preserve Git line endings in both (`core.autocrlf=false`).

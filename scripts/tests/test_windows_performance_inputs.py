@@ -40,8 +40,8 @@ class WindowsPerformanceInputs(unittest.TestCase):
                  for s in self.sources[1:]]
         self.build = dict(candidate=roles[0], reference=roles[1], toolchain=self.tc)
         self.meta = dict(self.host, cohort=dict(self.host, qualification_script_sha256="7" * 64),
-                         method={"timing_decision": "ordered-median-bounds-v2", "timing_rules_sha256": "8" * 64})
-        self.rank = dict(protocol="windows-native-rank-experiment-v2", rank_rules_sha256="8" * 64,
+                         method={"timing_decision": "ordered-median-bounds-two-look-v3", "timing_rules_sha256": "8" * 64})
+        self.rank = dict(protocol="windows-native-rank-experiment-v3", rank_rules_sha256="8" * 64,
                          rank_verifier_sha256="9" * 64)
         self.native_mode = "release-comparison"
         self.capture = dict(experiment={"method": "finite-rank-v5"}, reference_kind="release-comparison",
@@ -90,6 +90,8 @@ class WindowsPerformanceInputs(unittest.TestCase):
 
     def test_rank_method_and_rules_must_match_the_signed_controller(self):
         for obj, field, value in ((self.rank, "protocol", "windows-native-rank-experiment-v1"),
+                                  (self.rank, "protocol", "windows-native-rank-experiment-v2"),
+                                  (self.meta["method"], "timing_decision", "ordered-median-bounds-v2"),
                                   (self.rank, "rank_verifier_sha256", "0" * 64),
                                   (self.rank, "rank_rules_sha256", "0" * 64),
                                   (self.meta["method"], "timing_decision", "point-estimate"),

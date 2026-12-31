@@ -84,8 +84,8 @@ def check_inputs(native, composition, support, controller, subject, reference):
     require(meta["cohort"]["qualification_script_sha256"] == git_blob_hash(controller, "scripts/capture-windows-performance.py"),
             "native capture script differs from selected controller")
     method = meta["method"]
-    require(native_result.get("protocol") == native_inputs.get("protocol") == "windows-native-rank-experiment-v2"
-            and method.get("timing_decision") == "ordered-median-bounds-v2"
+    require(native_result.get("protocol") == native_inputs.get("protocol") == "windows-native-rank-experiment-v3"
+            and method.get("timing_decision") == "ordered-median-bounds-two-look-v3"
             and method.get("timing_rules_sha256") == native_inputs.get("rank_rules_sha256")
             == git_blob_hash(controller, "scripts/native_performance_rows.jq")
             and native_inputs.get("rank_verifier_sha256") == git_blob_hash(controller, "scripts/native_rank_evidence.py"),

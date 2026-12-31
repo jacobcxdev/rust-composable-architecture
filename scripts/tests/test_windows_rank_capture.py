@@ -27,7 +27,7 @@ class RankCaptureTests(unittest.TestCase):
         self.calls = []
 
     def collect(self, *, reject=False, budget_p99=None, candidate_p99=None, experimental_rank=True,
-                first_launch=None, via_rank_cli=False, **kwargs):
+                first_launch=None, via_rank_cli=False, poll_multiplier=None, **kwargs):
         clock = 1000
         def run(command, stem, env, *_):
             nonlocal clock
@@ -51,6 +51,8 @@ class RankCaptureTests(unittest.TestCase):
                         v["latency_ns"]["p99"] = budget_p99(int(stem.name.rsplit("-", 1)[1]))
                 if candidate_p99 and key == "candidate_normal":
                     v["latency_ns"]["p99"] = candidate_p99(int(stem.name.rsplit("-", 1)[1]))
+                if poll_multiplier and key == "candidate_normal":
+                    v["task_wakes"] *= poll_multiplier(int(stem.name.rsplit("-", 1)[1]))
                 if reject and key.startswith("candidate"):
                     v["task_wakes"] *= 2
                 if "RCA_DHAT_FILE" in env:
@@ -159,9 +161,9 @@ class RankCaptureTests(unittest.TestCase):
         self.assertEqual([r["scenario"] for r in result["rows"]], self.names)
         for r in result["rows"]:
             name = r["scenario"]
-            # A 21-pair order must establish its 16th timing rank. Memory-only
+            # A 21-pair order must establish its 17th timing rank. Memory-only
             # rows still bound its 11th rank; the budget needs all five launches.
-            normal = 10 if name == "deterministic/budget" else 32
+            normal = 10 if name == "deterministic/budget" else 34
             expected = {"normal": 22 if name in self.capture.SHUTDOWN_LIVE_LIMITS else normal,
                         "allocation": 2 if name in self.capture.SHUTDOWN_LIVE_LIMITS else 4}
             self.assertEqual(r["observed_pairs"], expected)
@@ -220,6 +222,47 @@ class RankCaptureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stored rank decision"):
                 rank.verify_rank_result(self.out, self.capture, jq)
 
+    def test_timing_extension_keeps_both_orders_and_freezes_other_costs(self):
+        self.names = ["observation/fanout/64"]
+        with patch.object(self.capture, "load_scenarios", return_value=self.names):
+            # Five high pairs per order: the old 16th rank would pass.
+            # The 17th needs more data. Later polls cannot change the first 42.
+            result = self.collect(candidate_p99=lambda n: 36 if n <= 10 else 30,
+                                  poll_multiplier=lambda n: 2 if n > 42 else 1)
+            self.assertEqual(result["numerical_decision"], "pass")
+            row, = result["rows"]
+            self.assertEqual(row["observed_pairs"], {"normal": 192, "allocation": 4})
+            self.assertEqual(row["first_look"]["decision"], "inconclusive")
+            self.assertEqual(row["first_look"]["timing_bounds"]["p99_ratio"]["upper_rank"], 17)
+            final = row["mode_decisions"]["normal"]["timing_bounds"]["p99_ratio"]
+            self.assertEqual((final["pairs_per_order"], final["lower_rank"], final["upper_rank"]), (96, 37, 60))
+            self.assertEqual(row["possible_final_point_bounds"]["upper"]["task_wakes_ratio"], 1)
+            rank = self.capture.load_rank_evidence()
+            self.assertEqual(rank.verify_rank_result(self.out, self.capture, shutil.which("jq")), result)
+            # Make the first look pass at exactly 42. Update both the pair and
+            # the process output so replay has to check the sampling decision.
+            for role, suffix in (("candidate", "stdout"), ("pair", "json")):
+                path = self.out / "raw" / f"{role}-normal-00-01.{suffix}"
+                value = json.loads(path.read_bytes())
+                (value if role == "candidate" else value["candidate"])["latency_ns"]["p99"] = 30
+                path.write_text(json.dumps(value))
+            with self.assertRaisesRegex(ValueError, "decisive"):
+                rank.build_rank_result(self.out, self.capture, shutil.which("jq"))
+            for path in (self.out / "raw").glob("*-normal-00-19[12].*"):
+                path.unlink()
+            with self.assertRaisesRegex(ValueError, "extension"):
+                rank.build_rank_result(self.out, self.capture, shutil.which("jq"))
+
+    def test_first_look_rejection_cannot_be_rescued_by_more_pairs(self):
+        self.names = ["observation/fanout/64"]
+        with patch.object(self.capture, "load_scenarios", return_value=self.names):
+            # Sixteen high pairs per order already put rank six above 1.10.
+            result = self.collect(candidate_p99=lambda n: 36 if 10 < n <= 42 else 30)
+            self.assertEqual(result["numerical_decision"], "reject")
+            self.assertEqual(result["rows"][0]["observed_pairs"], {"normal": 42, "allocation": 0})
+            timing = result["rows"][0]["mode_decisions"]["normal"]["timing_bounds"]["p99_ratio"]
+            self.assertEqual((timing["lower_rank"], timing["upper_rank"]), (6, 17))
+
     def test_control_waits_for_both_edges_of_the_repeatability_band(self):
         self.names = ["observation/fanout/64"]
         self.binaries, self.meta = self.fixture.capture_inputs(same_source=True)
@@ -246,6 +289,7 @@ class RankCaptureTests(unittest.TestCase):
         with patch.object(self.capture, "load_scenarios", return_value=self.names):
             result = self.collect(candidate_p99=lambda n: 36 if (n - 1) % 4 < 2 else 30)
             self.assertEqual(result["numerical_decision"], "inconclusive")
+            self.assertEqual(result["rows"][0]["observed_pairs"], {"normal": 192, "allocation": 0})
             self.assertFalse(result["qualification"])
             rank = self.capture.load_rank_evidence()
             jq = shutil.which("jq")
@@ -258,6 +302,11 @@ class RankCaptureTests(unittest.TestCase):
             report.write_text(json.dumps(dict(result, numerical_decision="pass")))
             with self.assertRaisesRegex(ValueError, "stored rank decision"):
                 rank.verify_rank_result(self.out, self.capture, jq)
+            for path in (self.out / "raw").glob("*-normal-00-*"):
+                if int(path.stem.rsplit("-", 1)[1].split(".")[0]) > 42:
+                    path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing timing extension"):
+                rank.build_rank_result(self.out, self.capture, jq)
 
     def test_reversible_timing_bounds_do_not_stop_on_a_favourable_prefix(self):
         self.names = ["observation/fanout/64"]
@@ -268,8 +317,8 @@ class RankCaptureTests(unittest.TestCase):
             self.assertNotEqual(outcome.exception.code, 0)
             rank = self.capture.load_rank_evidence()
             result = json.loads((self.out / rank.RESULT).read_bytes())
-            self.assertEqual(result["numerical_decision"], "inconclusive")
-            self.assertGreater(result["rows"][0]["observed_pairs"]["normal"], 22)
+            self.assertEqual(result["numerical_decision"], "reject")
+            self.assertEqual(result["rows"][0]["observed_pairs"]["normal"], 192)
             self.assertEqual(rank.verify_rank_result(self.out, self.capture, shutil.which("jq")), result)
 
     def test_original_protocol_requires_original_controller(self):
