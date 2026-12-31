@@ -19,6 +19,9 @@ This file records notable changes to RCA.
   Each effect still runs separately. You can still cancel the whole action and wait for its work to end.
 - A caller can reuse the storage for a queued reply as soon as it takes the result.
   The Store never reuses the result itself.
+- When readers request the latest value, the Store skips repeated checks of unchanged root observations.
+  After a read from one of several observations, an idle shared Store briefly checks for another request before it sleeps.
+  Cancelling an observation still releases its selector, even if the reader wakes and runs the Store immediately.
 - Fixed a missed wake when a sender failed during admission. If a second wake panics during shutdown, guarded callbacks now preserve the original failure.
 - When a full queue has room again, a waiting sender can now enqueue its message before removing its listener.
   The new `EventListener::is_notified` method in `rca-event-listener` checks whether that listener received a notification without consuming it.

@@ -790,6 +790,9 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
 
     /// Waits for admission or control, resetting the budget only on an actual pending poll.
     async fn wait_without_timers(&mut self, timer_free_turns: &mut usize) -> WaitOutcome {
+        // Consume the hint even if another command is ready. After a yield,
+        // pause, or timed turn, the reader has already had a chance to run.
+        let handoff = self.observations.take_handoff() && *timer_free_turns != 0;
         if self.control.epoch() != self.control_epoch {
             return WaitOutcome::Continue;
         }
@@ -804,6 +807,9 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
                     before_listener();
                 }
                 let listener = self.control.host_wait();
+                if handoff {
+                    self.control.await_handoff();
+                }
                 if self.control.epoch() != self.control_epoch {
                     return WaitOutcome::Continue;
                 }
@@ -1408,7 +1414,7 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action> + 'static>
         let previous = self.control_epoch;
         self.control_epoch = self.control.epoch();
         let mut check_handles = self.control_epoch != previous;
-        if !self.observations.is_empty() {
+        if self.observations.needs_cleanup(check_handles) {
             self.observations.remove_inactive();
             // Dropping a selector can release the last handle. Check the
             // counter again without taking the next control pass's work.
@@ -2507,6 +2513,64 @@ ordinary_test_items! {
             );
             assert_eq!(actor.commit_version, 0);
             assert!(actor.before_untimed_listener.is_none());
+        }
+
+        /// Arming the host clears the notification but must not hide a cancellation.
+        #[test]
+        fn observation_handoff_retires_a_cancelled_selector_before_the_next_command() {
+            use crate::observation::TakeReply;
+            use crate::store::observation::new_take;
+
+            let (mut actor, ingress) = launch_actor(Effect::none(), Runtime::new(TestDriver));
+            let signal = ObservationSignal::new(Arc::downgrade(&actor.control));
+            let (register, mut registered) = new_registration(|(): &()| (), signal);
+            let turn = actor.process_released_command(Command::Observation(register));
+            assert!(actor.launch(turn));
+            let id = registered.try_recv().unwrap().unwrap().id;
+
+            let other = ObservationSignal::new(Arc::downgrade(&actor.control));
+            let capture = Arc::new(());
+            let held = Arc::clone(&capture);
+            let (register, mut registered) = new_registration(
+                move |(): &()| {
+                    std::hint::black_box(&held);
+                },
+                Arc::clone(&other),
+            );
+            let turn = actor.process_released_command(Command::Observation(register));
+            assert!(actor.launch(turn));
+            registered.try_recv().unwrap().unwrap();
+            actor.observations.publish(&(), 1, &mut actor.handles);
+            let (take, mut taken) = new_take::<(), ()>(id);
+            let turn = actor.process_released_command(Command::Observation(take));
+            assert!(actor.launch(turn));
+            assert!(matches!(taken.try_recv(), Ok(Some(TakeReply::Value { version: 1, .. }))));
+
+            let (reply, mut receive) = crate::store::command::commit_channel();
+            let admission = Arc::clone(&ingress);
+            actor.before_untimed_listener = Some(Box::new(move || {
+                admission.try_send(Command::Action(ActionCommand::external((), reply))).unwrap();
+                assert!(other.deactivate());
+            }));
+            let mut turns = 17;
+            assert!(matches!(
+                actor.wait_without_timers(&mut turns).now_or_never(),
+                Some(WaitOutcome::Continue)
+            ));
+            assert_eq!(turns, 17);
+            assert!(!actor.observations.take_handoff());
+            assert_eq!(actor.commit_version, 0);
+            assert!(matches!(receive.try_recv(), Ok(None)));
+            assert_eq!(Arc::strong_count(&capture), 2);
+            drop(actor.process_control());
+            assert_eq!(Arc::strong_count(&capture), 1);
+
+            assert!(matches!(
+                actor.wait_without_timers(&mut turns).now_or_never(),
+                Some(WaitOutcome::Continue)
+            ));
+            assert_eq!(actor.commit_version, 1);
+            assert!(matches!(receive.try_recv(), Ok(Some(Ok(_)))));
         }
 
         /// Checks admission after the final epoch read without requiring another actor poll.

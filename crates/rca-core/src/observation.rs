@@ -57,13 +57,11 @@ pub(crate) struct ObservationSignal {
 }
 
 /// Requests actor cleanup after the consumer wake, including during unwinding.
-struct NotifyControlOnDrop<'a>(&'a Weak<ControlWake>);
+struct NotifyControlOnDrop(Arc<ControlWake>);
 
-impl Drop for NotifyControlOnDrop<'_> {
+impl Drop for NotifyControlOnDrop {
     fn drop(&mut self) {
-        if let Some(control) = self.0.upgrade() {
-            control.notify();
-        }
+        self.0.wake_after_change();
     }
 }
 
@@ -91,7 +89,12 @@ impl ObservationSignal {
     pub(crate) fn deactivate(&self) -> bool {
         let was_active = self.active.swap(false, Ordering::AcqRel);
         if was_active {
-            let _notify_control = NotifyControlOnDrop(&self.control);
+            // The consumer may drive the actor synchronously. Publish the
+            // change first, but keep the actor wake after the consumer wake.
+            let _notify_control = self.control.upgrade().map(|control| {
+                control.record_change();
+                NotifyControlOnDrop(control)
+            });
             self.changed.notify(usize::MAX);
         }
         was_active
@@ -422,6 +425,66 @@ mod tests {
 
     use crate::test_support as support;
     use crate::{Effect, Reduce, Store};
+
+    // A consumer can drive the actor from its own wake before the caller
+    // returns. That control pass must already see the cancellation.
+    #[test]
+    fn observer_cleanup_is_visible_inside_the_consumer_wake() {
+        use std::sync::Weak;
+        use std::task::{Wake, Waker};
+
+        struct Consumer {
+            store: Store<usize, ()>,
+            actor: Mutex<crate::RuntimeFuture>,
+            capture: Weak<()>,
+        }
+
+        impl Wake for Consumer {
+            fn wake(self: Arc<Self>) {
+                let capture = Weak::clone(&self.capture);
+                let mut read = std::pin::pin!(self.store.read(move |_| capture.upgrade().is_none()));
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(read.as_mut().poll(&mut context).is_pending());
+                assert!(self.actor.lock().unwrap().as_mut().poll(&mut context).is_pending());
+                assert!(matches!(read.now_or_never(), Some(Ok(true))));
+            }
+        }
+
+        let runtime = support::ManualRuntime::new();
+        let store = Store::new(
+            7,
+            Reduce::new(|_: &mut usize, (): &(), _| Effect::none()),
+            runtime.runtime(),
+        );
+        let mut actor = runtime.take_only_queued_task();
+        let capture = Arc::new(());
+        let weak = Arc::downgrade(&capture);
+        let mut values = {
+            let mut registration = std::pin::pin!(store.observe(move |state| {
+                std::hint::black_box(&capture);
+                *state
+            }));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(registration.as_mut().poll(&mut context).is_pending());
+            assert!(actor.as_mut().poll(&mut context).is_pending());
+            registration.now_or_never().unwrap().unwrap()
+        };
+        assert_eq!(values.next().now_or_never(), Some(Some(7)));
+
+        let waker = Waker::from(Arc::new(Consumer {
+            store,
+            actor: Mutex::new(actor),
+            capture: Weak::clone(&weak),
+        }));
+        let waiting = {
+            let mut next = std::pin::pin!(values.next());
+            next.as_mut().poll(&mut Context::from_waker(&waker)).is_pending()
+        };
+        assert!(waiting);
+        assert!(weak.upgrade().is_some());
+        drop(values);
+        assert!(weak.upgrade().is_none());
+    }
 
     // Closed demand has no further use for its boxed command or weak ingress.
     #[test]

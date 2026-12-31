@@ -286,8 +286,6 @@ pub(crate) trait ErasedObservation<State> {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     /// Identifies the structural scope whose retirement closes this entry.
     fn scope(&self) -> ScopeToken;
-    /// Checks optional facade liveness without invoking its selector.
-    fn handle_is_active(&self) -> bool;
     /// Borrows weak facade authority for exact-child validation before projection.
     fn handle(&self) -> Option<&WeakHandleScope>;
     /// Projects a validated value, dropping superseded output before notifying consumers.
@@ -346,10 +344,6 @@ where
         self.scope
     }
 
-    fn handle_is_active(&self) -> bool {
-        self.handle.as_ref().is_none_or(WeakHandleScope::is_active)
-    }
-
     fn handle(&self) -> Option<&WeakHandleScope> {
         self.handle.as_ref()
     }
@@ -383,6 +377,10 @@ pub(crate) struct ObservationRegistryCore<State, Entry: ?Sized + ErasedObservati
     entries: HashMap<ObservationId, Box<Entry>>,
     /// Prevents stale take commands from selecting a later registration.
     next_id: u64,
+    /// A projected handle can expire without advancing the actor's control epoch.
+    may_have_handles: bool,
+    /// A reader taking one value may immediately request another subscription.
+    follow_up: bool,
     /// Records the borrowed state input without implying ownership of it.
     state: std::marker::PhantomData<fn(&State)>,
 }
@@ -393,6 +391,8 @@ impl<State, Entry: ?Sized + ErasedObservation<State>> ObservationRegistryCore<St
         Self {
             entries: HashMap::new(),
             next_id: 0,
+            may_have_handles: false,
+            follow_up: false,
             state: std::marker::PhantomData,
         }
     }
@@ -435,15 +435,30 @@ impl<State, Entry: ?Sized + ErasedObservation<State>> ObservationRegistryCore<St
         });
     }
 
+    /// Root observations need a sweep only on a lifecycle change. A child
+    /// projection can expire during validation with no change to that epoch.
+    pub(crate) fn needs_cleanup(&self, control_changed: bool) -> bool {
+        !self.entries.is_empty() && (control_changed || self.may_have_handles)
+    }
+
+    /// Allows one bounded handoff before parking after a read in a group.
+    pub(crate) fn take_handoff(&mut self) -> bool {
+        std::mem::take(&mut self.follow_up) && self.entries.len() > 1
+    }
+
     /// Releases cancelled or expired entries without running their user projections.
     pub(crate) fn remove_inactive(&mut self) {
+        let mut has_handles = false;
         self.entries.retain(|_, entry| {
-            let active = entry.is_active() && entry.handle_is_active();
+            let handle = entry.handle();
+            let active = entry.is_active() && handle.is_none_or(WeakHandleScope::is_active);
+            has_handles |= active && handle.is_some();
             if !active {
                 entry.close();
             }
             active
         });
+        self.may_have_handles = has_handles;
     }
 
     /// Counts actor-owned entries for deterministic test inspection.
@@ -459,6 +474,7 @@ impl<State, Entry: ?Sized + ErasedObservation<State>> ObservationRegistryCore<St
             .next_id
             .checked_add(1)
             .expect("observation ID space exhausted");
+        self.may_have_handles |= entry.handle().is_some();
         let previous = self.entries.insert(id, entry);
         debug_assert!(previous.is_none(), "observation ID must be unique");
         id
@@ -575,7 +591,10 @@ impl<State: 'static> ObservationRegistry<State> {
 
     /// Takes a Shared value through the common typed-slot implementation.
     fn take<Value: Send + 'static>(&mut self, id: ObservationId) -> TakeReply<Value> {
-        self.take_entry::<Value>(id)
+        let reply = self.take_entry::<Value>(id);
+        // A Local reader cannot start another read while its actor is running.
+        self.follow_up = matches!(reply, TakeReply::Value { .. });
+        reply
     }
 }
 
@@ -985,7 +1004,7 @@ mod tests {
 
     struct CountedObservation {
         entry: ObservationEntry<usize, usize>,
-        scope_reads: Arc<AtomicUsize>,
+        registry_reads: Arc<AtomicUsize>,
     }
 
     impl ErasedObservation<usize> for CountedObservation {
@@ -994,12 +1013,8 @@ mod tests {
         }
 
         fn scope(&self) -> ScopeToken {
-            self.scope_reads.fetch_add(1, Ordering::Relaxed);
+            self.registry_reads.fetch_add(1, Ordering::Relaxed);
             self.entry.scope()
-        }
-
-        fn handle_is_active(&self) -> bool {
-            self.entry.handle_is_active()
         }
 
         fn handle(&self) -> Option<&WeakHandleScope> {
@@ -1016,6 +1031,7 @@ mod tests {
         }
 
         fn is_active(&self) -> bool {
+            self.registry_reads.fetch_add(1, Ordering::Relaxed);
             self.entry.is_active()
         }
 
@@ -1025,44 +1041,47 @@ mod tests {
     }
 
     #[test]
-    fn empty_scope_closure_does_not_visit_observations() {
+    fn idle_control_and_empty_scope_closure_do_not_visit_observations() {
         let mut visits = Vec::new();
-        for count in [0_u64, 1, 1_024] {
+        for count in [0_u64, 1, 64, 1_024] {
             let scope = ScopeRegistry::for_test().1.root();
             let mut registry = ObservationRegistry::new();
-            let scope_reads = Arc::new(AtomicUsize::new(0));
+            let registry_reads = Arc::new(AtomicUsize::new(0));
             let selections = Arc::new(AtomicUsize::new(0));
-            for id in 0..count {
+            for _ in 0..count {
                 let selected = Arc::clone(&selections);
-                registry.entries.insert(
-                    ObservationId::new(id),
-                    Box::new(CountedObservation {
-                        entry: ObservationEntry {
-                            scope,
-                            handle: None,
-                            selector: Box::new(move |state| {
-                                selected.fetch_add(1, Ordering::Relaxed);
-                                *state
-                            }),
-                            policy: PublishPolicy::always(),
-                            slot: ObservationSlot {
-                                value: None,
-                                version: 0,
-                            },
-                            signal: ObservationSignal::new(Weak::new()),
+                registry.insert_entry(Box::new(CountedObservation {
+                    entry: ObservationEntry {
+                        scope,
+                        handle: None,
+                        selector: Box::new(move |state| {
+                            selected.fetch_add(1, Ordering::Relaxed);
+                            *state
+                        }),
+                        policy: PublishPolicy::always(),
+                        slot: ObservationSlot {
+                            value: None,
+                            version: 0,
                         },
-                        scope_reads: Arc::clone(&scope_reads),
-                    }),
-                );
+                        signal: ObservationSignal::new(Weak::new()),
+                    },
+                    registry_reads: Arc::clone(&registry_reads),
+                }));
             }
 
             registry.close_scopes(&ScopeTransitionBatch::default());
+            for _ in 0..count {
+                if registry.needs_cleanup(false) {
+                    registry.remove_inactive();
+                }
+            }
 
-            visits.push(scope_reads.load(Ordering::Relaxed));
+            visits.push(registry_reads.load(Ordering::Relaxed));
             assert_eq!(selections.load(Ordering::Relaxed), 0);
             assert_eq!(registry.entries.len() as u64, count);
             registry.publish(&7, 1, &mut HandleRegistry::new());
             assert_eq!(selections.load(Ordering::Relaxed) as u64, count);
+            assert!(!registry.take_handoff());
             for id in 0..count {
                 assert!(matches!(
                     registry.take::<usize>(ObservationId::new(id)),
@@ -1071,9 +1090,16 @@ mod tests {
                         value: 7
                     }
                 ));
+                assert_eq!(registry.take_handoff(), count > 1);
+                assert!(!registry.take_handoff(), "the hint applies to one wait");
+                assert!(matches!(
+                    registry.take::<usize>(ObservationId::new(id)),
+                    TakeReply::Empty { version: 1 }
+                ));
+                assert!(!registry.take_handoff());
             }
         }
-        assert_eq!(visits, [0, 0, 0]);
+        assert_eq!(visits, [0, 0, 0, 0]);
     }
 
     #[test]
