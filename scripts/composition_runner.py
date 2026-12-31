@@ -655,6 +655,36 @@ class ThermalNotNominal(ValueError):
     """The host reported elevated temperature, not a missing or invalid reading."""
 
 
+def mac_cpu_ticks():
+    """Read the four unsigned HOST_CPU_LOAD_INFO counters on macOS."""
+    from guard_cargo_memory import MacProbe
+
+    probe = MacProbe()
+    read_stats = probe.lib.host_statistics
+    read_stats.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
+                           ctypes.POINTER(ctypes.c_uint32)]
+    read_stats.restype = ctypes.c_int
+    ticks = (ctypes.c_uint32 * 4)()
+    count = ctypes.c_uint32(len(ticks))
+    host = probe.lib.mach_host_self()
+    try:
+        result = read_stats(host, 3, ticks, ctypes.byref(count))
+    finally:
+        probe.lib.mach_port_deallocate(probe.task_port, host)
+    if result or count.value != len(ticks):
+        raise OSError("could not read the complete host CPU counters")
+    return tuple(ticks)
+
+
+def busy_percent(before, after):
+    """Measure host activity across the other probes, without a separate sampling delay."""
+    user, system, idle, nice = ((end - start) % 2**32 for start, end in zip(before, after, strict=True))
+    total = user + system + idle + nice
+    if not total:
+        raise ValueError("host CPU ticks did not advance")
+    return (total - idle) * 100 / total
+
+
 class HostMonitor:
     def __init__(self, directory, protocol, *, memory_limit_bytes=8 * 1024**3, first_release=False):
         self.directory = directory
@@ -689,6 +719,8 @@ class HostMonitor:
 
         data = {"phase": phase, "active": active}
         try:
+            if not active and not self.first_release:
+                before = mac_cpu_ticks()
             data["process_snapshot"] = probe(["ps", "-axo", "pid=,ppid=,comm="])
             data["thermal_history"] = probe(["pmset", "-g", "therm"])
             data["thermal_state"] = probe(
@@ -706,10 +738,16 @@ class HostMonitor:
                 raise ValueError("current thermal state is not nominal")
             # Active samples retain load and processes. CPU samples surround each command.
             data["load"] = probe(["sysctl", "-n", "vm.loadavg"])
-            data["top"] = (
-                "" if active else probe(["top", "-l", "2", "-s", "1", "-n", "0"])
-            )
-            data["cpu_used_percent"] = None if active else evidence.parse_cpu_used_percent(data["top"])
+            if active:
+                data["top"] = ""
+                data["cpu_used_percent"] = None
+            elif self.first_release:
+                # The first-release verifier reads the original two top samples.
+                data["top"] = probe(["top", "-l", "2", "-s", "1", "-n", "0"])
+                data["cpu_used_percent"] = evidence.parse_cpu_used_percent(data["top"])
+            else:
+                data["cpu_ticks"] = [before, mac_cpu_ticks()]
+                data["cpu_used_percent"] = busy_percent(*data["cpu_ticks"])
             data["load_average_1m"] = evidence.parse_load_average_1m(data["load"])
             admitted = evidence.validate_quiescence_sample(
                 self.protocol,
@@ -946,15 +984,21 @@ class WindowsMonitor(HostMonitor):
             })
 
 
+def _scheduled_workload(protocol, block, key, workloads):
+    if evidence.is_current_mac_protocol(protocol) and block > evidence.timing_block_cap(key, protocol=protocol):
+        return False
+    return workloads is None or key in workloads
+
+
 def execute_pairs(protocol, roots, executables, targets, paired, cargo, env, monitor, *,
                   blocks=None, workloads=None, experimental_rank=False, isolate_build_dir=False):
     if experimental_rank and "CARGO_BUILD_BUILD_DIR" in env:
         raise ValueError("ambient Cargo build directory is not permitted in rank capture")
-    schedule = enumerate(evidence.seeded_order_schedule(protocol), 1) if blocks is None else blocks
+    schedule = enumerate(evidence.timing_schedule(protocol), 1) if blocks is None else blocks
     for block, order in schedule:
         monitor.idle(f"block-{block:02d}", sustained=True)
         for scenario in protocol["runtime"]["gated_scenarios"]:
-            if workloads is not None and f"runtime/{scenario}" not in workloads:
+            if not _scheduled_workload(protocol, block, f"runtime/{scenario}", workloads):
                 continue
             for role in order.split("-"):
                 destination = (
@@ -979,7 +1023,7 @@ def execute_pairs(protocol, roots, executables, targets, paired, cargo, env, mon
                 )
                 evidence.validate_isolated_transcript(destination, scenario)
         for fixture in protocol["compile"]["fixtures"]:
-            if workloads is not None and f"compile/{fixture}" not in workloads:
+            if not _scheduled_workload(protocol, block, f"compile/{fixture}", workloads):
                 continue
             for role in order.split("-"):
                 target = targets / f"compile-{fixture}-{block:02d}-{role}"
@@ -1015,7 +1059,7 @@ def execute_interleaved_pairs(protocol, captures, cargo, env, monitor, directory
     capture_hash = evidence._sha256(directory / "capture.json")
     sealed = {mode: [] for mode in captures}
     with (directory / "blocks.jsonl").open("x", encoding="utf-8") as transcript:
-        for block, order in enumerate(evidence.seeded_order_schedule(protocol), 1):
+        for block, order in enumerate(evidence.timing_schedule(protocol), 1):
             for mode in evidence.interleaved_mode_order(protocol, block):
                 row = {"block": block, "mode": mode, "capture_sha256": capture_hash}
                 for phase in ("start", "finish"):
@@ -1064,7 +1108,7 @@ def paired_block_hashes(directory, protocol, block, mode, workloads=None):
         for family, names in (("runtime", protocol["runtime"]["gated_scenarios"]),
                               ("compile", protocol["compile"]["fixtures"])):
             for name in names:
-                if workloads is not None and f"{family}/{name}" not in workloads:
+                if not _scheduled_workload(protocol, block, f"{family}/{name}", workloads):
                     continue
                 transcript = paired / family / name.replace("/", "__") / f"block-{block:02d}.txt"
                 paths.extend((transcript, transcript.with_suffix(".resources.json")))
@@ -1751,7 +1795,7 @@ def validate_interleaved_capture(directory, protocol):
     digest = evidence._sha256(directory / "capture.json")
     modes = ("candidate-reference", "reference-reference-aa")
     schedule = [{"block": block, "mode": mode}
-                for block in range(1, len(evidence.seeded_order_schedule(protocol)) + 1)
+                for block in range(1, len(evidence.timing_schedule(protocol)) + 1)
                 for mode in evidence.interleaved_mode_order(protocol, block)]
     if (not isinstance(manifest, dict) or manifest.get("protocol_sha256") != evidence._protocol_sha256(protocol)
             or manifest.get("reference_kind") != native_release_reference.composition_reference()["mode"]

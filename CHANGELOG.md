@@ -15,6 +15,8 @@ This file records notable changes to RCA.
   An equal ordinary ID still matches in the same scope. Children keep separate cancellation lifetimes.
 - Reduced the work needed to register delayed effects, deliver replies, and track completion.
   A single finite wait can run without building a timer index.
+  Independent effects in a large merge can wake the Store together when they finish on their first poll.
+  Each effect still runs separately. You can still cancel the whole action and wait for its work to end.
 - A caller can reuse the storage for a queued reply as soon as it takes the result.
   The Store never reuses the result itself.
 - Fixed a missed wake when a sender failed during admission. If a second wake panics during shutdown, guarded callbacks now preserve the original failure.

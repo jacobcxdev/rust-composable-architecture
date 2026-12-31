@@ -814,6 +814,9 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     #[cfg(feature = "test-util")]
     structural_terminal.mark_committed(*parts.commit_version);
     let mut launches = Launches::default();
+    // Delay only allocator work. All values, keys, and registration
+    // holds leave their wrappers before observers see the new state.
+    let mut empty_boxes = Vec::new();
     let mut register = |work: Batch<S, A, C>| match work {
         Batch::Mounted { work, scope } => {
             if let Some(work) = work {
@@ -831,21 +834,38 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
                 );
             }
         }
-        Batch::Root(work) => {
+        Batch::Root(mut work) => {
             let scope = parts.scopes.root();
-            register_root_work(
-                work,
-                &mut parts,
-                WorkOrigin {
-                    scope,
-                    lineage: &mut lineage,
-                    generations: &mut generations,
-                    operations: &operations,
-                    inherited_generations,
-                    group: None,
-                },
-                &mut launches,
-            );
+            let mut origin = WorkOrigin {
+                scope,
+                lineage: &mut lineage,
+                generations: &mut generations,
+                operations: &operations,
+                inherited_generations,
+                group: None,
+            };
+            // For a large, flat merge, release empty allocations while
+            // the sender resumes. Smaller batches cost less to free in place.
+            if let RootWork::Effect(effect) = &mut work
+                && let (Program::Merge(children), None) = effect.parts_mut()
+                && children.len() >= 512
+                && children
+                    .iter_mut()
+                    .all(|child| matches!(child.parts_mut().0, Program::Cancellable { .. }))
+            {
+                empty_boxes.reserve_exact(children.len());
+                for child in std::mem::take(children) {
+                    parts.compile_program::<A, C::Effects, _>(
+                        child,
+                        RootDelivery,
+                        origin.reborrow(),
+                        &mut launches,
+                        Some(&mut empty_boxes),
+                    );
+                }
+            } else {
+                register_root_work(work, &mut parts, origin, &mut launches);
+            }
         }
     };
     if output_work.is_empty() && initial_work.is_empty() {
@@ -896,6 +916,7 @@ fn commit_inner<S: 'static, A: 'static, C: Execution<S, A>>(
     #[cfg(feature = "test-util")]
     structural_terminal.record(Ok(()));
     reply.complete(task, caller);
+    drop(empty_boxes);
     Turn {
         flow: true,
         installation,
@@ -1150,16 +1171,32 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
     ///
     /// Cancellation and named-work brackets apply during compilation. Concrete
     /// futures are returned unpolled; concatenation retains unstarted suffixes.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive effect interpreter keeps generation and operation lifetime brackets and registration order visible"
-    )]
     pub(super) fn compile_routed<X, E, D>(
         &mut self,
         effect: E::Effect,
         delivery: D,
         origin: WorkOrigin<'_>,
         launches: &mut Launches<C::Future>,
+    ) where
+        E: EffectLeaves<X>,
+        D: Delivery<X, E, State, Action, C>,
+    {
+        self.compile_program::<X, E, D>(effect, delivery, origin, launches, None);
+    }
+
+    /// Only a root merge can pass its emptied boxes back to the commit.
+    /// A nested effect keeps its usual destruction point.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive effect interpreter keeps generation and operation lifetime brackets and registration order visible"
+    )]
+    fn compile_program<X, E, D>(
+        &mut self,
+        effect: E::Effect,
+        delivery: D,
+        origin: WorkOrigin<'_>,
+        launches: &mut Launches<C::Future>,
+        retired: Option<&mut Vec<Box<E::Effect>>>,
     ) where
         E: EffectLeaves<X>,
         D: Delivery<X, E, State, Action, C>,
@@ -1213,8 +1250,17 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                 });
                 // Only flat Runtime siblings share this immutable capture. The
                 // enclosing generation vector still owns every captured key.
-                let captured = (dense && runtime_only && !generations.is_empty())
-                    .then(|| TaskGenerations::capture(generations));
+                let captured =
+                    (dense && runtime_only).then(|| TaskGenerations::capture(generations));
+                // These siblings share one lineage. None can release a sequence,
+                // key, or named operation by itself. Only combine their first
+                // completion wakes; all tasks still launch independently.
+                let initial = (captured.is_some()
+                    && generations.is_empty()
+                    && operations.is_empty()
+                    && group.is_none())
+                .then(|| Arc::new(AtomicBool::new(false)));
+
                 for effect in effects {
                     let delivery = delivery.clone();
                     let (program, effect_scope) = effect.into_parts();
@@ -1223,12 +1269,13 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                             let task_lineage = Arc::clone(lineage.get_or_insert_with(|| {
                                 LineageState::new(Arc::downgrade(self.control))
                             }));
-                            let prepared = self.registry.prepare_captured(
+                            let mut prepared = self.registry.prepare_captured(
                                 scope,
                                 Arc::clone(&task_lineage),
                                 captured.clone(),
                                 operations,
                             );
+                            prepared.initial.clone_from(&initial);
                             self.register_prepared_leaf::<X, E, D>(
                                 &delivery,
                                 EffectLeaf::from(leaf),
@@ -1369,7 +1416,18 @@ impl<State: 'static, Action: 'static, C: Execution<State, Action>>
                         launches,
                     );
                 };
-                let sequence = match effect.into_parts() {
+                // Move the entire program and its original scope. No user
+                // data, cancellation key, or ownership remains in the box.
+                let child = if let Some(batch) = retired {
+                    let mut inner = effect;
+                    let value =
+                        std::mem::replace(&mut *inner, E::Effect::from_parts(Program::None, None));
+                    batch.push(inner);
+                    value
+                } else {
+                    *effect
+                };
+                let sequence = match child.into_parts() {
                     (Program::Send(action), None) if generations.is_empty() => {
                         register(EffectLeaf::Send(action));
                         None

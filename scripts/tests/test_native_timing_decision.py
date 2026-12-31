@@ -2,6 +2,7 @@
 
 import itertools
 import json
+from math import comb
 from pathlib import Path
 import shutil
 import subprocess
@@ -86,6 +87,26 @@ class NativeTimingDecisionTests(unittest.TestCase):
         self.assertEqual(answer["decision"], "regression")
         self.assertEqual(answer["regressed_metrics"], ["throughput_ratio"])
         self.assertAlmostEqual(answer["timing_bounds"]["throughput_ratio"]["lower"], 1.25)
+
+    def test_mac_extended_pairs_preserve_the_ordinary_rank_confidence(self):
+        # Sixty at the limit in each order suffice; one fewer cannot pass.
+        def observation(count):
+            values = [110] * count + [125] * (96 - count)
+            return row(values, values, scenario="observation/slow")
+
+        passed, uncertain, regressed = self.evaluate(
+            "native_row_comparison_v2(.; false; null)", [observation(n) for n in (60, 59, 36)])
+        self.assertEqual([r["decision"] for r in (passed, uncertain, regressed)],
+                         ["pass", "inconclusive", "regression"])
+        bounds = passed["timing_bounds"]["p99_ratio"]
+        self.assertEqual((bounds["lower_rank"], bounds["upper_rank"]), (37, 60))
+        # Compare exact binomial tails with the existing sixth rank of 21.
+        ordinary = sum(comb(21, i) for i in range(6))
+        tail = sum(comb(96, i) for i in range(bounds["lower_rank"]))
+        self.assertLessEqual(tail * 2**21, ordinary * 2**96)
+        self.assertGreater((tail + comb(96, 37)) * 2**21, ordinary * 2**96)
+        self.evaluate("native_row_comparison_v2(.; true; null)", [observation(60)], valid=False)
+        self.evaluate('native_timing_prefix("normal"; 0)', [observation(60)], valid=False)
 
     def test_uncertainty_cannot_be_waived(self):
         item = row([111] * 5, [100] + [111] * 4)

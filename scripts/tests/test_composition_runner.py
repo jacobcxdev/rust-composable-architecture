@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -609,7 +610,7 @@ class RunnerTests(unittest.TestCase):
                              parsed_counters)
 
     def test_mac_blocks_seal_both_memory_and_exit_receipts(self):
-        protocol = {"method_version": "composition-paired-v9",
+        protocol = {"method_version": evaluator.RUST100_METHOD,
                     "runtime": {"gated_scenarios": []}, "compile": {"fixtures": ["direct"]}}
         mode = "candidate-reference"
         with tempfile.TemporaryDirectory() as tmp:
@@ -1274,6 +1275,28 @@ class RunnerTests(unittest.TestCase):
                     monitor.idle("initial", sustained=True)
             self.assertEqual(sample.call_count, 1)
 
+    def test_paired_cpu_telemetry_measures_busy_ticks_and_counter_wrap(self):
+        # CPU_STATE_IDLE is the third of the four unsigned counters.
+        self.assertEqual(runner.busy_percent((0, 0, 0, 0), (20, 10, 60, 10)), 40)
+        self.assertEqual(runner.busy_percent((2**32 - 1, 0, 0, 0), (0, 0, 1, 0)), 50)
+        with self.assertRaisesRegex(ValueError, "CPU ticks"):
+            runner.busy_percent((1, 2, 3, 4), (1, 2, 3, 4))
+
+    @unittest.skipUnless(os.name == "posix", "the macOS guard requires POSIX")
+    def test_missing_cpu_counters_fail_and_release_the_host_port(self):
+        with patch("guard_cargo_memory.MacProbe") as probe:
+            host = probe.return_value
+            host.lib.mach_host_self.return_value = 27
+
+            def incomplete(port, flavour, ticks, count):
+                ctypes.cast(count, ctypes.POINTER(ctypes.c_uint32))[0] = len(ticks) - 1
+                return 0
+
+            host.lib.host_statistics.side_effect = incomplete
+            with self.assertRaisesRegex(OSError, "complete host CPU counters"):
+                runner.mac_cpu_ticks()
+            host.lib.mach_port_deallocate.assert_called_once_with(host.task_port, 27)
+
     def test_precommand_cooldown_never_restarts_a_measured_command(self):
         protocol = evaluator.load_protocol(runner.CURRENT_PROTOCOL)
         thermal = "\n".join(("Note: No thermal warning level has been recorded",
@@ -1298,6 +1321,7 @@ class RunnerTests(unittest.TestCase):
                 root = Path(tmp)
                 monitor = runner.HostMonitor(root, protocol)
                 with (patch.object(runner, "read", side_effect=probe), patch.object(runner.time, "sleep"),
+                      patch.object(runner, "mac_cpu_ticks", side_effect=[(0, 0, 0, 0), (1, 1, 2, 0)] * len(states)),
                       patch.object(runner, "guarded_mac_command", return_value={
                           "reason": "command-exited", "returncode": 0, "command_returncode": 0,
                           "cleanup_complete": True, "descendants_complete": True,
@@ -1345,19 +1369,25 @@ class RunnerTests(unittest.TestCase):
                 return thermal if command[-1] == "therm" else "Now drawing from 'AC Power'"
             return replies[command[0]]
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "read", side_effect=probe):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(runner, "read", side_effect=probe) as read,
+              patch.object(runner, "mac_cpu_ticks", side_effect=[(0, 0, 0, 0), (97, 1, 2, 0)])):
             monitor = runner.HostMonitor(Path(tmp), protocol)
             sample = monitor.sample("before")
             self.assertEqual(sample["cpu_used_percent"], 98.0)
+            self.assertEqual(sample["cpu_ticks"], [(0, 0, 0, 0), (97, 1, 2, 0)])
+            self.assertNotIn("top", [call.args[0][0] for call in read.call_args_list])
             self.assertEqual(sample["load_average_1m"], 25.0)
             self.assertEqual(sample["competing_processes"][0]["command"], "/usr/bin/swiftc")
             active = monitor.sample("during", active=True)
             self.assertIsNone(active["cpu_used_percent"])
             self.assertEqual(active["load_average_1m"], 25.0)
+            original = runner.HostMonitor(Path(tmp), protocol, first_release=True).sample("before")
+            self.assertEqual(original["top"], replies["top"])
+            self.assertEqual(original["cpu_used_percent"], 98.0)
 
-    def test_interleaved_capture_keeps_twenty_blocks_per_mode_in_fixed_order(self):
+    def test_interleaved_capture_extends_only_the_short_runtime_in_both_modes(self):
         protocol = evaluator.load_protocol(runner.CURRENT_PROTOCOL)
-        protocol["runtime"]["gated_scenarios"] = []
+        protocol["runtime"]["gated_scenarios"] = ["direct/1"]
         protocol["compile"]["fixtures"] = ["direct"]
         calls = []
 
@@ -1366,32 +1396,39 @@ class RunnerTests(unittest.TestCase):
                 pass
 
             def run(self, command, destination, cwd, env, timed=True):
-                calls.append((destination, env["CARGO_TARGET_DIR"]))
+                calls.append((command, env.get("CARGO_TARGET_DIR")))
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text("completed compile transcript")
+                destination.write_text("composition  fastest │ slowest │ median │ mean │ samples │ iters\n"
+                                       "├─ direct\n│  ╰─ 1  1 ns │ 2 ns │ 1 ns │ 1 ns │ 50 │ 50\n"
+                                       if "--bench" in command else "completed compile transcript")
                 for suffix in (".resources.json", ".memory.json", ".exit.json"):
                     destination.with_suffix(suffix).write_text("{}")
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(
-            evaluator, "seeded_order_schedule", return_value=["subject-control"] * 20
-        ):
+        with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             (directory / "capture.json").write_text("frozen capture")
             captures = {mode: {"roots": {"subject": directory, "control": directory},
-                              "executables": {}, "targets": directory / mode / "targets",
+                              "executables": {"subject": "subject", "control": "control"},
+                              "targets": directory / mode / "targets",
                               "paired": directory / mode / "paired"}
                         for mode in ("candidate-reference", "reference-reference-aa")}
             runner.execute_interleaved_pairs(protocol, captures, "/cargo", {}, Monitor(), directory)
             events = [json.loads(line) for line in (directory / "blocks.jsonl").read_text().splitlines()]
-            expected = [(block, mode, phase) for block in range(1, 21)
+            expected = [(block, mode, phase) for block in range(1, 193)
                         for mode in (("reference-reference-aa", "candidate-reference") if block % 2 else
                                      ("candidate-reference", "reference-reference-aa"))
                         for phase in ("start", "finish")]
             self.assertEqual([(row["block"], row["mode"], row["phase"]) for row in events], expected)
-            self.assertEqual(len(calls), 80)
-            self.assertEqual(len({target for _, target in calls}), 80)
+            compile_targets = [target for _, target in calls if target]
+            self.assertEqual(len(compile_targets), 80)
+            self.assertEqual(len(set(compile_targets)), 80)
+            self.assertEqual([cmd for cmd, target in calls if not target],
+                             [[role, "--bench", "--exact", "composition::direct::1"]
+                              for order in evaluator.timing_schedule(protocol) for _ in range(2)
+                              for role in order.split("-")])
             self.assertEqual(len({row["capture_sha256"] for row in events}), 1)
-            self.assertEqual(len(events[1]["sha256"]), 8)
+            self.assertEqual(len(events[1]["sha256"]), 16)
+            self.assertEqual(len(events[-1]["sha256"]), 8)
             for name, digest in events[1]["sha256"].items():
                 self.assertEqual(digest, evaluator._sha256(directory / name))
 
@@ -1476,13 +1513,13 @@ class RunnerTests(unittest.TestCase):
     def test_windows_interleaved_capture_rejects_detached_binding_order_and_missing_blocks(self):
         self.assert_interleaved_capture_bindings(runner.WINDOWS_PROTOCOL)
 
-    def test_current_mac_interleaving_binds_one_selected_cap_to_both_modes(self):
+    def test_current_mac_interleaved_capture_binds_both_modes_through_block_192(self):
         self.assert_interleaved_capture_bindings(runner.CURRENT_PROTOCOL)
 
     def assert_interleaved_capture_bindings(self, protocol_path):
         protocol = evaluator.load_protocol(protocol_path)
         mac = evaluator.is_current_mac_protocol(protocol)
-        protocol["runtime"]["gated_scenarios"] = []
+        protocol["runtime"]["gated_scenarios"] = ["direct/1"] if mac else []
         protocol["compile"]["fixtures"] = ["direct"]
         modes = ("candidate-reference", "reference-reference-aa")
         kind = self.reference.return_value["mode"]
@@ -1502,7 +1539,7 @@ class RunnerTests(unittest.TestCase):
                 runner.write_json(arm / "plan.json", evaluator.measurement_plan(protocol, mode))
                 manifest["modes"][mode] = {name: evaluator._sha256(arm / name)
                                             for name in ("inputs.json", "plan.json")}
-            manifest["schedule"] = [{"block": block, "mode": mode} for block in range(1, 21)
+            manifest["schedule"] = [{"block": block, "mode": mode} for block in range(1, 193 if mac else 21)
                                     for mode in ((modes[1], modes[0]) if block % 2 else modes)]
             runner.write_json(directory / "capture.json", manifest)
             digest = evaluator._sha256(directory / "capture.json")
@@ -1516,12 +1553,16 @@ class RunnerTests(unittest.TestCase):
             for row in rows:
                 if row["phase"] == "finish":
                     hashes = {}
+                    paths = ["compile/direct"] if row["block"] <= 20 else []
+                    if mac:
+                        paths.append("runtime/direct__1")
                     for role in ("subject", "control"):
-                        for suffix in evaluator._measurement_suffixes(protocol):
-                            name = Path(row["mode"]) / "paired" / role / "compile/direct" / f"block-{row['block']:02d}{suffix}"
-                            (directory / name).parent.mkdir(parents=True, exist_ok=True)
-                            (directory / name).write_text("measured output")
-                            hashes[str(name)] = evaluator._sha256(directory / name)
+                        for path in paths:
+                            for suffix in evaluator._measurement_suffixes(protocol):
+                                name = Path(row["mode"]) / "paired" / role / path / f"block-{row['block']:02d}{suffix}"
+                                (directory / name).parent.mkdir(parents=True, exist_ok=True)
+                                (directory / name).write_text("measured output")
+                                hashes[str(name)] = evaluator._sha256(directory / name)
                     row["sha256"] = hashes
             raw = "".join(json.dumps(row) + "\n" for row in rows)
             (directory / "blocks.jsonl").write_text(raw)
@@ -1571,7 +1612,8 @@ class RunnerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runner.validate_interleaved_capture(directory, protocol)
             (directory / "blocks.jsonl").write_text(raw)
-            sample = directory / modes[1] / "paired/subject/compile/direct/block-01.txt"
+            sample = directory / modes[1] / "paired/subject" / (
+                "runtime/direct__1/block-192.memory.json" if mac else "compile/direct/block-01.txt")
             sample.write_text("old capture substituted")
             with self.assertRaisesRegex(ValueError, "bytes changed"):
                 runner.validate_interleaved_capture(directory, protocol)
@@ -1709,7 +1751,7 @@ class RunnerTests(unittest.TestCase):
                 {},
                 Monitor(),
             )
-        self.assertEqual(len(calls), 520)
+        self.assertEqual(len(calls), 2 * (192 * 7 + 20 * 6))
         runtime = [call for call in calls if "--bench" in call[0]]
         compile_calls = [call for call in calls if "check" in call[0]]
         self.assertEqual(

@@ -109,7 +109,8 @@ TARGETS = {
         frozenset({"default", "diagnostics", "futures-stream", "local", "test-util"}),
         ("--features", "diagnostics,futures-stream,local,test-util"),
         ("clock_fixtures", "store_actor", "local_store", "effects", "terminal_unwind",
-         "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime"), include_library=False,
+         "lifecycle", "error_contracts", "debounce_throttle", "effect_send_lifetime", "effect_run_lifetime"),
+        include_library=False,
     ),
     "core-services": CaptureGroup(
         "rca-core", "crates/rca-core", "rca_core",

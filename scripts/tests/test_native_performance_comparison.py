@@ -127,7 +127,7 @@ esac
                 "timing_decision": "ordered-median-bounds-v2",
                 "timing_rules_sha256": digest((COMPARATOR.parent / "native_performance_rows.jq").read_bytes()),
                 "normal_repetitions": 42,
-                "normal_repetition_overrides": {"deterministic/budget": 10},
+                "normal_repetition_overrides": {"deterministic/budget": 10} if windows else {},
                 "allocation_repetitions": 6,
                 "pair": {"candidate_revision": CANDIDATE, "reference_revision": REFERENCE},
             },
@@ -135,6 +135,13 @@ esac
         if not windows:
             metadata["method"]["normal_repetition_overrides"].update({
                 f"shutdown/abortive/{suffix}": 10 for suffix in ("live/1", "live/8", "burst/8", "burst/64")
+            })
+            metadata["method"]["normal_repetition_overrides"].update({
+                name: 192 for name in (
+                    "independent_stores/multi/2", "independent_stores/multi/8", "payload/large_action",
+                    "observation/fanout/8", "observation/slow", "action_task/finish", "action_task/cancel",
+                    "shutdown/graceful", "shutdown/abortive",
+                )
             })
         if windows:
             metadata["resource_provider"] = "win32-process-v1"
@@ -413,8 +420,8 @@ esac
         result = self.compare(*self.evidence(True))
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_mac_refuses_short_timing_run_or_unnecessary_shutdown_override(self):
-        for scenario in ("query/multi", "shutdown/abortive/live/8"):
+    def test_mac_refuses_missing_or_unplanned_overrides(self):
+        for scenario in ("query/multi", "shutdown/abortive/live/8", "deterministic/budget", "observation/slow"):
             with self.subTest(scenario=scenario):
                 reference, candidate = self.evidence(False)
                 for document in (reference, candidate):
@@ -424,6 +431,24 @@ esac
                     else:
                         overrides[scenario] = 10
                 self.assertNotEqual(self.compare(reference, candidate).returncode, 0)
+
+    def test_mac_refuses_missing_extra_or_shortened_timing_pairs(self):
+        for scenario, count in (("observation/slow", 191), ("observation/slow", 193),
+                                ("observation/slow", 42), ("deterministic/budget", 10)):
+            with self.subTest(scenario=scenario, count=count):
+                reference, candidate = self.evidence(False)
+                for document in (reference, candidate):
+                    row = next(item for item in document["rows"] if item["scenario"] == scenario)
+                    pairs = row["pairs"]["normal"]
+                    if count > len(pairs):
+                        pairs.append(copy.deepcopy(pairs[-1]))
+                    else:
+                        del pairs[count:]
+                    if count in (42, 10):
+                        row["normal_repetitions"] = count
+                result = self.compare(reference, candidate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid performance result schema", result.stderr)
 
     def test_windows_rejects_changed_repetition_policy(self):
         for mutation in ("old-default", "missing-override", "wrong-budget", "extra-override", "mixed-policy"):
@@ -780,6 +805,7 @@ esac
 
     def test_mac_capture_rejects_forged_shutdown_lifetime_before_publication(self):
         script = (ROOT / "scripts/qualify-performance.sh").read_text()
+        plan = script[script.index("ordinary_pairs="):script.index("record_normal() {")]
         start = script.index("validate_rows() {")
         function = script[start:script.index("\n}\n", start) + 3]
         scenarios = (self.root / "benches/performance/scenarios.txt").read_text().splitlines()
@@ -799,10 +825,8 @@ esac
                     next(item for item in candidate["rows"] if item["scenario"] == "shutdown/graceful")["shutdown_lifetime"] = None
                 path = self.root / "capture-rows.jsonl"
                 path.write_text("\n".join(json.dumps(item) for item in candidate["rows"]))
-                result = subprocess.run(["bash", "-c", function + '\nvalidate_rows "$1"', "capture-test", str(path)],
-                                        env=dict(os.environ, expected_scenarios=json.dumps(scenarios),
-                                                 ordinary_pairs="42",
-                                                 short_pairs=json.dumps(candidate["metadata"]["method"]["normal_repetition_overrides"])),
+                result = subprocess.run(["bash", "-c", plan + function + '\nvalidate_rows "$1"', "capture-test", str(path)],
+                                        cwd=ROOT, env=dict(os.environ, expected_scenarios=json.dumps(scenarios)),
                                         text=True, capture_output=True, check=False)
                 self.assertEqual(result.returncode == 0, mutation is None, result.stderr)
 

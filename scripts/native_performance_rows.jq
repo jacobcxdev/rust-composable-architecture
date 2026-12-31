@@ -1,6 +1,15 @@
 # Shared numerical gates only. Release acceptance also needs full cohort validation.
 def native_regression_limit: 1.10;
 
+# Fix the launch count before capture. No row can request extra pairs at replay.
+def native_mac_pair_overrides:
+  {"shutdown/abortive/live/1": 10, "shutdown/abortive/live/8": 10,
+   "shutdown/abortive/burst/8": 10, "shutdown/abortive/burst/64": 10,
+   "independent_stores/multi/2": 192, "independent_stores/multi/8": 192,
+   "payload/large_action": 192, "observation/fanout/8": 192, "observation/slow": 192,
+   "action_task/finish": 192, "action_task/cancel": 192,
+   "shutdown/graceful": 192, "shutdown/abortive": 192};
+
 def median:
   sort as $values
   | ($values | length) as $count
@@ -126,14 +135,18 @@ def native_lower_rank($n):
     | .rank
   else error("expected 5 to 21 independent launch pairs in each order") end;
 
-def native_timing_bounds($pairs; $padding; $metric):
+def native_timing_bounds($pairs; $padding; $metric; $extended):
   def ratios($order):
     ([$pairs[] | select(.order == $order) | native_timing_ratio($metric)]
      + ($padding | if type == "array" then . else .[$order] end)) | sort;
   ratios("reference-candidate") as $ab | ratios("candidate-reference") as $ba
   | ($ab | length) as $n
   | if ($ba | length) != $n then error("timing decision requires balanced planned orders") else . end
-  | native_lower_rank($n) as $k
+  # Rank 37 is the largest with a one-sided binomial tail no greater
+  # than rank 6 of 21 (0.00922 versus 0.01330). Rank 38 exceeds it.
+  | (if $extended then
+       if $n == 96 then 37 else error("expected 96 independent launch pairs in each order") end
+     else native_lower_rank($n) end) as $k
   | [$ab[$k-1], $ba[$k-1]] as $low | [$ab[$n-$k], $ba[$n-$k]] as $high
   # With five pairs per order, an extreme has 1/32 one-sided error. Requiring
   # BOTH orders to clear the limit protects each direction without claiming
@@ -146,8 +159,9 @@ def native_row_v2($row; $windows; $candidate; $unseen; $test_timing; $same_sourc
   if ($same_source | type) != "boolean" then error("expected verified same-source status") else . end
   | native_row_with_unseen($row; $windows; $candidate; $unseen)
   | .timing_bounds = (if $test_timing then
-      [.gated_metrics[] as $m | select(native_timing_metrics | index($m))
-       | {key: $m, value: native_timing_bounds($row.pairs.normal; $unseen.normal; $m)}] | from_entries
+      (($windows | not) and native_mac_pair_overrides[$row.scenario] == 192) as $extended
+      | [.gated_metrics[] as $m | select(native_timing_metrics | index($m))
+         | {key: $m, value: native_timing_bounds($row.pairs.normal; $unseen.normal; $m; $extended)}] | from_entries
     else {} end)
   # When both roles have the same source, apparent speedups can expose an
   # unstable comparison too. Keep the old one-sided gates for other costs.

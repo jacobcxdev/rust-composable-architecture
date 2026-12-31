@@ -222,7 +222,8 @@ for result in "${baseline}" "${candidate}"; do
     echo "performance result not found: ${result}" >&2
     exit 1
   fi
-  jq -e '
+  jq -L "${script_dir}" -e '
+    include "native_performance_rows";
     def valid_memory:
       if $windows then
         (.peak_working_set_bytes | type == "number" and . > 0)
@@ -234,11 +235,7 @@ for result in "${baseline}" "${candidate}"; do
     def expected_samples:
       .samples == 10000;
     def normal_overrides:
-      {"deterministic/budget": 10}
-      + (if $windows then {} else {
-        "shutdown/abortive/live/1": 10, "shutdown/abortive/live/8": 10,
-        "shutdown/abortive/burst/8": 10, "shutdown/abortive/burst/64": 10
-      } end);
+      if $windows then {"deterministic/budget": 10} else native_mac_pair_overrides end;
     def expected_normal_repetitions: normal_overrides[.scenario] // 42;
     def expected_allocation_samples:
       if .scenario == "deterministic/budget" then .allocation_samples == 5

@@ -315,7 +315,16 @@ python3 scripts/guard_cargo_memory.py \
 
 The [collector](../../scripts/qualify-performance.sh) checks the machine, power settings, tools, source, and inputs.
 For each workload it runs the candidate and reference in pairs. Half run the reference first and half run the candidate first.
-It takes 42 normal pairs for most workloads, and ten for the long scheduler-budget workload and the four shutdown workloads that measure peak memory. It takes six separate allocation pairs for every workload.
+The [pair counts](../../scripts/native_performance_rows.jq) are fixed before measurement. Every workload also gets six separate allocation pairs.
+
+| Normal pairs | Workloads |
+| --- | --- |
+| 192 | `independent_stores/multi/2`, `independent_stores/multi/8`, `payload/large_action`, `observation/fanout/8`, `observation/slow`, `action_task/finish`, `action_task/cancel`, `shutdown/graceful`, and `shutdown/abortive` |
+| 10 | The four shutdown workloads that measure peak memory |
+| 42 | All other workloads, including `deterministic/budget` |
+
+For the nine workloads with more variable tail latency, the evaluator uses ranks 37 and 60 of 96 pairs per order.
+These bounds are at least as conservative as ranks 6 and 16 of 21 pairs per order. The 1.10 limit is the same.
 The scheduler-budget workload creates a fresh scheduler for each sample and runs it to its poll limit. Each process completes all 10,000 samples before the other process starts.
 It also collects the CPU profiles for four and eight concurrent producers. Open the two `.trace` files in Instruments. Open the JSON file listed under **Allocation** in the report in a local DHAT viewer. Do not run the underlying shell collector directly.
 
@@ -336,7 +345,19 @@ scripts/qualify-composition-performance.sh --mode candidate-reference "$output" 
 
 The first command checks the required tool versions, including the checkout's [cargo-bloat installation](../../CONTRIBUTING.md#coverage-evidence).
 The second guards preparation and measurement and runs both comparisons in one capture.
-It records all twenty paired blocks. Require `passed: true` in the combined `complete.json` and matching guard receipts.
+Require `passed: true` in the combined `complete.json` and matching guard receipts.
+
+Each comparison starts with the same 20 paired blocks for every workload. The fixed absolute timing limits use only those first 20 subject observations.
+Cold builds, descendant cancellation, and concurrent senders stop there. Direct reduction, both scope cases, both combine arities, effect mapping, and keyed routing continue to 192 fresh process pairs each.
+The controller fixes the extra launch orders before measurement, using the same seed with labels 11 to 96 for each order. Neither the workload nor the arguments change.
+
+For the seven short workloads, the evaluator uses ranks 37 and 60 of 96 ratios per launch order instead of ranks 2 and 9 of 10.
+It still takes the geometric mean across orders and applies the 1.10 limit, in both directions for the independent reference comparison.
+Assuming independent, identically distributed observations within each order and continuous positive ratios, the joint coverage of each one-sided bound is at least 98.15%, up from 97.85%.
+Both comparisons require every scheduled pair, even if the first 20 would pass.
+
+Before and after each command, the controller reads macOS CPU counters twice, once on each side of the process, temperature, and load checks.
+It records both readings and the share of time the CPUs were busy. This measures background load, not the command's CPU time.
 
 If macOS reports an elevated temperature before a command, the controller waits up to one minute for a normal reading.
 It records each reading and does not start the command while the temperature is elevated.
