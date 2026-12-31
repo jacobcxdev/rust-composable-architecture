@@ -379,6 +379,8 @@ pub(crate) struct ObservationRegistryCore<State, Entry: ?Sized + ErasedObservati
     next_id: u64,
     /// A projected handle can expire without advancing the actor's control epoch.
     may_have_handles: bool,
+    /// A reader taking one value may immediately request another subscription.
+    follow_up: bool,
     /// Records the borrowed state input without implying ownership of it.
     state: std::marker::PhantomData<fn(&State)>,
 }
@@ -390,6 +392,7 @@ impl<State, Entry: ?Sized + ErasedObservation<State>> ObservationRegistryCore<St
             entries: HashMap::new(),
             next_id: 0,
             may_have_handles: false,
+            follow_up: false,
             state: std::marker::PhantomData,
         }
     }
@@ -436,6 +439,11 @@ impl<State, Entry: ?Sized + ErasedObservation<State>> ObservationRegistryCore<St
     /// projection can expire during validation with no change to that epoch.
     pub(crate) fn needs_cleanup(&self, control_changed: bool) -> bool {
         !self.entries.is_empty() && (control_changed || self.may_have_handles)
+    }
+
+    /// Allows one bounded handoff before parking after a read in a group.
+    pub(crate) fn take_handoff(&mut self) -> bool {
+        std::mem::take(&mut self.follow_up) && self.entries.len() > 1
     }
 
     /// Releases cancelled or expired entries without running their user projections.
@@ -583,7 +591,10 @@ impl<State: 'static> ObservationRegistry<State> {
 
     /// Takes a Shared value through the common typed-slot implementation.
     fn take<Value: Send + 'static>(&mut self, id: ObservationId) -> TakeReply<Value> {
-        self.take_entry::<Value>(id)
+        let reply = self.take_entry::<Value>(id);
+        // A Local reader cannot start another read while its actor is running.
+        self.follow_up = matches!(reply, TakeReply::Value { .. });
+        reply
     }
 }
 
@@ -1070,6 +1081,7 @@ mod tests {
             assert_eq!(registry.entries.len() as u64, count);
             registry.publish(&7, 1, &mut HandleRegistry::new());
             assert_eq!(selections.load(Ordering::Relaxed) as u64, count);
+            assert!(!registry.take_handoff());
             for id in 0..count {
                 assert!(matches!(
                     registry.take::<usize>(ObservationId::new(id)),
@@ -1078,6 +1090,13 @@ mod tests {
                         value: 7
                     }
                 ));
+                assert_eq!(registry.take_handoff(), count > 1);
+                assert!(!registry.take_handoff(), "the hint applies to one wait");
+                assert!(matches!(
+                    registry.take::<usize>(ObservationId::new(id)),
+                    TakeReply::Empty { version: 1 }
+                ));
+                assert!(!registry.take_handoff());
             }
         }
         assert_eq!(visits, [0, 0, 0, 0]);

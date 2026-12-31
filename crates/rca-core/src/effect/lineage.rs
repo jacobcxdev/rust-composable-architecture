@@ -141,6 +141,21 @@ impl ControlWake {
         }
     }
 
+    /// Briefly let a woken reader submit its next ordered read before parking.
+    ///
+    /// The relaxed load is only a hint. It neither clears the notification nor
+    /// replaces the actor's usual epoch, queue, and waker checks.
+    pub(crate) fn await_handoff(&self) {
+        /// Bound the work even if the reader never asks for another value.
+        const MAX_SPINS: usize = 32;
+        for _ in 0..MAX_SPINS {
+            if self.notified.load(Ordering::Relaxed) {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
     /// Earlier signals precede arming and the driver's rechecks. Later signals
     /// either take the registered waker or leave the flag set for the next poll.
     fn signal_host(&self) -> WakeOnDrop {
@@ -711,6 +726,7 @@ mod finish_tests {
         let next = Waker::from(Arc::clone(&current));
 
         let mut abandoned = control.host_wait();
+        control.await_handoff();
         assert!(std::pin::Pin::new(&mut abandoned).poll(&mut Context::from_waker(&old)).is_pending());
         drop(abandoned);
         assert_eq!(Arc::strong_count(&retired), 2);
@@ -720,6 +736,7 @@ mod finish_tests {
         assert!(std::pin::Pin::new(&mut wait).poll(&mut Context::from_waker(&old)).is_pending());
         assert!(std::pin::Pin::new(&mut wait).poll(&mut Context::from_waker(&next)).is_pending());
         control.notify_admission();
+        control.await_handoff();
         control.notify();
         assert_eq!(retired.0.load(Ordering::Relaxed), 0);
         assert_eq!(current.0.load(Ordering::Relaxed), 1);

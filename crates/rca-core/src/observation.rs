@@ -441,7 +441,7 @@ mod tests {
 
         impl Wake for Consumer {
             fn wake(self: Arc<Self>) {
-                let capture = self.capture.clone();
+                let capture = Weak::clone(&self.capture);
                 let mut read = std::pin::pin!(self.store.read(move |_| capture.upgrade().is_none()));
                 let mut context = Context::from_waker(Waker::noop());
                 assert!(read.as_mut().poll(&mut context).is_pending());
@@ -474,12 +474,13 @@ mod tests {
         let waker = Waker::from(Arc::new(Consumer {
             store,
             actor: Mutex::new(actor),
-            capture: weak.clone(),
+            capture: Weak::clone(&weak),
         }));
-        {
+        let waiting = {
             let mut next = std::pin::pin!(values.next());
-            assert!(next.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-        }
+            next.as_mut().poll(&mut Context::from_waker(&waker)).is_pending()
+        };
+        assert!(waiting);
         assert!(weak.upgrade().is_some());
         drop(values);
         assert!(weak.upgrade().is_none());
