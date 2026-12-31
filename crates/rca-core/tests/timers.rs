@@ -1379,6 +1379,57 @@ impl Reducer for Timers {
     }
 }
 
+/// Only the last payload for each key survives a committed merge.
+#[test]
+fn large_timer_merges_keep_only_the_last_payload_for_each_key() {
+    const KEYS: u16 = 256;
+    for cancel in [false, true] {
+        let runtime = VirtualRuntime::new();
+        let held = Arc::new(());
+        let witness = Arc::downgrade(&held);
+        let reducer = rca_core::Reduce::new(
+            move |state: &mut Vec<u16>, action: &Option<(u16, Arc<()>)>, _| {
+                if let Some((value, _)) = action {
+                    state.push(*value);
+                    return Effect::none();
+                }
+                Effect::merge((0..2 * KEYS).map(|value| {
+                    Effect::send_after(Duration::from_secs(1), Some((value, Arc::clone(&held))))
+                        .cancellable_in_flight(value % KEYS)
+                }))
+            },
+        );
+        let store = Store::new(Vec::new(), reducer, runtime.runtime());
+        futures_executor::block_on(async {
+            let timers = store.send(None).await.expect("timer merge committed");
+            assert_eq!(witness.strong_count(), 1 + usize::from(KEYS));
+            assert!(!timers.is_finished());
+
+            if cancel {
+                timers.cancel();
+            } else {
+                runtime.wait_for_sleep();
+                runtime.advance_to(MonotonicInstant::from_elapsed(Duration::from_secs(1)));
+            }
+            timers.finish().await;
+            let expected = if cancel {
+                Vec::new()
+            } else {
+                (KEYS..2 * KEYS).collect()
+            };
+            assert_eq!(store.read(Clone::clone).await.unwrap(), expected);
+            assert_eq!(
+                witness.strong_count(),
+                1,
+                "only the reducer holds the token"
+            );
+            store.shutdown().await.unwrap();
+        });
+        runtime.join_all();
+        assert!(witness.upgrade().is_none());
+    }
+}
+
 /// Eight same-deadline timers preserve insertion order with one sleep registration.
 #[test]
 fn store_uses_one_sleep_authority_for_many_timers() {

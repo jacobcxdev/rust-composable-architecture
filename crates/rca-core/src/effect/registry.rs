@@ -391,15 +391,16 @@ impl TaskCompletion {
         self.status.load()
     }
 
-    /// Publishes a terminal status once and reports whether this call won.
-    ///
-    /// Callers supply a non-running status. A lost transition never wakes the actor.
-    fn finish(&self, status: TaskStatus) -> bool {
-        if self
-            .status
+    /// Publishes the terminal status before an individual or shared wake.
+    fn publish(&self, status: TaskStatus) -> bool {
+        self.status
             .compare_exchange(TaskStatus::Running, status)
-            .is_err()
-        {
+            .is_ok()
+    }
+
+    /// A lost transition never wakes the actor.
+    fn finish(&self, status: TaskStatus) -> bool {
+        if !self.publish(status) {
             return false;
         }
         self.control.notify();
@@ -419,6 +420,8 @@ struct CompletionGuard<W = OperationWork> {
     terminal: bool,
     /// Whether this runtime task has already registered an abort waker.
     registered: bool,
+    /// One vote per sibling until its first poll ends, not until its wrapper drops.
+    initial: Option<Arc<AtomicBool>>,
     /// Named work is owned here, not by an already-completed runtime future.
     operations: Option<W>,
 }
@@ -430,6 +433,7 @@ impl<W> CompletionGuard<W> {
             completion,
             terminal: false,
             registered: false,
+            initial: None,
             operations: Some(operations),
         }
     }
@@ -437,14 +441,41 @@ impl<W> CompletionGuard<W> {
     /// Releases named work before publishing normal or aborted runtime completion.
     fn finish(&mut self, status: TaskStatus) {
         drop(self.operations.take());
-        self.completion.finish(status);
+        if status == TaskStatus::Completed
+            && let Some(batch) = &self.initial
+        {
+            if self.completion.publish(status) {
+                self.completion.control.record_change();
+                batch.store(true, Ordering::Relaxed);
+            }
+            self.end_initial_poll();
+        } else {
+            // A cancellation always wakes directly, after relinquishing this vote.
+            drop(self.initial.take());
+            self.completion.finish(status);
+        }
         self.terminal = true;
+    }
+
+    /// The last sibling wakes the actor if any sibling finished on its first poll.
+    ///
+    /// Every first poll releases its share, including `Pending`. `Arc::into_inner`
+    /// elects exactly one last owner and acquires earlier status publications.
+    fn end_initial_poll(&mut self) {
+        if let Some(batch) = self.initial.take()
+            && Arc::into_inner(batch).is_some_and(AtomicBool::into_inner)
+        {
+            self.completion.control.notify();
+        }
     }
 }
 
 impl<W> Drop for CompletionGuard<W> {
     fn drop(&mut self) {
         if !self.terminal {
+            // Leave the batch before notifying, so no sibling can publish into
+            // a batch that has already sent its last wake.
+            drop(self.initial.take());
             let status = if std::thread::panicking() {
                 TaskStatus::Panicked
             } else {
@@ -489,6 +520,7 @@ impl<F: Future<Output = ()>, W> Future for Tracked<F, W> {
             // wakes this poller; the recheck covers an earlier request.
             signal.poller.register(cx.waker(), &mut guard.registered);
             if !signal.is_aborted() {
+                guard.end_initial_poll();
                 return Poll::Pending;
             }
             TaskStatus::Cancelled
@@ -623,6 +655,8 @@ impl<T> IntoIterator for TaskBatch<T> {
 /// reservation releases its leases, but does not undo generation membership;
 /// callers must not resume ordinary control processing after an aborted phase.
 pub(crate) struct PreparedTask {
+    /// Shared only by independent runtime siblings with no cancellation keys.
+    pub(crate) initial: Option<Arc<AtomicBool>>,
     /// Reserved identity used to construct provenance before node insertion.
     id: u64,
     /// Exact structural incarnation inherited by the eventual task node.
@@ -1019,6 +1053,7 @@ impl TaskRegistry {
         }
         let cancelled = generations.as_slice().iter().any(|token| !token.is_live());
         PreparedTask {
+            initial: None,
             id,
             scope,
             completion,
@@ -1118,7 +1153,8 @@ impl TaskRegistry {
         if cancelled {
             completion.abort();
         }
-        let guard = CompletionGuard::new(Arc::clone(&completion), operations);
+        let mut guard = CompletionGuard::new(Arc::clone(&completion), operations);
+        guard.initial = prepared.initial;
         self.nodes.insert(
             id,
             TaskNode {
@@ -1247,7 +1283,7 @@ impl TaskRegistry {
         let terminal = if single {
             let mut tasks = TerminalTasks::Inline(None);
             if let Some(id) = finished {
-                self.harvest_terminal(id, &mut tasks);
+                drop(self.harvest_terminal(id, &mut tasks));
             }
             tasks
         } else {
@@ -1272,7 +1308,7 @@ impl TaskRegistry {
             drop(terminal);
             // The iterator has scanned the whole map; keep its only result inline.
             let mut completed = TerminalTasks::Inline(None);
-            self.harvest_terminal(first, &mut completed);
+            drop(self.harvest_terminal(first, &mut completed));
             return completed;
         };
         let Some(third) = terminal.next() else {
@@ -1282,16 +1318,21 @@ impl TaskRegistry {
             ids.sort_unstable();
             let mut completed = TerminalTasks::Batch(Vec::with_capacity(2));
             for id in ids {
-                self.harvest_terminal(id, &mut completed);
+                drop(self.harvest_terminal(id, &mut completed));
             }
             return completed;
         };
         let mut terminal: Vec<_> = [first, second, third].into_iter().chain(terminal).collect();
         terminal.sort_unstable();
         let mut completed = TerminalTasks::Batch(Vec::with_capacity(terminal.len()));
-        for id in terminal {
-            self.harvest_terminal(id, &mut completed);
-        }
+        // Release causal work in task order. Free the actor's private status
+        // cells together afterwards, so the last waiter need not wait for
+        // every deallocation. Collecting can reuse the sorted ID buffer.
+        let retired: Vec<_> = terminal
+            .into_iter()
+            .filter_map(|id| self.harvest_terminal(id, &mut completed))
+            .collect();
+        drop(retired);
         completed
     }
 
@@ -1299,7 +1340,11 @@ impl TaskRegistry {
     ///
     /// The ID must come from this actor's terminal scan. A panicked runtime cancels
     /// its lineage and propagates a fatal actor panic instead of returning an outcome.
-    fn harvest_terminal(&mut self, id: TaskId, completed: &mut TerminalTasks) {
+    fn harvest_terminal(
+        &mut self,
+        id: TaskId,
+        completed: &mut TerminalTasks,
+    ) -> Option<Arc<TaskCompletion>> {
         let node = self.nodes.remove(&id).expect("terminal task must exist");
         // Abort can race with an inner future returning Ready. Cancellation
         // wins until the actor harvests completion, but still waits for exit.
@@ -1331,7 +1376,14 @@ impl TaskRegistry {
                 }
                 self.spare = Some(completion);
             }
+        } else if matches!(node.authority, TaskAuthority::Actor) {
+            // Runtime cells can own a user waker. A weak reference to an
+            // actor cell must still expire before we release its work.
+            let mut completion = node.completion;
+            Arc::get_mut(&mut completion)?;
+            return Some(completion);
         }
+        None
     }
 
     /// Cancels work in departed scopes and identifies any timer payloads to remove.
@@ -1810,6 +1862,49 @@ mod tests {
             assert_eq!(registry.process_control().terminal[0].status, TaskStatus::Cancelled);
             assert!(lineage.is_finished());
         }
+    }
+
+    /// A completion callback must not recover a retired task during a batch.
+    #[test]
+    fn timer_authority_expires_before_the_last_completion_callback() {
+        /// Checks a stale sender at the exact point a waiter can resume.
+        struct CheckOnWake {
+            /// The second timer has no remaining work.
+            retired: std::sync::Weak<super::TaskCompletion>,
+            /// Distinguishes a valid wake from a missing callback.
+            observed: AtomicBool,
+        }
+
+        impl std::task::Wake for CheckOnWake {
+            fn wake(self: Arc<Self>) {
+                assert!(self.retired.upgrade().is_none(), "retired timer still reachable");
+                self.observed.store(true, Ordering::Release);
+            }
+        }
+
+        let control = ControlWake::new();
+        let mut registry = TaskRegistry::new(Arc::clone(&control));
+        let lineage = LineageState::new(Arc::downgrade(&control));
+        let scope = ScopeRegistry::for_test().1.root();
+        let [first, second, last] = std::array::from_fn(|_| {
+            registry.prepare(scope, Arc::clone(&lineage), &[])
+        });
+        let probe = Arc::new(CheckOnWake {
+            retired: second.sender_token(),
+            observed: AtomicBool::new(false),
+        });
+        for prepared in [first, second, last] {
+            registry.register_actor(prepared);
+        }
+        lineage.finish_registration();
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut finish = std::pin::pin!(lineage.finish());
+        assert!(finish.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        lineage.cancel();
+        assert_eq!(registry.process_control().terminal.len(), 3);
+        assert!(probe.observed.load(Ordering::Acquire));
+        assert!(lineage.is_finished());
     }
 
     #[test]
