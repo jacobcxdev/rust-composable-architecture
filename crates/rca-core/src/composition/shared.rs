@@ -4,7 +4,7 @@ use core::fmt;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
-use super::keyed::KeyedLifecycle;
+use super::keyed::{KeyedLifecycle, map_child_output};
 use super::missing_child::{MissingChildPolicy, missing_child};
 use crate::effect::Program;
 use crate::store::scope::ScopeSlot;
@@ -340,9 +340,7 @@ where
                     Effect::none()
                 } else {
                     let embed = self.action.clone_embedder();
-                    effect.in_scope(token).map(move |action| {
-                        embed(KeyedAction::new(active_id.as_ref().clone(), action))
-                    })
+                    map_child_output(effect, active_id, token, context, embed)
                 }
             } else {
                 missing_child::<ParentState, ParentAction, Child::State, Child::Action>(

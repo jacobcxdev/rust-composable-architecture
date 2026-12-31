@@ -26,6 +26,7 @@ This file records notable changes to RCA.
 - Reused information about mounted children across edits. An unchanged set of children no longer needs a fresh list for each action.
 - A replacement child's actions now carry its own ID, even when it compares equal to the old one.
   Changing a removed ID no longer hides the replacement or ends a sibling's work.
+  If you switch to a copy of the collection, effects that finish later use the surviving child's ID from that copy.
 
 These changes require no migration, new Cargo features, or newer Rust compiler.
 

@@ -194,6 +194,17 @@ fn replacing_a_row_retires_only_the_child_output_in_a_merge() {
         &mut transitions,
     );
 
+    // Replacing a child that returned no work must not retire the parent's reply.
+    let visit = Action::Row(KeyedAction::new(1, RowAction::Visit));
+    let Program::Merge(effects) = reducer.reduce(&mut rows, &visit, &mut context).program else {
+        panic!("expected the parent close");
+    };
+    let [parent] = effects.as_slice() else {
+        panic!("only the parent sends an action");
+    };
+    assert!(matches!(parent.program, Program::Send(Action::Close)));
+    assert!(parent.scope.is_none());
+
     let start = Action::Row(KeyedAction::new(1, RowAction::Start));
     let effect = reducer.reduce(&mut rows, &start, &mut context);
     assert!(effect.scope.is_none());
