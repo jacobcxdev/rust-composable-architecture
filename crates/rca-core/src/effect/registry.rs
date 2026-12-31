@@ -1799,13 +1799,14 @@ mod tests {
         let guard = registry.register_runtime(prepared, ());
         lineage.finish_registration();
         let mut cancelled_at = None;
-        {
+        let result = {
             let mut task = std::pin::pin!(super::track_completion(async {
                 registry.invalidate_all();
                 cancelled_at = Some(control.epoch());
             }, guard));
-            assert!(task.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
-        }
+            task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        };
+        assert_eq!(result, Poll::Ready(()));
         assert_eq!(cancelled_at, Some(control.epoch()), "completion sent another wake");
         assert_eq!(registry.process_control().terminal[0].status, TaskStatus::Cancelled);
         assert!(lineage.is_cancelled());
