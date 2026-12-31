@@ -270,6 +270,42 @@ fn removing_a_moved_child_after_a_revision_gap_retires_only_its_reservation() {
 }
 
 #[test]
+fn a_move_preserves_work_but_rebuilding_the_same_rows_retires_it() {
+    let make_rows = || KeyedState::from_iter([(1_usize, ()), (2, ())]);
+    let mut rows = make_rows();
+    let (_owner, mut scopes) = ScopeRegistry::for_test();
+    let mut dependencies = DependencyValues::new();
+    let mut transitions = ScopeTransitionBatch::default();
+    let mut context = ReduceContext::new(
+        &mut dependencies,
+        MonotonicInstant::ZERO,
+        &mut scopes,
+        &mut transitions,
+    );
+    let mut lifecycle = KeyedLifecycle::new();
+    let mut select = |rows: &KeyedState<usize, ()>| {
+        let (collection, route) = lifecycle.reconcile_inner(rows, &mut context, true, |snapshot| {
+            snapshot.route(rows, &1)
+        });
+        let Some((super::Route::Deferred(index), stamp)) = route else {
+            panic!("the selected row must keep its reservation");
+        };
+        resolve::<usize>(context.scopes_mut(), collection, stamp.revision, index)
+    };
+
+    let original = select(&rows);
+    rows.move_index(0, 1);
+    assert_eq!(select(&rows), original);
+
+    // The new collection assigns the same numeric revision to the same ID.
+    // Only its origin distinguishes this insertion from the previous one.
+    let replacement = select(&make_rows());
+    assert_ne!(replacement, original);
+    assert!(!scopes.is_current(original));
+    assert!(scopes.is_current(replacement));
+}
+
+#[test]
 fn reordered_first_use_keeps_its_reservation_even_when_later_scans_fail() {
     let mut rows: KeyedState<usize, ()> = (0..3).map(|id| (id, ())).collect();
     rows.move_index(2, 0);
