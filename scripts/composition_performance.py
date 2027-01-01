@@ -25,11 +25,12 @@ RUST100_TOOL_VERSIONS = {
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "rustdoc": "rustdoc 1.100.1 (20ddd0171 2026-11-25)",
 }
-RUST100_METHOD = "composition-paired-v11"
+RUST100_METHOD = "composition-paired-v12"
 MAC_PRECISION_WORKLOADS = frozenset({
     "runtime/direct/1", "runtime/nonmatching_scope/16", "runtime/matching_scope/16",
     "runtime/combine_arity/4", "runtime/combine_arity/12", "runtime/effect_map_depth/16",
-    "runtime/keyed_matching_route/100000",
+    "runtime/keyed_matching_route/100000", "runtime/descendant_cancellation/10000",
+    "runtime/scoped_concurrent_senders_32",
 })
 MAC_ORDER_OBSERVATIONS = 96
 WINDOWS_V6_METHOD = "composition-windows-paired-v6"
@@ -37,7 +38,7 @@ TWO_LOOK_METHOD = "two-look-seven-twelve-v2"
 DEPTH_WORKLOAD = "runtime/effect_map_depth/16"
 DEPTH_ORDER_OBSERVATIONS = 32
 DEPTH_UPPER_RANK = 23
-RUST100_PROTOCOL_SHA256 = "7a215f951a6ed18d238bf3c4ea796b25b904a1cc715c9397ad6d4877548405ae"
+RUST100_PROTOCOL_SHA256 = "21ddf527b7e1c71aac590dd6d1daa8c68ead4ffe67787130caf709c14900382c"
 WINDOWS_V6_PROTOCOL_SHA256 = "b10fde7cdb13ab65b929524e9a030fcff83be434d0aa5edc7f9031d97cb2d0c3"
 REGRESSION_LIMIT = 1.10
 FIRST_RELEASE_MEMORY_ADMISSION_SECONDS = 300
@@ -204,7 +205,7 @@ def load_protocol(path: pathlib.Path) -> dict[str, Any]:
                 or ranks["per_stratum_coverage"] != 1 - tail
                 or ranks["finite_sample_joint_coverage"] != 1 - 2 * tail
                 or 1 - 2 * tail < joint_coverage):
-            raise ValueError("macOS short-runtime precision policy is invalid")
+            raise ValueError("macOS runtime precision policy is invalid")
     if is_windows_protocol(document):
         if runtime.get("isolated_divan_arguments") != WINDOWS_V5_ISOLATED_DIVAN_ARGUMENTS:
             raise ValueError("Windows isolated sampling arguments differ from the frozen policy")
@@ -224,6 +225,11 @@ def load_protocol(path: pathlib.Path) -> dict[str, Any]:
     scenarios = runtime.get("gated_scenarios")
     if not isinstance(scenarios, list) or len(scenarios) != 9 or len(set(scenarios)) != 9:
         raise ValueError("composition protocol gated scenario set is invalid")
+    if is_current_mac_protocol(document):
+        samples = runtime.get("isolated_samples")
+        if (not isinstance(samples, dict) or samples.keys() != set(scenarios)
+                or any(type(count) is not int or count < 50 for count in samples.values())):
+            raise ValueError("macOS isolated sample counts are missing or invalid")
 
     compile_policy = document.get("compile", {})
     if compile_policy.get("pairs_per_order_stratum") != 10:
@@ -401,6 +407,7 @@ def measurement_plan(protocol: dict[str, Any], mode: str, *, two_look: bool = Fa
         if depth_precision or is_current_mac_protocol(protocol):
             plan["interleaving"] = {**plan["interleaving"], "blocks": len(schedule)}
         if is_current_mac_protocol(protocol):
+            plan["isolated_samples"] = protocol["runtime"]["isolated_samples"]
             plan["workload_confidence"] = {key: _workload_confidence(protocol, key)
                                            for key in protocol["runtime"]["precision"]["workloads"]}
     if is_current_protocol(protocol):
@@ -579,7 +586,7 @@ def _time_to_nanoseconds(value: str, unit: str) -> float:
     return float(value) * factors[unit]
 
 
-def parse_divan_transcript(path: pathlib.Path) -> dict[str, float]:
+def parse_divan_transcript(path: pathlib.Path, *, expected_samples: int | None = None) -> dict[str, float]:
     """Return full benchmark paths mapped to their median nanoseconds."""
     if not path.is_file():
         raise ValueError(f"missing Divan transcript: {path.name}")
@@ -615,6 +622,12 @@ def parse_divan_transcript(path: pathlib.Path) -> dict[str, float]:
         row = "/".join([*groups[:depth], name])
         if row in rows:
             raise ValueError(f"duplicate Divan row in {path}: {row}")
+        if expected_samples is not None:
+            # Divan can stop early or group several iterations into a sample.
+            # Require the planned count in both the samples and iters columns.
+            cells = rest.split("│")
+            if len(cells) != 6 or any(cell.strip() != str(expected_samples) for cell in cells[-2:]):
+                raise ValueError(f"{path}: expected {expected_samples} samples of one iteration each")
         rows[row] = _time_to_nanoseconds(
             timing.group("median"), timing.group("median_unit")
         )
@@ -635,9 +648,11 @@ def validate_divan_transcript(
 
 
 def validate_isolated_transcript(
-    path: pathlib.Path, expected_scenario: str
+    path: pathlib.Path, expected_scenario: str, *, protocol: dict[str, Any] | None = None,
 ) -> dict[str, float]:
-    rows = validate_divan_transcript(path, expected_rows=1)
+    samples = (protocol["runtime"]["isolated_samples"][expected_scenario]
+               if protocol is not None and is_current_mac_protocol(protocol) else None)
+    rows = parse_divan_transcript(path, expected_samples=samples)
     if set(rows) != {expected_scenario}:
         raise ValueError(
             f"isolated Divan scenario mismatch: expected {expected_scenario}"
@@ -859,12 +874,15 @@ def _measurement_suffixes(protocol: dict[str, Any]) -> tuple[str, ...]:
 
 
 def isolated_divan_arguments(protocol: dict[str, Any], scenario: str, *, experimental_rank: bool = False) -> list[str]:
-    """Return the frozen duration arguments for one Windows runtime scenario."""
-    if not is_windows_protocol(protocol) or scenario not in protocol["runtime"]["gated_scenarios"]:
-        raise ValueError("Windows runtime scenario is not frozen in the protocol")
+    """Use the same sampling policy for every build of a given workload."""
+    if not is_current_protocol(protocol) or scenario not in protocol["runtime"]["gated_scenarios"]:
+        raise ValueError("runtime scenario is not frozen in the protocol")
     if experimental_rank and protocol["method_version"] != WINDOWS_V6_METHOD:
         raise ValueError("experimental rank windows require the frozen Windows v6 protocol")
     runtime = protocol["runtime"]
+    if is_current_mac_protocol(protocol):
+        return ["--sample-count", str(runtime["isolated_samples"][scenario]),
+                "--sample-size", "1", "--max-time", "5"]
     return list(runtime.get("isolated_divan_arguments_by_scenario", {}).get(
         scenario, runtime["isolated_divan_arguments"]))
 
@@ -910,8 +928,8 @@ def load_isolated_runtime_pairs(
             for transcript in (subject_path, control_path):
                 validate_memory_watchdog_receipt(transcript, memory_watchdog_sha256, memory_limit_bytes,
                                                  bounded_composition=bounded_composition)
-        subject = validate_isolated_transcript(subject_path, scenario)[scenario]
-        control = validate_isolated_transcript(control_path, scenario)[scenario]
+        subject = validate_isolated_transcript(subject_path, scenario, protocol=protocol)[scenario]
+        control = validate_isolated_transcript(control_path, scenario, protocol=protocol)[scenario]
         subject_resources = _load_resource_counters(
             subject_path.with_suffix(".resources.json"), protocol
         )

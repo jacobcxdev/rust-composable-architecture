@@ -37,7 +37,7 @@ class ProcessInputTests(unittest.TestCase):
             subject, control = (Path(directory) / role for role in ("subject", "control"))
             for role in (subject, control):
                 for block in range(1, 193):
-                    write_isolated_observation(role, "direct/1", block, block)
+                    write_isolated_observation(role, "direct/1", block, block, samples=4096)
                     write_memory_receipt(role / "runtime/direct__1" / f"block-{block:02d}.txt")
 
             def read_pairs():
@@ -50,6 +50,15 @@ class ProcessInputTests(unittest.TestCase):
             for role in ("subject", "control"):
                 self.assertEqual([pair[role] for pair in pairs], list(range(1, 193)))
                 self.assertEqual(len({pair[f"{role}_transcript"] for pair in pairs}), 192)
+
+            # A correct median and a clean exit do not prove a full sample.
+            early = control / "runtime/direct__1/block-01.txt"
+            original = early.read_text()
+            for counts in ("1 │ 1", "50 │ 50", "4096 │ 8192", "4096 │ 4095", "4096", ""):
+                early.write_text(original.rsplit("│", 2)[0] + "│ " + counts + "\n")
+                with self.subTest(counts=counts), self.assertRaisesRegex(ValueError, "sample"):
+                    read_pairs()
+            early.write_text(original)
 
             last = subject / "runtime/direct__1/block-192.txt"
             extra = last.with_name("block-193.txt")
