@@ -51,7 +51,8 @@ jobs:
               run: python3 -B -m unittest -v scripts.tests.test_ci_fixture_inputs scripts.tests.test_ci_input_evidence scripts.tests.test_ci_observe_inputs
             - name: Test documentation publication boundaries
               run: |
-                  python3 -B -m unittest scripts.tests.test_documentation_workflow scripts.tests.test_prepare_public_docs \
+                  python3 -B -m unittest scripts.tests.test_documentation_workflow scripts.tests.test_docs_rs \
+                      scripts.tests.test_prepare_public_docs \
                       scripts.tests.test_build_doc_preview scripts.tests.test_resolve_doc_refs scripts.tests.test_reconcile_doc_refs
 
     quality:
@@ -1101,6 +1102,9 @@ jobs:
 
             - name: Verify archives through local registry
               run: scripts/verify-packaged-downstream.sh
+
+            - name: Check docs.rs builds
+              uses: ./.github/actions/check-docs-rs
 
             - name: Rehearse Cargo's publish order without uploading
               # The local registry step already builds and runs packaged consumers.

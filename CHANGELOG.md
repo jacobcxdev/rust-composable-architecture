@@ -2,6 +2,10 @@
 
 This file records notable changes to RCA.
 
+## Unreleased
+
+- Restored the rustdoc flag that `rca-diesel` needs on docs.rs. CI and the release workflow now check each crate's documentation from its package archive before upload.
+
 ## 0.1.2
 
 ### Store and effects

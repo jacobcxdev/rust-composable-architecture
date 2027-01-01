@@ -37,6 +37,7 @@ repository = "https://github.com/jacobcxdev/rust-composable-architecture"
 [package.metadata.docs.rs]
 features = ["sqlite", "returning_clauses_for_sqlite_3_35", "serde_json"]
 no-default-features = true
+rustdoc-args = ["--cfg", "diesel_docsrs"]
 
 [features]
 128-column-tables = [

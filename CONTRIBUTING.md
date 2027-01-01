@@ -343,7 +343,7 @@ CI runs the full suite for a new, deleted, or renamed file. For an edit to an ex
 | Change | Checks |
 | --- | --- |
 | Edit to an existing guide, skill, or project page | Check documentation links, agent skills, and dependencies against current security advisories. |
-| Edit to an existing package README or licence, including the root README | Also build the package archives and test them from separate applications. This includes both root README examples. |
+| Edit to an existing package README or licence, including the root README | Also build the archives, check their docs.rs builds, and test them from separate applications. This includes both root README examples. |
 | Code, CI, tooling, fixtures, files outside known publication locations, or build and test inputs | Run full CI. |
 
 No fixture needs a marker. For example, a test can scan `tests/cases/` for Markdown files.
@@ -360,6 +360,10 @@ It also runs the full suite if the checkout contains a symbolic link or a Cargo 
 Tags, manual runs and changes without an applicable passing base run require full CI.
 The `CI passed` job checks the outcome of every selected job. A skipped measurement is not a fresh performance result.
 Branch protection and [release qualification](docs/development/qualification.md) are separate requirements.
+
+The [docs.rs check](.github/actions/check-docs-rs/action.yml) runs on Linux after packaging.
+It builds each library from its archive with nightly Rust and the features and flags in its packaged manifest.
+This catches failures that a stable build of the workspace can miss. See [how the release uses the result](docs/development/releasing.md#what-you-approve).
 
 ### Documentation acceptance
 

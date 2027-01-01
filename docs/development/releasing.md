@@ -47,6 +47,8 @@ The performance selection does not change the requirements for review, CI, produ
 Before you sign the tag, compare the README, guides, API reference, examples, and [agent skills](../../plugins/rca/skills) with the proposed release.
 If a reader cannot use the documented API as shown, fix it through a pull request.
 
+- Review any failed docs.rs builds from the last release. If a package caused a failure, check that its new archive builds before you tag.
+  A successful build on RCA's own site does not check the settings that docs.rs uses.
 - For each changed public behaviour, compare the instructions with a current example or test. Run the affected example or documentation test.
 - Check the [standalone SQLite consumer](../../tests/downstream-sqlite) and its [RCA adapter consumer](../../tests/downstream-sqlite-rca) against the package archives.
   The first runs the same editor with handwritten and derived models, using the staged crates, embedded migrations, and a renamed SQLite dependency. It checks live joins, rollback, and stored rows after reopen. The second reads a subscription through the RCA facade.
@@ -77,7 +79,10 @@ Only the first full release used a stored token. Do not set a new bootstrap secr
 ## What you approve
 
 The first job checks that the signed tag points to the current tip of `main`. It checks the crate and plugin versions against the tag.
-It builds the crate archives without upload credentials. Its summary links to the source changes and review checklist at that commit.
+It builds the crate archives without upload credentials. Before it records their hashes, it runs the same [docs.rs check](../../.github/actions/check-docs-rs/action.yml) as CI.
+The check unpacks the archives and builds each library on Linux with nightly Rust and its own docs.rs settings.
+It uses the other archives in this release for dependencies between RCA crates. A build error or missing library page stops the release.
+The job summary links to the source changes and review checklist at that commit.
 The tag workflow does not run the consumer tests. Check the [packaged downstream job](../../.github/workflows/ci.yml) on the release commit for those results.
 
 Before approving the **crates-io** deployment, review the summary, the workflow, and the archive results.
@@ -119,5 +124,10 @@ Advance only the anchors for fresh, valid measurements. A new release tag alone 
 
 ## Check the published documentation
 
-[Documentation publication](documentation-publishing.md#configure-automatic-publication) uses separate credentials and can run without approval after configuration.
-Check the hosted pages separately from the published crates.
+Check both sites:
+
+- For each published crate, open `https://docs.rs/crate/<package>/<version>/builds` and check the API page for that version.
+  [docs.rs](https://docs.rs/about/builds) builds the uploaded package in its own sandbox. Its toolchain, dependencies, resource limits, and target platforms can differ from CI.
+  If a build fails, check its log. A fix to the package needs a new release. You cannot replace the published archive.
+- Check the release tag on [RCA's documentation site](https://docs.jacobcx.dev/).
+  Its [publication workflow](documentation-publishing.md#configure-automatic-publication) uses separate credentials and can publish automatically.

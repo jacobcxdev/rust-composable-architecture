@@ -17,6 +17,27 @@ def workflow(filename):
 
 
 class DocumentationWorkflowTests(unittest.TestCase):
+    def test_docs_rs_failures_block_ci_and_crate_upload(self):
+        ci = workflow("ci.yml")["jobs"]
+        release = workflow("publish-crates.yml")["jobs"]
+        self.assertIn("packaged-downstream", ci["required"]["needs"])
+        self.assertEqual(release["publish"]["needs"], "prepare")
+        self.assertNotIn("if", release["publish"])
+
+        for job, package, next_step in (
+            (ci["packaged-downstream"], "scripts/verify-packaged-downstream.sh", "cargo publish"),
+            (release["prepare"], "cargo package", "scripts/check_registry_archives.py"),
+        ):
+            steps = job["steps"]
+            check, = [step for step in steps if step.get("uses") == "./.github/actions/check-docs-rs"]
+            self.assertNotIn("if", check)
+            self.assertNotIn("continue-on-error", check)
+            self.assertNotIn("continue-on-error", job)
+            self.assertNotIn("environment", job)
+            before, after = steps[:steps.index(check)], steps[steps.index(check) + 1:]
+            self.assertTrue(any(package in step.get("run", "") for step in before))
+            self.assertTrue(any(next_step in step.get("run", "") for step in after))
+
     def test_push_only_notifies_without_privileges(self):
         notifier = workflow("docs-push.yml")
         # Ruby's YAML parser reads the Actions key 'on' as the boolean true.
