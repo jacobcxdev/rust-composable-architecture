@@ -186,11 +186,35 @@ class GuardTests(unittest.TestCase):
                          "200 1 199 501 S\n300 201 300 501 S\n",
                          "200 1 199 501 S\n300 200 300 501 Z\n"):
             with self.subTest(snapshot=snapshot), patch.dict(os.environ, environment, clear=True), \
+                    patch.object(self.guard.sys, "platform", "linux"), \
                     patch.object(self.guard.os, "getpgrp", return_value=300), \
                     patch.object(self.guard.os, "getuid", return_value=501), \
                     patch.object(self.guard.subprocess, "check_output", return_value=snapshot):
                 with self.assertRaisesRegex(ValueError, "memory-guarded controller"):
                     self.guard.require_guarded_group()
+
+    def test_mac_shell_checks_both_processes_without_starting_a_privileged_helper(self):
+        environment = {"RCA_MAC_MEMORY_GUARD_PID": "200",
+                       "RCA_MAC_MEMORY_GUARD_SHA256": self.guard.SOURCE_SHA256}
+        owner = dict(pid=200, pgid=199, uid=501, ruid=501, status=3)
+        leader = dict(pid=300, ppid=200, pgid=300, uid=501, ruid=501, status=2)
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(self.guard.sys, "platform", "darwin"), \
+                patch.object(self.guard.os, "getpgrp", return_value=300), \
+                patch.object(self.guard.os, "getuid", return_value=501), \
+                patch.object(self.guard, "MacProbe") as probe, \
+                patch.object(self.guard.subprocess, "Popen", side_effect=AssertionError("nested helper")):
+            records = {200: self.guard.BsdInfo(**owner), 300: self.guard.BsdInfo(**leader)}
+            probe.return_value._info.side_effect = records.get
+            self.guard.require_guarded_group()
+            for pid, fields in ((200, owner), (300, leader)):
+                invalid = [None, {"status": 4}, {"status": 5}, {"status": 0}, {"uid": 0}, {"pid": 201}]
+                invalid += [{"pgid": 300}] if pid == 200 else [{"ppid": 201}, {"pgid": 299}]
+                for changes in invalid:
+                    record = None if changes is None else self.guard.BsdInfo(**(fields | changes))
+                    with self.subTest(pid=pid, changes=changes), patch.dict(records, {pid: record}):
+                        with self.assertRaisesRegex(ValueError, "memory-guarded controller"):
+                            self.guard.require_guarded_group()
 
     def test_tiny_protected_shell_passes_but_new_process_group_is_rejected(self):
         command = [sys.executable, str(SCRIPT), "--check-owned-group"]
