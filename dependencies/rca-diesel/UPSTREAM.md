@@ -40,6 +40,10 @@ no-std backend and custom table-size configuration, and nightly and sanitiser
 features. Its named `check-cfg` entries describe dormant conditions in the
 upstream source without making them selectable features or disabling warnings.
 
+The [package manifest](Cargo.toml) retains upstream's `--cfg diesel_docsrs` option for rustdoc.
+On docs.rs, the derive macros emit `doc(cfg)` attributes. The driver needs this option to enable them on nightly Rust.
+Normal builds do not use it.
+
 The fork calls upstream's `with-deprecated` feature `deprecated`. The driver
 enables it by default and forwards it to the derive package. The source conditions
 use the new name. As in upstream Diesel, `without-deprecated` takes precedence.

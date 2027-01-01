@@ -43,6 +43,8 @@ jobs:
                   toolchain: 1.100.1
             - name: Build and check the release without uploading
               run: cargo package --workspace --exclude 'rca-example-*' --exclude rca-size-probe --locked --registry crates-io
+            - name: Check docs.rs builds
+              uses: ./.github/actions/check-docs-rs
             - name: Check the registry and record the tested archive hashes
               id: hash
               env:

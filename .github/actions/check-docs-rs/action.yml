@@ -1,0 +1,18 @@
+name: Check docs.rs builds
+description: Build documentation from the release archives on the Linux runner.
+runs:
+    using: composite
+    steps:
+        - name: Build each packaged library with its docs.rs settings
+          shell: bash
+          run: |
+              # docs.rs uses the current nightly. Keep the release compiler unchanged.
+              rustup toolchain install nightly --profile minimal --no-self-update
+              tools=$(mktemp -d)
+              trap 'rm -f -- "$tools/checker.tar.gz" "$tools/cargo-docs-rs"; rmdir -- "$tools"' EXIT
+              curl --fail --location --silent --show-error --retry 3 \
+                  https://github.com/cargo-bins/cargo-quickinstall/releases/download/cargo-docs-rs-1.0.4/cargo-docs-rs-1.0.4-x86_64-unknown-linux-gnu.tar.gz \
+                  -o "$tools/checker.tar.gz"
+              echo "a5a6b70ae44865d52ced20d211b40d91a125906cb01589a84a69cb582328b5d0  $tools/checker.tar.gz" | sha256sum --check --status
+              tar -xzf "$tools/checker.tar.gz" -C "$tools" cargo-docs-rs
+              PATH="$tools:$PATH" rustup run nightly python3 -B scripts/check_docs_rs.py
