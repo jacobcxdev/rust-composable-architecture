@@ -270,17 +270,28 @@ def require_guarded_group():
         if (owner <= 0 or owner == group
                 or os.environ.get("RCA_MAC_MEMORY_GUARD_SHA256") != SOURCE_SHA256):
             raise ValueError(message)
-        snapshot = subprocess.check_output(
-            ["/bin/ps", "-p", f"{owner},{group}", "-o", "pid=,ppid=,pgid=,uid=,stat="],
-            text=True, stderr=subprocess.PIPE, timeout=2,
-        )
         rows = {}
-        for line in snapshot.splitlines():
-            pid, parent, pgid, uid, state = line.split()
-            rows[int(pid)] = (int(parent), int(pgid), int(uid), state)
-        if (set(rows) != {owner, group} or rows[group][:3] != (owner, group, os.getuid())
-                or rows[owner][2] != os.getuid() or rows[owner][1] == group
-                or any(row[3][0] in "ZTX" for row in rows.values())):
+        if sys.platform == "darwin":
+            # macOS ps can run as root. Starting it here would put a process
+            # with a different effective user inside the group being checked.
+            probe = MacProbe()
+            for pid in (owner, group):
+                info = probe._info(pid)
+                if info is None or info.pid != pid or info.status not in (2, 3):  # SRUN, SSLEEP
+                    raise ValueError(message)
+                rows[pid] = (info.ppid, info.pgid, info.uid)
+        else:
+            snapshot = subprocess.check_output(
+                ["/bin/ps", "-p", f"{owner},{group}", "-o", "pid=,ppid=,pgid=,uid=,stat="],
+                text=True, stderr=subprocess.PIPE, timeout=2,
+            )
+            for line in snapshot.splitlines():
+                pid, parent, pgid, uid, state = line.split()
+                if state[0] in "ZTX":
+                    raise ValueError(message)
+                rows[int(pid)] = (int(parent), int(pgid), int(uid))
+        if (set(rows) != {owner, group} or rows[group] != (owner, group, os.getuid())
+                or rows[owner][2] != os.getuid() or rows[owner][1] == group):
             raise ValueError(message)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         raise ValueError(message) from error
