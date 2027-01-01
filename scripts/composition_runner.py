@@ -1022,14 +1022,13 @@ def execute_pairs(protocol, roots, executables, targets, paired, cargo, env, mon
                         "--bench",
                         "--exact",
                         "composition::" + scenario.replace("/", "::"),
-                        *(evidence.isolated_divan_arguments(protocol, scenario, experimental_rank=experimental_rank)
-                          if evidence.is_windows_protocol(protocol) else []),
+                        *evidence.isolated_divan_arguments(protocol, scenario, experimental_rank=experimental_rank),
                     ],
                     destination,
                     roots[role],
                     env,
                 )
-                evidence.validate_isolated_transcript(destination, scenario)
+                evidence.validate_isolated_transcript(destination, scenario, protocol=protocol)
         for fixture in protocol["compile"]["fixtures"]:
             if not _scheduled_workload(protocol, block, f"compile/{fixture}", workloads):
                 continue

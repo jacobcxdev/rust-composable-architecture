@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "method_version": "composition-paired-v11",
+  "method_version": "composition-paired-v12",
   "status": "frozen-before-measurement",
   "runner": "macos-release",
   "minimum_macos_major": 27,
@@ -44,6 +44,8 @@
         "runtime/combine_arity/4",
         "runtime/keyed_matching_route/100000",
         "runtime/effect_map_depth/16",
+        "runtime/descendant_cancellation/10000",
+        "runtime/scoped_concurrent_senders_32",
         "runtime/matching_scope/16",
         "runtime/combine_arity/12"
       ],
@@ -59,7 +61,18 @@
     "diagnostic_processes_per_binary": 1,
     "diagnostic_timing_rows": 153,
     "isolated_timing_rows": 1,
-    "divan_sample_policy": "sample_count, sample_size and max_time remain those in the hash-pinned workload; actual samples and iterations are retained in each transcript",
+    "divan_sample_policy": "Set Divan's maximum measurement time to five seconds. Require the planned sample count and one iteration per sample. Diagnostic runs keep the fixture defaults.",
+    "isolated_samples": {
+      "direct/1": 4096,
+      "nonmatching_scope/16": 4096,
+      "combine_arity/4": 4096,
+      "keyed_matching_route/100000": 4096,
+      "effect_map_depth/16": 8192,
+      "descendant_cancellation/10000": 128,
+      "scoped_concurrent_senders_32": 512,
+      "matching_scope/16": 4096,
+      "combine_arity/12": 4096
+    },
     "divan_exact_prefix": "composition::",
     "gated_scenarios": [
       "direct/1",

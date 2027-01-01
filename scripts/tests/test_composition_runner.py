@@ -1508,7 +1508,7 @@ class RunnerTests(unittest.TestCase):
                 calls.append((command, env.get("CARGO_TARGET_DIR")))
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_text("composition  fastest │ slowest │ median │ mean │ samples │ iters\n"
-                                       "├─ direct\n│  ╰─ 1  1 ns │ 2 ns │ 1 ns │ 1 ns │ 50 │ 50\n"
+                                       "├─ direct\n│  ╰─ 1  1 ns │ 2 ns │ 1 ns │ 1 ns │ 4096 │ 4096\n"
                                        if "--bench" in command else "completed compile transcript")
                 for suffix in (".resources.json", ".memory.json", ".exit.json"):
                     destination.with_suffix(suffix).write_text("{}")
@@ -1532,7 +1532,8 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(len(compile_targets), 80)
             self.assertEqual(len(set(compile_targets)), 80)
             self.assertEqual([cmd for cmd, target in calls if not target],
-                             [[role, "--bench", "--exact", "composition::direct::1"]
+                             [[role, "--bench", "--exact", "composition::direct::1",
+                               "--sample-count", "4096", "--sample-size", "1", "--max-time", "5"]
                               for order in evaluator.timing_schedule(protocol) for _ in range(2)
                               for role in order.split("-")])
             self.assertEqual(len({row["capture_sha256"] for row in events}), 1)
@@ -1840,7 +1841,8 @@ class RunnerTests(unittest.TestCase):
                 calls.append((command, destination, cwd, env))
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if "--bench" in command:
-                    name = command[-1].removeprefix("composition::").split("::")
+                    name = command[3].removeprefix("composition::").split("::")
+                    samples = command[command.index("--sample-count") + 1]
                     body = (
                         f"├─ {name[0]}\n│  ╰─ {name[1]}"
                         if len(name) == 2
@@ -1849,7 +1851,7 @@ class RunnerTests(unittest.TestCase):
                     destination.write_text(
                         "composition  fastest │ slowest │ median │ mean │ samples │ iters\n"
                         + body
-                        + "  1 ns │ 2 ns │ 1 ns │ 1 ns │ 50 │ 50\n"
+                        + f"  1 ns │ 2 ns │ 1 ns │ 1 ns │ {samples} │ {samples}\n"
                     )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1864,13 +1866,22 @@ class RunnerTests(unittest.TestCase):
                 {},
                 Monitor(),
             )
-        self.assertEqual(len(calls), 2 * (192 * 7 + 20 * 6))
+        self.assertEqual(len(calls), 2 * (192 * 9 + 20 * 4))
         runtime = [call for call in calls if "--bench" in call[0]]
         compile_calls = [call for call in calls if "check" in call[0]]
         self.assertEqual(
             runtime[0][0],
-            ["/subject-bin", "--bench", "--exact", "composition::direct::1"],
+            ["/subject-bin", "--bench", "--exact", "composition::direct::1",
+             "--sample-count", "4096", "--sample-size", "1", "--max-time", "5"],
         )
+        expected = {
+            "composition::effect_map_depth::16": 8192,
+            "composition::descendant_cancellation::10000": 128,
+            "composition::scoped_concurrent_senders_32": 512,
+        }
+        for command, *_ in runtime:
+            self.assertEqual(command[4:], ["--sample-count", str(expected.get(command[3], 4096)),
+                                           "--sample-size", "1", "--max-time", "5"])
         self.assertEqual(runtime[1][0][0], "/control-bin")
         self.assertEqual(len(compile_calls), 160)
         self.assertEqual(

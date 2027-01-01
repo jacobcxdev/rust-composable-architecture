@@ -26,9 +26,10 @@ composition_performance = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(composition_performance)
 
 WATCHDOG_SHA256 = "d" * 64
-SHORT_MAC_SCENARIOS = {
+MAC_RUNTIME_SCENARIOS = {
     "direct/1", "nonmatching_scope/16", "matching_scope/16", "combine_arity/4",
     "combine_arity/12", "effect_map_depth/16", "keyed_matching_route/100000",
+    "descendant_cancellation/10000", "scoped_concurrent_senders_32",
 }
 
 
@@ -68,17 +69,19 @@ def write_isolated_observation(
     scenario: str,
     block: int,
     nanoseconds: float,
+    *,
+    samples: int = 50,
 ) -> None:
     scenario_directory = root / "runtime" / scenario.replace("/", "__")
     scenario_directory.mkdir(parents=True, exist_ok=True)
     components = scenario.split("/")
     header = "composition  fastest │ slowest │ median │ mean │ samples │ iters\n"
     if len(components) == 1:
-        body = f"╰─ {components[0]}  1 ns │ 2 ns │ {nanoseconds} ns │ 1 ns │ 50 │ 50\n"
+        body = f"╰─ {components[0]}  1 ns │ 2 ns │ {nanoseconds} ns │ 1 ns │ {samples} │ {samples}\n"
     else:
         body = (
             f"├─ {components[0]}                                    │        │        │        │    │\n"
-            f"│  ╰─ {components[1]}  1 ns │ 2 ns │ {nanoseconds} ns │ 1 ns │ 50 │ 50\n"
+            f"│  ╰─ {components[1]}  1 ns │ 2 ns │ {nanoseconds} ns │ 1 ns │ {samples} │ {samples}\n"
         )
     transcript = scenario_directory / f"block-{block:02d}.txt"
     transcript.write_text(header + body, encoding="utf-8")
@@ -168,11 +171,12 @@ class PairedComparisonTests(unittest.TestCase):
     ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
         subject = root / "subject"
         control = root / "control"
+        runtime_blocks = 192 if composition_performance.is_current_mac_protocol(protocol) else 20
         for scenario in protocol["runtime"]["gated_scenarios"]:
-            extended = composition_performance.is_current_mac_protocol(protocol) and scenario in SHORT_MAC_SCENARIOS
-            for block in range(1, 193 if extended else 21):
-                write_isolated_observation(subject, scenario, block, 100.0)
-                write_isolated_observation(control, scenario, block, 100.0)
+            samples = protocol["runtime"].get("isolated_samples", {}).get(scenario, 50)
+            for block in range(1, runtime_blocks + 1):
+                write_isolated_observation(subject, scenario, block, 100.0, samples=samples)
+                write_isolated_observation(control, scenario, block, 100.0, samples=samples)
         for fixture in protocol["compile"]["fixtures"]:
             for block in range(1, 21):
                 write_compile_observation(subject, fixture, block, 6.0)
@@ -342,9 +346,10 @@ class PairedComparisonTests(unittest.TestCase):
             protocol, "candidate-reference"
         )
 
-        self.assertEqual(plan["method_version"], "composition-paired-v11")
+        self.assertEqual(plan["method_version"], "composition-paired-v12")
+        self.assertEqual(plan["isolated_samples"], protocol["runtime"]["isolated_samples"])
         self.assertEqual(plan["protocol_sha256"], composition_performance.RUST100_PROTOCOL_SHA256)
-        self.assertEqual(len(plan["runtime"]), 192 * 7 + 20 * 2)
+        self.assertEqual(len(plan["runtime"]), 192 * 9)
         self.assertEqual(len(plan["compile"]), 20 * 4)
         self.assertEqual(plan["runtime"][0]["roles"], ["candidate", "reference"])
         self.assertEqual(plan["runtime"][1]["scenario"], "nonmatching_scope/16")
@@ -393,8 +398,8 @@ class PairedComparisonTests(unittest.TestCase):
             subject = root / "subject"
             control = root / "control"
             for block in range(1, 193):
-                write_isolated_observation(subject, "direct/1", block, 105.0)
-                write_isolated_observation(control, "direct/1", block, 100.0)
+                write_isolated_observation(subject, "direct/1", block, 105.0, samples=4096)
+                write_isolated_observation(control, "direct/1", block, 100.0, samples=4096)
             for transcript in root.rglob("*.txt"):
                 write_memory_receipt(transcript)
 
@@ -416,8 +421,8 @@ class PairedComparisonTests(unittest.TestCase):
             subject = root / "subject"
             control = root / "control"
             for block in range(1, 193):
-                write_isolated_observation(subject, "direct/1", block, 100.0)
-                write_isolated_observation(control, "direct/1", block, 100.0)
+                write_isolated_observation(subject, "direct/1", block, 100.0, samples=4096)
+                write_isolated_observation(control, "direct/1", block, 100.0, samples=4096)
             for transcript in root.rglob("*.txt"):
                 write_memory_receipt(transcript)
             resource = (
@@ -470,7 +475,7 @@ class PairedComparisonTests(unittest.TestCase):
                 root, protocol, "candidate-reference"
             )
             for block in range(1, 193):
-                write_isolated_observation(subject, "direct/1", block, 80.)
+                write_isolated_observation(subject, "direct/1", block, 80., samples=4096)
 
             subject_report, control_report, comparison = (
                 composition_performance.evaluate_protocol_paired(
@@ -515,7 +520,7 @@ class PairedComparisonTests(unittest.TestCase):
                 root, protocol, "reference-reference-aa"
             )
             for block in range(1, 193):
-                write_isolated_observation(subject, "direct/1", block, 80.)
+                write_isolated_observation(subject, "direct/1", block, 80., samples=4096)
 
             reports = composition_performance.evaluate_protocol_paired(
                 budget_path,
@@ -576,7 +581,7 @@ class InterleavedProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             order(changed, 1)
 
-    def test_mode_plans_extend_only_short_runtimes_after_the_original_twenty_pairs(self):
+    def test_both_modes_extend_every_runtime_but_not_cold_builds_after_twenty_pairs(self):
         protocol = self.protocol()
         schedule = composition_performance.timing_schedule(protocol)
         self.assertEqual(schedule[:20], composition_performance.seeded_order_schedule(protocol))
@@ -585,12 +590,11 @@ class InterleavedProtocolTests(unittest.TestCase):
         for mode in ("reference-reference-aa", "candidate-reference"):
             plan = composition_performance.measurement_plan(protocol, mode)
             self.assertEqual(plan["interleaving"], {**protocol["interleaving"], "blocks": 192})
-            self.assertEqual(set(plan["workload_confidence"]), {"runtime/" + key for key in SHORT_MAC_SCENARIOS})
-            for scenario in protocol["runtime"]["gated_scenarios"]:
+            self.assertEqual(set(plan["workload_confidence"]), {"runtime/" + key for key in MAC_RUNTIME_SCENARIOS})
+            for scenario in MAC_RUNTIME_SCENARIOS:
                 rows = [row for row in plan["runtime"] if row["scenario"] == scenario]
-                count = 192 if scenario in SHORT_MAC_SCENARIOS else 20
-                self.assertEqual([row["block"] for row in rows], list(range(1, count + 1)))
-                self.assertEqual([row["stratum"] for row in rows], schedule[:count])
+                self.assertEqual([row["block"] for row in rows], list(range(1, 193)))
+                self.assertEqual([row["stratum"] for row in rows], schedule)
             self.assertEqual(len(plan["compile"]), 80)
             self.assertEqual(max(row["block"] for row in plan["compile"]), 20)
 
@@ -670,7 +674,7 @@ class InterleavedProtocolTests(unittest.TestCase):
         self.assertEqual(len(reports[2]["rows"]), 14)
         self.assertTrue(reports[2]["passed"])
         self.assertEqual(reports[2]["metadata"]["capture_sha256"], "a" * 64)
-        self.assertEqual(reports[2]["method_version"], "composition-paired-v11")
+        self.assertEqual(reports[2]["method_version"], "composition-paired-v12")
 
 
 class CurrentMacProtocolTests(unittest.TestCase):
@@ -1910,7 +1914,7 @@ CPU usage: 10.0% user, 4.0% sys, 86.0% idle
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
         self.assertEqual(plan["protocol_sha256"], composition_performance.RUST100_PROTOCOL_SHA256)
-        self.assertEqual(len(plan["runtime"]), 192 * 7 + 20 * 2)
+        self.assertEqual(len(plan["runtime"]), 192 * 9)
 
     def test_time_cli_writes_machine_readable_counters(self):
         with tempfile.TemporaryDirectory() as directory:

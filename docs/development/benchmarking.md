@@ -374,14 +374,21 @@ It records the highest pressure and lowest headroom it observed. Memory can grow
 This is not a hard memory cap. Use an isolated machine for an unfamiliar build.
 The option changes neither the workloads nor the pass criteria. A stopped run remains incomplete.
 
+Each isolated process measures one workload and reports its median time.
+Brief bursts of other work can distort a median taken over too few samples.
+The [macOS protocol](../../benches/performance/composition-macos.json) sets the same sample count for both builds: 8,192 for effect mapping, 128 for descendant cancellation, 512 for concurrent senders, and 4,096 for each other runtime workload.
+Each sample measures one iteration. For concurrent senders, that means one batch of 32 sends.
+Divan's five-second limit applies to measurement, not the whole process. Both capture and replay reject a result if the sample or iteration count differs from the plan.
+More samples improve the estimate inside a process. They do not count as more independent launches.
+
 Each comparison starts with the same 20 paired blocks for every workload.
 After validating every block, the controller compares the median of the first 20 candidate observations with the limit from the first 20 `reference-b` observations.
-Cold builds, descendant cancellation, and concurrent senders stop there. Direct reduction, both scope cases, both combine arities, effect mapping, and keyed routing continue to 192 fresh process pairs each.
+Cold builds stop at 20 pairs. All nine runtime workloads continue to 192 fresh process pairs each.
 The controller fixes the extra launch orders before measurement, using the same seed with labels 11 to 96 for each order. Neither the workload nor the arguments change.
 
-For the seven short workloads, the evaluator uses ranks 37 and 60 of 96 ratios per launch order instead of ranks 2 and 9 of 10.
-It still takes the geometric mean across orders and applies the 1.10 limit, in both directions for the independent reference comparison.
-Assuming independent, identically distributed observations within each order and continuous positive ratios, the joint coverage of each one-sided bound is at least 98.15%, up from 97.85%.
+For each launch order, the evaluator sorts the slowdown ratios from smallest to largest. It uses ranks 37 and 60 of 96 for runtime workloads and ranks 2 and 9 of 10 for cold builds.
+It takes the geometric mean across orders and applies the 1.10 limit, in both directions for the independent reference comparison.
+Assuming independent, identically distributed observations within each order and continuous positive ratios, the joint coverage of each one-sided bound is at least 98.15% for runtime workloads and 97.85% for cold builds.
 Both comparisons require every scheduled pair, even if the first 20 would pass.
 
 Before and after each command, the controller reads macOS CPU counters twice, once on each side of the process, temperature, and load checks.
